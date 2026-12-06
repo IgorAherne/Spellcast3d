@@ -85,6 +85,9 @@ def lock_file(venv_id: str) -> Path:
     return INSTALL_DIR / f"constraints-{venv_id}.txt"
 
 
+BUILD_LOCK = INSTALL_DIR / "constraints-build.txt"
+
+
 def read_lock(file: Path, system: str = sys.platform) -> dict[str, str]:
     """{project key: version} of a lock file for that system ("win32" or "linux")."""
     pins: dict[str, str] = {}
@@ -106,13 +109,14 @@ def read_lock(file: Path, system: str = sys.platform) -> dict[str, str]:
 
 
 def pip_options(venv_id: str) -> list[str]:
-    """What every `pip install` into the venv adds: its lock as constraints, and - where its packages leave
-    requirements unmet on purpose - no conflict warning from pip's resolver (check() reports every conflict instead,
-    and pip prints that list after any install that touches a package such a requirement belongs to)."""
+    """What every `pip install` into the venv adds: its lock as constraints, the build lock as the constraints of
+    a source package's build, and - where its packages leave requirements unmet on purpose - no conflict warning from
+    pip's resolver (check() reports every conflict instead, and pip prints that list after any install that touches a
+    package such a requirement belongs to)."""
     if venv_id in NOT_LOCKED:
         return []
     quiet = ["--no-warn-conflicts"] if UNMET[venv_id] else []
-    return ["-c", str(lock_file(venv_id)), *quiet]
+    return ["-c", str(lock_file(venv_id)), "--build-constraint", str(BUILD_LOCK), *quiet]
 
 
 def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet_here: tuple[Unmet, ...] = ()) -> None:

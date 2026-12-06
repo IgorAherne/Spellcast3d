@@ -297,7 +297,8 @@ def test_retopology_tools_install_torch_packages_and_wheels(install_dir: Path, t
     _triflow().install(ctx)
     pips = [cmd[cmd.index("install") + 1:] for cmd in ctx.commands if "pip" in cmd]
     locked = venv_locks.pip_options("triflow")      # every pip install: its lock (and pip's conflict list left out)
-    assert locked == ["-c", str(install_dir / "constraints-triflow.txt"), "--no-warn-conflicts"]
+    assert locked == ["-c", str(install_dir / "constraints-triflow.txt"), "--build-constraint",
+                      str(venv_locks.BUILD_LOCK), "--no-warn-conflicts"]
     assert pips[0] == ["--progress-bar", "raw", *components.TORCH, "--index-url", components.TORCH_INDEX, *locked]
     assert pips[1] == ["--progress-bar", "raw", "-r", str(install_dir / "requirements-triflow.txt"), *locked]
     assert pips[2][2:5] == ["--no-deps", "-r", str(install_dir / "requirements-triflow-nodeps.txt")]

@@ -24,7 +24,7 @@ from .runner import Ctx, InstallError
 
 # Bump only when a step shared by ALL components changes (venvs.ensure, how pip is run): it reinstalls
 # all of them. For one component's own install() steps, bump that class's `recipe` instead.
-INSTALLER_VERSION = "2"
+INSTALLER_VERSION = "1"
 
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 # One build with kernels for sm_61..sm_120 on Windows (GTX 1080 .. RTX 50xx). Pixal3D's
@@ -136,9 +136,6 @@ def requirements_here(ctx: Ctx, file: Path) -> Path:
         here.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return here
 FORGE_GRADIO = "4.40.0"
-# Pixal3D pins gradio 6.0.1, which lacks gradio.Server (added in 6.10). --no-deps keeps every
-# other pin of Pixal3D; these three are the only packages that change.
-PIXAL3D_GRADIO = ("gradio==6.14.0", "gradio_client==2.5.0", "hf-gradio==0.4.1")
 PIXAL3D_SPACES = "spaces==0.51.3"
 # Hi3D's packages in Pixal3D's venv (its launcher runs Hi3D's refiner there): spconv's sparse convolutions - the cu126
 # build the other tools use with torch cu128 (spconv-cu120 crashes under numpy 2) - with cumm below 0.8 (spconv 2.3.8
@@ -474,7 +471,8 @@ class Component(abc.ABC):
             # off Windows, what requirements_elsewhere makes of every requirements file there
             **({} if os.name == "nt" else {"elsewhere": [sorted(WINDOWS_ONLY), ELSEWHERE_ALSO, ELSEWHERE_PINS]}),
             **({} if self.id in venv_locks.NOT_LOCKED else
-               {"lock": state.file_sha256(venv_locks.lock_file(self.id))}),
+               {"lock": state.file_sha256(venv_locks.lock_file(self.id)),
+                "build lock": state.file_sha256(venv_locks.BUILD_LOCK)}),
             **self.inputs(),
         })
 
@@ -1170,7 +1168,7 @@ class Pixal3D(Component):
         build = torch_build()
         return {"source": pixal3d_install_inputs(),
                 "torch": " ".join(build.torch + (build.audio,) + build.over),
-                "post": " ".join(PIXAL3D_GRADIO + (PIXAL3D_SPACES,)),
+                "post": PIXAL3D_SPACES,
                 "xet": HF_XET,
                 "hi3d": " ".join(HI3D_PACKAGES),
                 # (only where they are downloads: Windows' wheels are files of the fork's checkout, in "source")
@@ -1270,7 +1268,6 @@ class Pixal3D(Component):
             self._download_models(ctx, "--models-only", until=0.94)
         self._make_copies(ctx, until=0.96)
         ctx.step("Checking the installation", until=0.97)
-        ctx.pip(self.id, "--no-deps", *PIXAL3D_GRADIO, fail=_download_failed(self.title))
         self._hi3d_packages(ctx)
         cuda_over(ctx, self.id, self.title)
         share_torch_files(ctx, self.id)
@@ -1358,8 +1355,9 @@ class Pixal3D(Component):
         downloads = ctx.dry_run or bool(self.missing_files())
         ctx.step("Downloading its AI models (about 27 GB)" if downloads else "Running Pixal3D's own setup",
                  until=until, measure=lambda: (_pixal3d_models_bytes(), PIXAL3D_MODELS_BYTES))
-        # install.py adds it as -c to its pip calls (they run --isolated: no PIP_*)
-        env = {**_pixal3d_models_env(), "SPELLCAST_PIP_CONSTRAINT": str(venv_locks.lock_file(self.id))}
+        # install.py adds them to its pip calls as -c and --build-constraint (they run --isolated: no PIP_*)
+        env = {**_pixal3d_models_env(), "SPELLCAST_PIP_CONSTRAINT": str(venv_locks.lock_file(self.id)),
+               "SPELLCAST_PIP_BUILD_CONSTRAINT": str(venv_locks.BUILD_LOCK)}
         if not ctx.dry_run and models.partial_download_bytes(PIXAL3D_MODELS) >= RESUME_OVER_HTTPS_BYTES:
             ctx.out.line("Continuing the AI model download that was interrupted last time, where it stopped.")
             env["HF_HUB_DISABLE_XET"] = "1"
@@ -1436,7 +1434,7 @@ class Pixal3D(Component):
 
     def pinned_here(self) -> tuple[str, ...]:
         build = torch_build()
-        return build.torch + (build.audio,) + build.over + PIXAL3D_GRADIO
+        return build.torch + (build.audio,) + build.over
 
     def unmet_here(self) -> tuple[venv_locks.Unmet, ...]:
         return cuda_over_unmet()
@@ -1444,15 +1442,12 @@ class Pixal3D(Component):
 
 def _pixal3d_unlocked(requirements: tuple[str, ...]) -> list[str]:
     """Those of install.py's requirements that Pixal3D's lock does not hold as asked: no entry, or another version
-    than the one pinned (PIXAL3D_GRADIO's projects aside: they replace install.py's at the end)."""
+    than the one pinned."""
     lock = venv_locks.read_lock(venv_locks.lock_file(paths.PIXAL3D))
-    replaced = {_requirement_key(pin) for pin in PIXAL3D_GRADIO}
     unlocked = []
     for requirement in requirements:
         name, _, version = requirement.partition("==")
         project = _requirement_key(name)
-        if project in replaced:
-            continue
         if project not in lock:
             unlocked.append(f"{requirement} (not in the lock)")
         elif version and version != lock[project]:

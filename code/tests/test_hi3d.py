@@ -534,14 +534,14 @@ def test_hi3d_packages_are_the_tested_ones_installed_with_pixal3d(monkeypatch: p
     assert {venv_locks.key(pin.split("==")[0]): pin.split("==")[1] for pin in pins}.items() <= lock.items()
     pixal = components.Pixal3D()
     assert pixal.inputs()["hi3d"] == " ".join(pins)          # a new pin installs Pixal3D again
-    # installed --no-deps after install.py and gradio, then imported, before Pixal3D's own check
+    # installed --no-deps after Pixal3D's own packages, then imported, before Pixal3D's own check
     _install_quietly(monkeypatch)
     ctx = _RecordingCtx()
     pixal.install(ctx)
-    gradio = next(i for i, c in enumerate(ctx.commands) if components.PIXAL3D_GRADIO[0] in c)
+    spaces = next(i for i, c in enumerate(ctx.commands) if components.PIXAL3D_SPACES in c)
     hi3d = next(i for i, c in enumerate(ctx.commands) if pins[0] in c)
     locked = venv_locks.pip_options("pixal3d")
-    assert gradio < hi3d and ctx.commands[hi3d][-len(pins) - 1 - len(locked):] == ["--no-deps", *pins, *locked]
+    assert spaces < hi3d and ctx.commands[hi3d][-len(pins) - 1 - len(locked):] == ["--no-deps", *pins, *locked]
     assert "import spconv.pytorch, pyfqmr" in ctx.commands[hi3d + 1][-1]
     assert "Pixal3D packages OK" in ctx.commands[-1][-1] and "spconv" not in ctx.commands[-1][-1]
 

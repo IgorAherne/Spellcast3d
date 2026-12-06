@@ -1,0 +1,9 @@
+# The build lock: the packages pip puts into the isolated environment in which it builds a package that comes as
+# source (MoGe and utils3d-moge from their pinned archives; antlr4-python3-runtime 4.9.3 and PyOpenGL 3.1.0, which
+# PyPI has as source alone). Every pip install into a locked venv takes this file as --build-constraint
+# (install/venv_locks.py), Pixal3D's install.py too. The versions pip built them with, read from a build of the
+# four on Windows; the same files (py3-none-any) on Linux.
+setuptools==84.2.1
+wheel==0.48.0
+# (wheel's dependency)
+packaging==26.4

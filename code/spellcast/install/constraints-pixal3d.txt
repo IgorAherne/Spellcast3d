@@ -4,8 +4,6 @@
 # versions and nothing else (install/venv_locks.py).
 # Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
 # on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
-# Nor gradio, gradio_client and hf-gradio: Pixal3D's install.py installs gradio 6.0.1, and components.PIXAL3D_GRADIO
-# replaces the three at the end.
 # A line marked sys_platform is that system's alone. Linux's lines are derived, not read from a Linux install:
 # each says from what.
 absl-py==2.5.0
@@ -35,9 +33,12 @@ flash-attn==2.8.3+cu12torch2.8cxx11abiTRUE ; sys_platform == "linux"
 flex-gemm==0.0.1
 fsspec==2026.7.0
 glcontext==3.0.0
+gradio==6.14.0
+gradio_client==2.5.0
 groovy==0.1.2
 grpcio==1.84.0
 h11==0.16.0
+hf-gradio==0.4.1
 hf-xet==1.6.0
 httpcore==1.0.9
 httpx==0.28.1

@@ -92,7 +92,7 @@ def test_the_installers_own_pins_are_locked() -> None:
 
 def test_what_the_installer_pins_on_its_command_lines_is_in_no_lock() -> None:
     """One owner per pin: what a component pins itself (pinned_here: PyTorch's build, with CU126's CUDA packages over
-    it, PIXAL3D_GRADIO) is in components.py alone."""
+    it) is in components.py alone."""
     def keys(pins: tuple[str, ...]) -> set[str]:
         return {venv_locks.key(pin.split("==")[0]) for pin in pins}
 
@@ -142,7 +142,8 @@ def test_pixal3ds_install_py_asks_for_locked_packages_alone() -> None:
 
 
 def test_an_install_py_pin_the_lock_does_not_hold_is_named() -> None:
-    assert components._pixal3d_unlocked(("trimesh==4.10.1", "ninja", "gradio==6.0.1")) == []
+    assert components._pixal3d_unlocked(("trimesh==4.10.1", "ninja", "gradio==6.14.0")) == []
+    assert components._pixal3d_unlocked(("gradio==6.0.1",)) == ["gradio==6.0.1 (the lock: 6.14.0)"]
     assert components._pixal3d_unlocked(("trimesh==9.9", "brand-new")) == [
         "trimesh==9.9 (the lock: 4.10.1)", "brand-new (not in the lock)"]
 
@@ -156,10 +157,21 @@ def test_the_unmet_requirements_belong_to_locked_packages() -> None:
             assert entry.why
 
 
+def test_the_build_lock_pins_what_builds_a_source_package() -> None:
+    """MoGe and utils3d-moge (archives) and the two locked packages PyPI has as source alone are built in pip's
+    isolated build environment: setuptools, wheel and wheel's packaging there are pinned too."""
+    for system in SYSTEMS:
+        pins = venv_locks.read_lock(venv_locks.BUILD_LOCK, system)
+        assert set(pins) == {"setuptools", "wheel", "packaging"}
+    sources = {"antlr4-python3-runtime": "4.9.3", "pyopengl": "3.1.0"}       # no wheel on PyPI at these versions
+    assert sources.items() <= _lock(paths.TRIFLOW, "win32").items()
+
+
 def test_every_pip_install_takes_the_venvs_lock() -> None:
     for venv_id in venv_locks.LOCKED:
         options = venv_locks.pip_options(venv_id)
-        assert options[:2] == ["-c", str(venv_locks.lock_file(venv_id))]
+        assert options[:4] == ["-c", str(venv_locks.lock_file(venv_id)), "--build-constraint",
+                               str(venv_locks.BUILD_LOCK)]
         assert ("--no-warn-conflicts" in options) == bool(venv_locks.UNMET[venv_id])
     assert venv_locks.pip_options(paths.FORGE) == []
 

@@ -90,7 +90,8 @@ def test_recipe_changes_only_its_own_fingerprint(monkeypatch: pytest.MonkeyPatch
     assert before[paths.IMESH] == state.fingerprint({
         "component": imesh_c.id, "installer": components.INSTALLER_VERSION,
         "python": f"{sys.version_info[0]}.{sys.version_info[1]}", "pip": venvs.PIP_VERSION,
-        "lock": state.file_sha256(venv_locks.lock_file(paths.IMESH)), **imesh_c.inputs()})
+        "lock": state.file_sha256(venv_locks.lock_file(paths.IMESH)),
+        "build lock": state.file_sha256(venv_locks.BUILD_LOCK), **imesh_c.inputs()})
     monkeypatch.setattr(imesh_c, "recipe", "2")
     after = {c.id: c.fingerprint() for c in components.COMPONENTS}
     assert [k for k in before if before[k] != after[k]] == [paths.IMESH]
@@ -164,14 +165,17 @@ def test_pixal3ds_pip_calls_take_its_lock_and_no_fallback(layout: Path, monkeypa
     for name in ("_make_copies", "_link_user_hf_cache", "_calibrate", "_verify", "_hi3d_packages"):
         monkeypatch.setattr(components.Pixal3D, name, lambda self, *args, **kwargs: None)
     monkeypatch.setattr(components, "share_torch_files", lambda ctx, venv_id: None)
-    monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.10.1", "gradio==6.0.1"), ()))
+    monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.10.1", "gradio==6.14.0"), ()))
     ctx = _RecordingCtx()
     components.Pixal3D().install(ctx)
     lock = str(venv_locks.lock_file("pixal3d"))
     pips = [cmd for cmd in ctx.commands if cmd[1:4] == ["-m", "pip", "install"]]
-    assert pips and all(cmd[-3:] == ["-c", lock, "--no-warn-conflicts"] for cmd in pips)
+    locked = venv_locks.pip_options("pixal3d")
+    assert locked == ["-c", lock, "--build-constraint", str(venv_locks.BUILD_LOCK), "--no-warn-conflicts"]
+    assert pips and all(cmd[-len(locked):] == locked for cmd in pips)
     env = next(env for cmd, env in zip(ctx.commands, ctx.envs) if cmd[-2:] == ["install.py", "--no-pillow-simd"])
     assert env["SPELLCAST_PIP_CONSTRAINT"] == lock
+    assert env["SPELLCAST_PIP_BUILD_CONSTRAINT"] == str(venv_locks.BUILD_LOCK)
     assert {"moderngl": "5.12.0", "glcontext": "3.0.0"}.items() <= venv_locks.read_lock(Path(lock)).items()
     monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.11.0"), ()))
     ctx = _RecordingCtx()
