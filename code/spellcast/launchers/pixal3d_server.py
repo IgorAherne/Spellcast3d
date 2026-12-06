@@ -1531,7 +1531,8 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
         if getattr(req, "refine_imported", False) else GLB_ROTATION
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
-                                    views=views, inline=inline, work_folder=work_folder)
+                                    views=views, inline=inline, work_folder=work_folder,
+                                    remesh=req.geometry != "hi3d")
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:

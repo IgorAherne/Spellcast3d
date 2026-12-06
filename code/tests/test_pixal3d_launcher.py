@@ -2882,11 +2882,16 @@ def test_both_paths_hand_the_decoded_mesh_to_pixal3d_glb_with_the_launchers_sett
     assert server.glb_steps(px, mesh, layout, 1408, req, True, 2, True) == "steps"
     assert server.glb_steps(px, mesh, layout, 1024, req.model_copy(update={"views": None}), False, 0, False,
                             inline=True) == "steps"
+    assert server.glb_steps(px, mesh, layout, 1536, req.model_copy(update={"geometry": "hi3d"}), True, 0, False
+                            ) == "steps"
     assert taken == [
         ((px, mesh, layout, 1408, 250_000, 4096, "o.glb", True, 2, True, server.GLB_ROTATION, server.streak_warning),
-         {"views": 2, "inline": False, "work_folder": None}),
+         {"views": 2, "inline": False, "work_folder": None, "remesh": True}),
         ((px, mesh, layout, 1024, 250_000, 4096, "o.glb", False, 0, False, server.GLB_ROTATION,
-          server.streak_warning), {"views": 0, "inline": True, "work_folder": None})]
+          server.streak_warning), {"views": 0, "inline": True, "work_folder": None, "remesh": True}),
+        # a mesh Hi3D made is not remeshed (pixal3d_glb's docstring says why)
+        ((px, mesh, layout, 1536, 250_000, 4096, "o.glb", True, 0, False, server.GLB_ROTATION, server.streak_warning),
+         {"views": 2, "inline": False, "work_folder": None, "remesh": False})]
 
 
 def test_the_finish_hook_hands_the_engine_the_steps_that_write_the_glb(tmp_path: Path,

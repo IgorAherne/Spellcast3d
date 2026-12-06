@@ -4,7 +4,11 @@ staged_engine.md, "Finishing in steps").
 
 This is o_voxel.postprocess.to_glb (Microsoft TRELLIS.2, MIT) as the launcher calls it - remesh=True,
 remesh_band=1, remesh_project=0, the unit box around the origin, the grid of the resolution the prop was made at -
-followed by what the launcher does with the mesh (the turn to face +Z, the streak check, the file). It is cut where
+followed by what the launcher does with the mesh (the turn to face +Z, the streak check, the file). A mesh Hi3D made
+(3D-Refine, and the Hi3D Shape) takes to_glb's remesh=False branch instead: the remesh rebuilds the surface where the
+unsigned distance to the decoded mesh is one cell of a 512 grid, so it lays every surface a cell further out, closes
+every gap under two cells (fingers) and drops what is finer than its grid - Hi3D's mesh is one closed surface made at
+its full grid already, and a model refined again and again grew fatter by a cell each time. It is cut where
 the work changes sides:
 
     cpu  bvh       the decoded mesh's BVH: cuBVH builds its tree on the CPU for seconds (without Python's lock, in
@@ -583,9 +587,10 @@ class _Glb:
     def __init__(self, px: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, views: int, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], inline: bool, types: Any, faces: int = 0,
-                 textured: bool = True) -> None:
+                 textured: bool = True, remesh: bool = True) -> None:
         self.px = px
         self.textured = bool(textured)                          # False: no texture volume, flat maps (plain_maps)
+        self.remesh = bool(remesh)                              # False: the decoded mesh simplified, not remeshed
         self.faces = int(faces)                                 # of the decoded mesh
         # What its BVH takes on the card between two steps: nothing with host trees (the card copy lives only
         # inside the GPU step that uses it), else the tree the bvh step may be given room for.
@@ -691,31 +696,14 @@ class _Glb:
             bvh = cumesh.cuBVH(source_vertices, source_faces, upload=False) if host else \
                 cumesh.cuBVH(source_vertices, source_faces)
             bvh_mib = bvh_card_mib(int(faces.shape[0]))
-        if host:
+        if host and self.remesh:            # (without the remesh only the bake queries it, and uploads it then)
             bvh.upload()
         self.report(BARS[1], 2, 6, always=True)
 
-        # --- Remeshing pipeline (to_glb's remesh=True branch) ---
-        center = aabb.mean(dim=0)
-        scale = (aabb[1] - aabb[0]).max().item()
-        resolution = grid_size.max().item()
-        # DC resolution capped to control peak VRAM: it only sets the intermediate shell's density, the texture is
-        # baked from the volume at full voxel resolution regardless.
-        dc_resolution = min(int(resolution), 512)
-        # Free CuMesh internal buffers before the heavy remesh allocation
-        del mesh
-        torch.cuda.empty_cache()
-        # Through the module attribute: the launcher's drop_inner_shells wraps it there.
-        remesh_verts, remesh_faces = cumesh.remeshing.remesh_narrow_band_dc(
-            vertices, faces,
-            center = center,
-            scale = (dc_resolution + 3 * REMESH_BAND) / dc_resolution * scale,
-            resolution = dc_resolution,
-            band = REMESH_BAND,
-            project_back = REMESH_PROJECT,
-            verbose = False,
-            bvh = bvh,
-        )
+        if self.remesh:
+            del mesh                        # its buffers go before the remesh's heavy allocation
+            torch.cuda.empty_cache()
+            shell = self._remesh(cumesh, vertices, faces, aabb, grid_size, bvh)
         # The decoded mesh is not needed until the bake. A host tree lets go of its card copy and stays in RAM for
         # the bake (geometry's caller keeps it in the state); an older cumesh's tree is kept on the card for the
         # bake when there is room for it meanwhile (else the bake builds it again), freed otherwise.
@@ -727,16 +715,7 @@ class _Glb:
             held = {"bvh": bvh, "card_mib": bvh_mib} if 0 < room_mib and bvh_mib <= room_mib else {}
         del bvh
         torch.cuda.empty_cache()
-
-        mesh = cumesh.CuMesh()
-        mesh.init(remesh_verts, remesh_faces)
-        del remesh_verts, remesh_faces
-        mesh.simplify(self.decimation_target, verbose=False)
-        mesh.remove_duplicate_faces()
-        mesh.repair_non_manifold_edges()
-        mesh.remove_small_connected_components(1e-5)
-        mesh.unify_face_orientations()
-        mesh = fill_after_remesh(cumesh, mesh)
+        mesh = self._cleaned_shell(cumesh, shell) if self.remesh else self._simplified(mesh)
         self.report(BARS[2], 3, 6, always=True)
 
         # --- UV parameterization ---
@@ -779,6 +758,54 @@ class _Glb:
                 "chart_vertices": chart_vertices, "chart_faces": chart_faces,
                 "chart_vertex_offset": chart_vertex_offset, "chart_face_offset": chart_face_offset,
                 "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held}
+
+    @staticmethod
+    def _remesh(cumesh: Any, vertices: Any, faces: Any, aabb: Any, grid_size: Any, bvh: Any) -> list:
+        """to_glb's remesh=True branch up to its shell: narrow-band dual contouring of the decoded mesh -> [vertices,
+        faces] (a list, so that _cleaned_shell can take the tensors out of it)."""
+        center = aabb.mean(dim=0)
+        scale = (aabb[1] - aabb[0]).max().item()
+        resolution = grid_size.max().item()
+        # DC resolution capped to control peak VRAM: it only sets the intermediate shell's density, the texture is
+        # baked from the volume at full voxel resolution regardless.
+        dc_resolution = min(int(resolution), 512)
+        # Through the module attribute: the launcher's drop_inner_shells wraps it there.
+        return list(cumesh.remeshing.remesh_narrow_band_dc(
+            vertices, faces,
+            center = center,
+            scale = (dc_resolution + 3 * REMESH_BAND) / dc_resolution * scale,
+            resolution = dc_resolution,
+            band = REMESH_BAND,
+            project_back = REMESH_PROJECT,
+            verbose = False,
+            bvh = bvh,
+        ))
+
+    def _cleaned_shell(self, cumesh: Any, shell: list) -> Any:
+        """The rest of to_glb's remesh=True branch: the shell simplified and cleaned (its tensors taken out of
+        `shell`), then the launcher's hole filling after the remesh."""
+        mesh = cumesh.CuMesh()
+        mesh.init(*shell)
+        shell.clear()
+        mesh.simplify(self.decimation_target, verbose=False)
+        mesh.remove_duplicate_faces()
+        mesh.repair_non_manifold_edges()
+        mesh.remove_small_connected_components(1e-5)
+        mesh.unify_face_orientations()
+        return fill_after_remesh(cumesh, mesh)
+
+    def _simplified(self, mesh: Any) -> Any:
+        """to_glb's remesh=False branch: the decoded mesh itself simplified and cleaned."""
+        mesh.simplify(self.decimation_target * 3, verbose=False)
+        mesh.remove_duplicate_faces()
+        mesh.repair_non_manifold_edges()
+        mesh.remove_small_connected_components(1e-5)
+        mesh.simplify(self.decimation_target, verbose=False)
+        mesh.remove_duplicate_faces()
+        mesh.repair_non_manifold_edges()
+        mesh.remove_small_connected_components(1e-5)
+        mesh.unify_face_orientations()
+        return mesh
 
     def unwrap(self, state: dict) -> None:
         """CPU: xatlas on the charts (the rest of CuMesh.uv_unwrap), on the CPU tensors geometry left. Reads
@@ -977,7 +1004,7 @@ class _Glb:
             metallicFactor=1.0,
             roughnessFactor=1.0,
             alphaMode=alpha_mode,
-            doubleSided=False,              # to_glb: True if not remesh else False; the launcher remeshes
+            doubleSided=False,              # to_glb: True if not remesh; the launcher's faces are wound alike either way
         )
         self._write(state, material)
 
@@ -1084,7 +1111,7 @@ def plain_maps(size: int) -> tuple[Any, Any]:
 def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], *, views: int = 1, inline: bool = False,
-                 types: Any = None, work_folder: Path | str | None = None) -> Any:
+                 types: Any = None, work_folder: Path | str | None = None, remesh: bool = True) -> Any:
     """The decoded `mesh` (vertices, faces, coords, attrs: the engine's DecodedMesh, or the reference pipeline's
     mesh) -> a FinishSteps whose five steps write the GLB to `out_path` and whose result is what the hub keeps with
     the mesh: {"mode", "views", "warning", "ss_retries", "resolution"} (save_glb's answer and the resolution), and
@@ -1098,14 +1125,16 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     views a multi-view prop was made from. `inline`: the steps run one after the other on the calling thread
     (run_all), so every step reports to_glb's bar and "Saving GLB" as to_glb and save_glb did; under the engine
     only the first step reports (_Glb.report). `types`: what provides FinishSteps and PropFailed (default: the
-    fork's pixal3d.staged.types).
+    fork's pixal3d.staged.types). `remesh`: False for a mesh that is a clean surface already (Hi3D's), which then
+    goes through to_glb's remesh=False branch (see the module's docstring).
 
     The mesh's tensors are copied to the CPU when they are not there (the reference pipeline's are on the card;
     its caller can let go of them once this returns). `native_mib` is left to the engine (parts.glb_reserve)."""
     types = types if types is not None else staged_types()
     textured = getattr(mesh, "attrs", None) is not None
     glb = _Glb(px, attr_layout, resolution, decimation_target, texture_size, out_path, multi, views, ss_retries,
-               blocked, rotation, streak_warning, inline, types, faces=int(mesh.faces.shape[0]), textured=textured)
+               blocked, rotation, streak_warning, inline, types, faces=int(mesh.faces.shape[0]), textured=textured,
+               remesh=remesh)
     state = {"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(),
              "voxels": TextureVoxels(mesh.coords.cpu(), mesh.attrs.cpu(), work_folder) if textured else None}
     known = {f.name for f in dataclasses.fields(types.FinishSteps)}

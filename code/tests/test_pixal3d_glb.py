@@ -24,6 +24,7 @@ import contextlib
 import copy
 import gc
 import importlib.util
+import io
 import subprocess
 import sys
 import threading
@@ -569,10 +570,10 @@ def streak(answer: str | None = None) -> Any:
 
 def make_steps(staged_types: Any, out: Path, *, px: Px | None = None, inline: bool = False, multi: bool = False,
                views: int = 1, blocked: bool = False, answer: str | None = None, ss_retries: int = 0,
-               work_folder: Path | None = None) -> Any:
+               work_folder: Path | None = None, remesh: bool = True) -> Any:
     return glbmod.finish_steps(px or Px(), decoded(), LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), multi,
                                ss_retries, blocked, ROTATION, streak(answer), views=views, inline=inline,
-                               types=staged_types, work_folder=work_folder)
+                               types=staged_types, work_folder=work_folder, remesh=remesh)
 
 
 @contextlib.contextmanager
@@ -961,7 +962,7 @@ def test_a_gpu_step_run_again_gives_the_same_state(fakes: Fakes, staged_types: A
         assert len(LOG) > log                       # it did run again
 
 
-def to_glb_reference(folder: Path) -> types.SimpleNamespace:
+def to_glb_reference(folder: Path, remesh: bool = True) -> types.SimpleNamespace:
     """o_voxel's to_glb with the launcher's arguments, then turned, checked and saved as decoded_to_glb and
     save_glb do (a multi-view prop from 3 views, 2 redraws, a streak found): the file, the calls into the native
     code, the bar (through app.py's tqdm interceptor) and save_glb's answer with the resolution."""
@@ -992,7 +993,7 @@ def to_glb_reference(folder: Path) -> types.SimpleNamespace:
             vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords, attr_layout=LAYOUT,
             grid_size=torch.tensor([RESOLUTION] * 3, dtype=torch.int32, device="cuda"),
             aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], decimation_target=DECIMATION, texture_size=TEXTURE,
-            remesh=True, remesh_band=1, remesh_project=0, use_tqdm=True)
+            remesh=remesh, remesh_band=1, remesh_project=0, use_tqdm=True)
         del mesh
     glb.apply_transform(np.array(ROTATION, dtype=np.float64))
     warning = check(glb) or None
@@ -1006,13 +1007,14 @@ def to_glb_reference(folder: Path) -> types.SimpleNamespace:
                                          "resolution": RESOLUTION})
 
 
-def steps_run(staged_types: Any, folder: Path) -> types.SimpleNamespace:
+def steps_run(staged_types: Any, folder: Path, remesh: bool = True) -> types.SimpleNamespace:
     """The same prop through run_all of the five steps."""
     LOG.clear()
     out = folder / "steps" / "mesh" / "mesh.glb"
     out.parent.parent.mkdir(parents=True)
     px = Px()
-    steps = make_steps(staged_types, out, px=px, inline=True, multi=True, views=3, answer="streaked", ss_retries=2)
+    steps = make_steps(staged_types, out, px=px, inline=True, multi=True, views=3, answer="streaked", ss_retries=2,
+                       remesh=remesh)
     with CardMode():
         result = glbmod.run_all(steps)
     log = list(LOG)
@@ -1083,6 +1085,43 @@ def test_the_steps_make_to_glbs_file_byte_for_byte(fakes: Fakes, staged_types: A
     assert ("xatlas.compute_charts", (("verbose", False),)) in got.log
     assert got.bar == reference.bar and [stage for stage, _, _ in got.bar] == [*glbmod.BARS, glbmod.SAVING]
     assert len(got.seen) == len(reference.seen) == 1 and np.array_equal(got.seen[0], reference.seen[0])
+
+
+@needs_sources
+def test_a_mesh_without_the_remesh_goes_through_to_glbs_branch_without_it(fakes: Fakes, staged_types: Any,
+                                                                         tmp_path: Path, to_glbs_webp: None) -> None:
+    """remesh=False (a mesh Hi3D made) against to_glb(remesh=False): the same calls into the native code in the same
+    order (the vertex normals read before xatlas, as with the remesh; the tree built again for the bake), the same
+    mesh, UVs and texture in the file, the
+    same bar and answer. The one difference in the file: its material stays one-sided (to_glb makes it two-sided
+    without the remesh; the launcher's faces are wound alike either way)."""
+    import trimesh
+
+    reference = to_glb_reference(tmp_path, remesh=False)
+    got = steps_run(staged_types, tmp_path, remesh=False)
+
+    assert got.result == reference.result and got.state == {}
+    normals = [("mesh.compute_vertex_normals",), ("mesh.read_vertex_normals",)]
+    at = reference.log.index(normals[0])
+    moved = reference.log[:at] + reference.log[at + 2:]
+    after_charts = moved.index(("mesh.read_atlas_charts",)) + 1
+    moved[after_charts:after_charts] = normals
+
+    def without_trees(log: list) -> list:
+        return [entry for entry in log if entry[0] != "cuBVH"]
+
+    assert without_trees(got.log) == without_trees(moved)
+    # to_glb keeps its tree for the bake; the steps, with no room on the card meanwhile, build it again there
+    assert [entry[0] for entry in moved].count("cuBVH") == 1 and [entry[0] for entry in got.log].count("cuBVH") == 2
+    assert not [entry for entry in got.log if entry[0] in ("remesh", "mesh.fill_holes")]
+    assert got.bar == reference.bar
+    ours, theirs = (trimesh.load(io.BytesIO(file), file_type="glb", force="mesh", process=False)
+                    for file in (got.file, reference.file))
+    assert np.array_equal(ours.vertices, theirs.vertices) and np.array_equal(ours.faces, theirs.faces)
+    assert np.array_equal(ours.visual.uv, theirs.visual.uv)
+    assert np.array_equal(np.asarray(ours.visual.material.baseColorTexture),
+                          np.asarray(theirs.visual.material.baseColorTexture))
+    assert not ours.visual.material.doubleSided and theirs.visual.material.doubleSided
 
 
 class _HoleMesh:
