@@ -1,5 +1,5 @@
 # TriFlow venv (code/venvs/triflow), Python 3.11. Fully pinned: the versions of the venv TriFlow @ 873a2cd ran in
-# unmodified (launchers/triflow_server.py, RTX 3060, 2026-09-26), so this file also acts as its own constraints.
+# unmodified (launchers/triflow_server.py, RTX 3060, 2026-09-26); held to constraints-triflow.txt.
 # Installed in this order (install/components.py):
 #   1. torch==2.8.0+cu128 torchvision==0.23.0+cu128 from https://download.pytorch.org/whl/cu128 (components.TORCH).
 #      No xformers: below RTX 30xx the launcher runs attention on torch's SDPA (launchers/attn_shim.py), and

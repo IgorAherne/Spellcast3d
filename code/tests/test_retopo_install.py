@@ -29,7 +29,7 @@ import pytest
 
 from spellcast import gpu, paths
 from spellcast.gpu import GpuInfo
-from spellcast.install import components, models, preflight, state, submodules, venvs
+from spellcast.install import components, venv_locks, models, preflight, state, submodules, venvs
 from spellcast.install import main as install_main
 from spellcast.install.main import Pending
 from spellcast.install.runner import Ctx, InstallError, Output
@@ -172,12 +172,14 @@ def test_components_are_installed_after_pixal3d() -> None:
 
 @pytest.fixture
 def install_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """components.INSTALL_DIR in tmp_path, with a requirements file for both tools."""
+    """components.INSTALL_DIR (and the locks') in tmp_path, with a requirements file and a lock for both tools."""
     folder = tmp_path / "install"
     folder.mkdir()
     for tool in ("lato2", "triflow"):
         (folder / f"requirements-{tool}.txt").write_text("numpy==2.2.6\n", encoding="utf-8")
+        (folder / f"constraints-{tool}.txt").write_text("numpy==2.2.6\n", encoding="utf-8")
     monkeypatch.setattr(components, "INSTALL_DIR", folder)
+    monkeypatch.setattr(venv_locks, "INSTALL_DIR", folder)
     return folder
 
 
@@ -191,7 +193,7 @@ def test_fingerprints_follow_their_own_inputs_only(install_dir: Path, tmp_path: 
     after = prints()
     assert [k for k in before if before[k] != after[k]] == ["lato2"]
     before = after
-    (install_dir / "constraints-triflow.txt").write_text("scipy==1.17.1\n", encoding="utf-8")   # optional files count
+    (install_dir / "constraints-triflow.txt").write_text("scipy==1.17.1\n", encoding="utf-8")   # its lock
     after = prints()
     assert [k for k in before if before[k] != after[k]] == ["triflow"]
     before = after
@@ -290,17 +292,17 @@ def test_retopology_tools_install_torch_packages_and_wheels(install_dir: Path, t
     shared: list[str] = []
     monkeypatch.setattr(components._RetopoTool, "_share_files", lambda self, ctx, what, until: shared.append(what))
     monkeypatch.setattr(components._RetopoTool, "_fetch_models", lambda self, ctx, until: shared.append("models"))
-    (install_dir / "constraints-triflow.txt").write_text("scipy==1.17.1\n", encoding="utf-8")
     (install_dir / "requirements-triflow-nodeps.txt").write_text("meshiki==0.0.7\n", encoding="utf-8")
     ctx = _RecordingCtx()
     _triflow().install(ctx)
     pips = [cmd[cmd.index("install") + 1:] for cmd in ctx.commands if "pip" in cmd]
-    assert pips[0] == ["--progress-bar", "raw", *components.TORCH, "--index-url", components.TORCH_INDEX]
-    assert pips[1] == ["--progress-bar", "raw", "-r", str(install_dir / "requirements-triflow.txt"),
-                       "-c", str(install_dir / "constraints-triflow.txt")]
+    locked = venv_locks.pip_options("triflow")      # every pip install: its lock (and pip's conflict list left out)
+    assert locked == ["-c", str(install_dir / "constraints-triflow.txt"), "--no-warn-conflicts"]
+    assert pips[0] == ["--progress-bar", "raw", *components.TORCH, "--index-url", components.TORCH_INDEX, *locked]
+    assert pips[1] == ["--progress-bar", "raw", "-r", str(install_dir / "requirements-triflow.txt"), *locked]
     assert pips[2][2:5] == ["--no-deps", "-r", str(install_dir / "requirements-triflow-nodeps.txt")]
     # ours and Pixal3D's alike: a wheel rebuilt under the same version must replace the installed one
-    assert pips[3] == ["--progress-bar", "raw", "--no-deps", "--force-reinstall", str(ours), str(reused)]
+    assert pips[3] == ["--progress-bar", "raw", "--no-deps", "--force-reinstall", str(ours), str(reused), *locked]
     assert len(pips) == 4
     assert shared == ["PyTorch", "its packages", "models"]                      # torch shared before the rest
     assert ctx.commands[-1][1] == "-c" and "TriFlow packages OK" in ctx.commands[-1][2]
@@ -332,7 +334,7 @@ def _requirements(name: str) -> dict[str, str]:
     """{normalised project name: its requirement line} of install/<name> (comments left out)."""
     lines = [line.split("#")[0].strip() for line in (components.INSTALL_DIR / name).read_text(
         encoding="utf-8").splitlines()]
-    return {components._package_key(re.split(r"[=@ ]", line)[0]): line for line in lines if line}
+    return {venv_locks.key(re.split(r"[=@ ]", line)[0]): line for line in lines if line}
 
 
 def test_the_retopology_requirement_files_are_pinned_and_leave_out_what_must_not_come() -> None:

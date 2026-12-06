@@ -1,5 +1,5 @@
 # LATO.2 venv (code/venvs/lato2), Python 3.11. Fully pinned: the versions LATO.2 @ fbb1f5a ran with through
-# launchers/lato2_server.py (RTX 3060, torch 2.8.0+cu128, 2026-09-26), so this file also acts as its own constraints.
+# launchers/lato2_server.py (RTX 3060, torch 2.8.0+cu128, 2026-09-26); held to constraints-lato2.txt.
 # Installed in this order (install/components.py):
 #   1. torch==2.8.0+cu128 torchvision==0.23.0+cu128 from https://download.pytorch.org/whl/cu128 (not listed here:
 #      PyPI has other files for them).
