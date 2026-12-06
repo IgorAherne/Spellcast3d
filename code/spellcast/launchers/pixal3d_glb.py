@@ -107,8 +107,9 @@ REMESH_PROJECT = 0
 # same spot in three equally good samples). PIXAL3D_FILL_AFTER_REMESH: a number, or off.
 FILL_AFTER_REMESH_PERIMETER = 0.06
 # A mesh simplified without the remesh (Hi3D's): cumesh's weight of a skinny triangle in a collapse's cost (its own is
-# 1e-3). With its own weight, the slivers it leaves along a detailed surface's creases each became a UV chart (twice
-# today's seams on a refined figure); with 1 the charts and seams are a remeshed model's, the shape the same.
+# 1e-3). With its own weight, the slivers it leaves along a detailed surface's creases each become a UV chart (about
+# twice the seams of the same model remeshed); with 1 the charts and seams are about the remeshed model's, the shape
+# the same.
 SKINNY_WEIGHT = 1.0
 RASTER_CHUNK = 100000                 # faces rasterized at a time (to_glb's own figure)
 # A model made without its texture: the base colour, roughness and metallic of every texel (the page's bare clay,
