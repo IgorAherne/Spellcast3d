@@ -53,6 +53,9 @@ a second until it ends, as the hub polls. --props lists the props, each one of:
                                          hub's 3D-Refine: adapters/pixal3d.py _refining) - with "refine_imported":
                                          true it is the artist's own, drawn for its picture (no "picture" then),
                                          from the four sides with "refine_all_round": true;
+                                         "geometry": "direct3d" refines it with Direct3D-V3 instead, in the
+                                         "refine_stages" given (rising grids of 512, 1024, 1536; none: the
+                                         engine picks the highest stage alone that the card fits);
                                          "shape_picture": a picture Hi3D reads the refined shape by (the part
                                          "shape_rect": [x, y, w, h] of it; with "shape_back": true it shows the
                                          model's back, and Hi3D gets the model turned to face it);
@@ -268,6 +271,7 @@ def props_from_file(path: Path) -> list[dict[str, Any]]:
                       "geometry": str(entry.get("geometry", "hi3d" if refine_from else "pixal3d")),
                       "refine_from": folder / str(refine_from) if refine_from else None,
                       "refine_passes": [int(grid) for grid in entry.get("refine_passes") or [1536]],
+                      "refine_stages": [int(grid) for grid in entry.get("refine_stages") or []],
                       "refine_imported": own, "refine_all_round": own and entry.get("refine_all_round") is True,
                       "textured": entry.get("textured") is not False,
                       "shape_picture": folder / str(entry["shape_picture"]) if entry.get("shape_picture") else None,
@@ -352,14 +356,21 @@ def batch_body(props: list[dict[str, Any]], work: Path, batch_id: str, wave_size
                       "views": views, "views_dir": str((mesh / "views").resolve()) if views else None,
                       "out_path": str((mesh / f"mesh.{batch_id}.partial.glb").resolve()),
                       **({"geometry": prop["geometry"]} if prop.get("geometry", "pixal3d") != "pixal3d" else {}),
-                      **({"refine_from": str(Path(prop["refine_from"]).resolve()),
-                          "refine_passes": list(prop["refine_passes"])} if prop.get("refine_from") else {}),
+                      **({"refine_from": str(Path(prop["refine_from"]).resolve()), **refined_by(prop)}
+                         if prop.get("refine_from") else {}),
                       **({"refine_imported": True} if prop.get("refine_imported") else {}),
                       **({"refine_all_round": True} if prop.get("refine_all_round") else {}),
                       **(shape_of(prop) if prop.get("shape_picture") else {}),
                       **({"textured": False} if prop.get("textured") is False else {})})
     return {"batch_id": batch_id, "work_dir": str((project / "temp" / f"mesh-{batch_id}").resolve()),
             "wave_size": int(wave_size), "resume": bool(resume), "spill": bool(spill), "items": items}
+
+
+def refined_by(prop: dict[str, Any]) -> dict[str, Any]:
+    """How a refining item says who refines it: Hi3D's passes, or Direct3D-V3's stages (the hub's _refining)."""
+    if prop.get("geometry") == "direct3d":
+        return {"refine_stages": list(prop.get("refine_stages") or [])}
+    return {"refine_passes": list(prop["refine_passes"])}
 
 
 def shape_of(prop: dict[str, Any]) -> dict[str, Any]:

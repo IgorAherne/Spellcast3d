@@ -904,6 +904,7 @@ class Staged:
         attrs: Any
         resolution: int
         attr_layout: dict[str, Any]
+        closed: bool
 
     @dataclasses.dataclass
     class Event:
@@ -1071,7 +1072,7 @@ class FakeEngine:
             return None
         for step in (1, 2, 3):      # shape decode, texture decode, holes
             tell("step", part, prop.id, step, 3)
-        mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {})
+        mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {}, False)
         outcome = self.hooks.finish(prop, mesh, notes)
         if isinstance(outcome, Staged.FinishSteps):     # the engine's runner: every step, then the result
             for _kind, fn in outcome.steps:
@@ -1135,7 +1136,7 @@ class Rig:
         return engine
 
     def _glb_steps(self, px: Any, mesh: Any, attr_layout: Any, resolution: int, req: Any, multi: bool,
-                   ss_retries: int, blocked: bool, inline: bool = False, work_folder: Any = None) -> Any:
+                   ss_retries: int, blocked: bool, remesh: bool, inline: bool = False, work_folder: Any = None) -> Any:
         """pixal3d_glb.finish_steps without a card (test_pixal3d_glb.py has the real ones): one step with
         to_glb's bar, the streak check, "Saving GLB" and the file, and the answer pixal3d_glb gives."""
         self.work_folders.append(work_folder)
@@ -2879,17 +2880,18 @@ def test_both_paths_hand_the_decoded_mesh_to_pixal3d_glb_with_the_launchers_sett
     views = [server.ViewSpec(image_path="f.png"), server.ViewSpec(image_path="b.png", azimuth=180)]
     req = server.BatchItem(id="p_a", image_path="f.png", out_path="o.glb", decimation_target=250_000,
                            texture_size=4096, views=views)
-    assert server.glb_steps(px, mesh, layout, 1408, req, True, 2, True) == "steps"
-    assert server.glb_steps(px, mesh, layout, 1024, req.model_copy(update={"views": None}), False, 0, False,
+    assert server.glb_steps(px, mesh, layout, 1408, req, True, 2, True, True) == "steps"
+    assert server.glb_steps(px, mesh, layout, 1024, req.model_copy(update={"views": None}), False, 0, False, True,
                             inline=True) == "steps"
-    assert server.glb_steps(px, mesh, layout, 1536, req.model_copy(update={"geometry": "hi3d"}), True, 0, False
-                            ) == "steps"
+    assert server.glb_steps(px, mesh, layout, 1536, req.model_copy(update={"geometry": "hi3d"}), True, 0, False,
+                            False) == "steps"
     assert taken == [
         ((px, mesh, layout, 1408, 250_000, 4096, "o.glb", True, 2, True, server.GLB_ROTATION, server.streak_warning),
          {"views": 2, "inline": False, "work_folder": None, "remesh": True}),
         ((px, mesh, layout, 1024, 250_000, 4096, "o.glb", False, 0, False, server.GLB_ROTATION,
           server.streak_warning), {"views": 0, "inline": True, "work_folder": None, "remesh": True}),
-        # a mesh Hi3D made is not remeshed (pixal3d_glb's docstring says why)
+        # a closed surface (a refiner's mesh: the engine's DecodedMesh.closed) is not remeshed (pixal3d_glb's
+        # docstring says why)
         ((px, mesh, layout, 1536, 250_000, 4096, "o.glb", True, 0, False, server.GLB_ROTATION, server.streak_warning),
          {"views": 2, "inline": False, "work_folder": None, "remesh": False})]
 
@@ -2910,14 +2912,14 @@ def test_the_finish_hook_hands_the_engine_the_steps_that_write_the_glb(tmp_path:
     payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
                                texture_size=1024, views=views)
     layout = {"base_color": slice(0, 3)}
-    mesh = Staged.DecodedMesh(None, None, None, None, 1280, layout)
+    mesh = Staged.DecodedMesh(None, None, None, None, 1280, layout, False)
     assert hooks.finish(Staged.PropRequest("p_a", 7, 1536, True, {}, payload=payload), mesh,
                         {"ss_retries": 2, "ss_blocked": True, "slow": ["finish"]}) == "steps"
-    assert made == [(px, mesh, layout, 1280, payload, True, 2, True, {"work_folder": None})]
+    assert made == [(px, mesh, layout, 1280, payload, True, 2, True, True, {"work_folder": None})]
     made.clear()
     hooks.work_dir = tmp_path / "temp" / "mesh-j1"          # in a batch: the prop's folder in the work folder
     assert hooks.finish(Staged.PropRequest("p_a", 7, 1024, False, {}, payload=payload), mesh, None) == "steps"
-    assert made == [(px, mesh, layout, 1280, payload, False, 0, False, {"work_folder": hooks.work_dir / "p_a"})]
+    assert made == [(px, mesh, layout, 1280, payload, False, 0, False, True, {"work_folder": hooks.work_dir / "p_a"})]
     assert px.told == []
     made.clear()
     monkeypatch.setenv("PIXAL3D_VOXELS_ON_DISK", "off")    # the volume kept in RAM
@@ -2948,7 +2950,7 @@ def test_a_prop_made_at_less_detail_to_fit_the_memory_says_so_with_its_model(tmp
     out.parent.parent.mkdir(parents=True)
     payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
                                texture_size=1024)
-    mesh = Staged.DecodedMesh(None, None, None, None, 1152, {})
+    mesh = Staged.DecodedMesh(None, None, None, None, 1152, {}, False)
     req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
     steps = hooks.finish(req, mesh, {"memory_cap": {"by": "card", "resolution": 1152, "without": 1536, "tokens": 9}})
     assert steps.result(steps.state)["warning"] == \
@@ -3086,3 +3088,32 @@ def test_the_engine_reads_the_pcs_ram_as_the_hub_does(monkeypatch: pytest.Monkey
     from spellcast import ram
 
     assert server.total_and_free is ram.total_and_free
+
+
+def test_a_direct3d_refinement_says_its_stages_and_a_closed_surface_is_not_remeshed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's "direct3d" note: the result carries the stages that made the mesh, and a stage given up for the
+    card's memory becomes a warning. A closed surface (DecodedMesh.closed) is simplified, never remeshed."""
+    px = hooks_px(tmp_path)
+    asked: list[bool] = []
+    monkeypatch.setattr(server, "staged_module", lambda: Staged)
+    monkeypatch.setattr(server, "glb_steps", lambda *args, **kwargs: asked.append(args[8]) or Staged.FinishSteps(
+        [], {}, lambda state: {"mode": "single", "views": 1, "warning": None, "ss_retries": 0, "resolution": 1536}))
+    hooks = server.BatchHooks(px, server.RunNotes())
+    out = tmp_path / "props" / "p_a" / "mesh" / "mesh.partial.glb"
+    out.parent.parent.mkdir(parents=True)
+    payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
+                               texture_size=1024, geometry="direct3d", refine_from=str(out), refine_stages=[])
+    req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
+    closed = Staged.DecodedMesh(None, None, None, None, 1536, {}, True)
+    steps = hooks.finish(req, closed, {"direct3d": {"stages": [1536], "asked": [], "tokens": 55_348}})
+    made = steps.result(steps.state)
+    assert made["refine_stages"] == [1536] and made["warning"] is None and asked == [False]
+    retreat = {"stages": [1024], "asked": [], "tokens": 131_000, "retreat": {"from": 1536, "to": 1024, "by": "card"}}
+    steps = hooks.finish(req, closed, {"direct3d": retreat})
+    made = steps.result(steps.state)
+    assert made["refine_stages"] == [1024]
+    assert made["warning"] == ("Refined at Direct3D-V3's 1024 stage: its 1536 stage needs more video memory than the "
+                               "card has free.")
+    hooks.finish(req, Staged.DecodedMesh(None, None, None, None, 1536, {}, False), {})
+    assert asked == [False, False, True], "Pixal3D's own decoded surface is remeshed"

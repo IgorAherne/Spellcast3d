@@ -59,20 +59,30 @@ FINISH = PART["finish"]
 # and each part's share of the prop's time on an RTX 3060 (the boy at 1536 after the fifth speed round: Hi3D's
 # passes are four fifths of it).
 HI3D_ORDER = ("cutout", "camera", "features", "ss", "hi3d_cond", "hi3d_p1", "hi3d_d1", "hi3d_p2", "hi3d_d2",
-              "hi3d_p3", "hi3d_d3", "hi3d_encode", "cond_hr", "tex", "finish")
+              "hi3d_p3", "hi3d_d3", "mesh_encode", "cond_hr", "tex", "finish")
 HI3D_LABELS = {"hi3d_cond": "Reading the picture", "hi3d_p1": "Sculpting the shape", "hi3d_d1": "Building the shape",
                "hi3d_p2": "Refining shape details", "hi3d_d2": "Building the details",
                "hi3d_p3": "Refining fine details", "hi3d_d3": "Building the fine details",
-               "hi3d_encode": "Preparing the texture"}
+               "mesh_encode": "Preparing the texture"}
 HI3D_SECONDS = {"cutout": 3, "camera": 2, "features": 1, "ss": 12, "hi3d_cond": 1, "hi3d_p1": 7, "hi3d_d1": 1,
-                "hi3d_p2": 44, "hi3d_d2": 3, "hi3d_p3": 145, "hi3d_d3": 8, "hi3d_encode": 2, "cond_hr": 3,
+                "hi3d_p2": 44, "hi3d_d2": 3, "hi3d_p3": 145, "hi3d_d3": 8, "mesh_encode": 2, "cond_hr": 3,
                 "tex": 30, "finish": 45}
-# Every part of either geometry, in the engine's order (pixal3d.staged PARTS).
-ALL_KEYS = ("cutout", "camera", "features", "ss", "cond_lr", "lr", "upsample", *HI3D_ORDER[4:12], "cond_hr", "hr",
-            "tex", "finish")
+# A prop Direct3D-V3 refines: its stages in place of Hi3D's passes (the boy at 1536 on an RTX 3060: the 1536 stage
+# alone is about four fifths of it). The engine plans the stages where the request names none: the bar counts the
+# 1536 stage alone then.
+D3D_ORDER = ("cutout", "camera", "features", "d3d_cond", "d3d_s512", "d3d_s1024", "d3d_s1536", "d3d_r1024",
+             "mesh_encode", "cond_hr", "tex", "finish")
+D3D_LABELS = {"d3d_cond": "Reading the picture", "d3d_s512": "Reshaping the model", "d3d_s1024": "Refining the shape",
+              "d3d_s1536": "Refining fine details", "d3d_r1024": "Refining the shape",
+              "mesh_encode": "Preparing the texture"}
+D3D_SECONDS = {"cutout": 3, "camera": 2, "features": 1, "d3d_cond": 6, "d3d_s512": 26, "d3d_s1024": 150,
+               "d3d_s1536": 410, "d3d_r1024": 150, "mesh_encode": 10, "cond_hr": 3, "tex": 30, "finish": 45}
+# Every part of every geometry, in the engine's order (pixal3d.staged PARTS).
+ALL_KEYS = ("cutout", "camera", "features", "ss", "cond_lr", "lr", "upsample", *HI3D_ORDER[4:11], *D3D_ORDER[3:9],
+            "cond_hr", "hr", "tex", "finish")
 
 
-HI3D_TEXTURE_PARTS = ("hi3d_encode", "cond_hr", "tex")       # what a Hi3D prop runs for its texture alone
+TEXTURE_PARTS = ("mesh_encode", "cond_hr", "tex")       # what a refiner's prop runs for its texture alone
 
 
 def hi3d_parts(passes: int, textured: bool = True, refine: int = 0) -> tuple[Part, ...]:
@@ -84,23 +94,39 @@ def hi3d_parts(passes: int, textured: bool = True, refine: int = 0) -> tuple[Par
     def runs(key: str) -> bool:
         if key[:-1] in ("hi3d_p", "hi3d_d"):
             return first <= int(key[-1]) <= passes
-        return (textured or key not in HI3D_TEXTURE_PARTS) and not (refine and key == "ss")
+        return (textured or key not in TEXTURE_PARTS) and not (refine and key == "ss")
 
-    keys = [key for key in HI3D_ORDER if runs(key)]
-    total = float(sum(HI3D_SECONDS[key] for key in keys))
+    return _laid_out([key for key in HI3D_ORDER if runs(key)], HI3D_SECONDS, HI3D_LABELS)
+
+
+def d3d_parts(stages: tuple[int, ...], textured: bool = True) -> tuple[Part, ...]:
+    """The parts of a prop Direct3D-V3 refines in `stages` (the 1536 stage alone where none are named), shares laid
+    out by D3D_SECONDS; one made without its texture has none of the texture's."""
+    ran = {f"d3d_s{stage}" for stage in stages or (1536,)}
+    keys = [key for key in D3D_ORDER if (not key.startswith("d3d_") or key == "d3d_cond" or key in ran)
+            and (textured or key not in TEXTURE_PARTS)]
+    return _laid_out(keys, D3D_SECONDS, D3D_LABELS)
+
+
+def _laid_out(keys: list[str], seconds: dict[str, int], labels: dict[str, str]) -> tuple[Part, ...]:
+    total = float(sum(seconds[key] for key in keys))
     parts, start = [], 0.0
     for key in keys:
-        end = 1.0 if key == keys[-1] else start + HI3D_SECONDS[key] / total
-        parts.append(Part(key, HI3D_LABELS.get(key) or PART[key].label, round(start, 4), round(end, 4)))
+        end = 1.0 if key == keys[-1] else start + seconds[key] / total
+        parts.append(Part(key, labels.get(key) or PART[key].label, round(start, 4), round(end, 4)))
         start = end
     return tuple(parts)
 
 
-def parts_of(geometry: str, resolution: int, textured: bool = True, refine: int = 0) -> tuple[Part, ...]:
+def parts_of(geometry: str, resolution: int, textured: bool = True, refine: int = 0,
+             stages: tuple[int, ...] = ()) -> tuple[Part, ...]:
     """A prop's parts with their shares of its bar. Made without its texture (`textured` false) it has no "tex",
-    and its mesh's share begins where the texture's would. `refine`: the passes of a prop that refines a model."""
+    and its mesh's share begins where the texture's would. `refine`: the passes of a prop Hi3D refines; `stages`:
+    those of a prop Direct3D-V3 refines."""
     if geometry == "hi3d":
         return hi3d_parts(2 if resolution <= 1024 else 3, textured, refine)
+    if geometry == "direct3d":
+        return d3d_parts(stages, textured)
     if textured:
         return PARTS
     return tuple(Part(part.key, part.label, PART["tex"].start, part.end) if part.key == FINISH.key else part
@@ -133,7 +159,9 @@ NETWORKS = {"rembg": "background removal model", "moge": "camera model", "dino":
             "shape_dec": "mesh decoder", "tex_dec": "texture decoder", "hi3d_dino": "Hi3D picture model",
             "hi3d_clip": "Hi3D picture model (CLIP)",
             "hi3d_t512": "Hi3D shape model", "hi3d_t1024": "Hi3D detail model", "hi3d_vae": "Hi3D mesh decoder",
-            "shape_enc": "shape encoder"}
+            "shape_enc": "shape encoder", "d3d_dino": "Direct3D-V3 picture model",
+            "d3d_t512": "Direct3D-V3 shape model", "d3d_t1024": "Direct3D-V3 detail model",
+            "d3d_t1536": "Direct3D-V3 fine detail model"}
 
 OOM_TEXTS = ("out of memory", "alloc_failed", "cuda error: 2[", "cudamalloc")
 RAM_TEXTS = ("paging file", "defaultcpuallocator")
@@ -206,9 +234,10 @@ class Item:
 
     def __init__(self, prop_id: str, out_path: str = "", seed: int = 0, multi: bool = False, views: int = 1,
                  resolution: int = 1024, error: dict[str, str] | None = None, geometry: str = "pixal3d",
-                 textured: bool = True, refine: int = 0) -> None:
+                 textured: bool = True, refine: int = 0, stages: tuple[int, ...] = ()) -> None:
         self.id = prop_id
-        self.parts = parts_of(geometry, resolution, textured, refine)   # its parts, their words and shares of its bar
+        # its parts, their words and shares of its bar
+        self.parts = parts_of(geometry, resolution, textured, refine, stages)
         self.part_of = {part.key: part for part in self.parts}
         self.state = FAILED if error else WAITING
         self.part: str | None = None        # the last part begun
@@ -266,7 +295,8 @@ class Batch:
         # The parts this batch's props go through, in the engine's order: what "part N of M" counts.
         used = {part.key for item in items for part in item.parts}
         self.keys = tuple(key for key in ALL_KEYS if key in used) or PART_KEYS
-        self.labels = {part.key: part.label for item in items for part in item.parts}
+        # (a part the engine chose that the bar did not foresee - Direct3D-V3's 1024 stage - by its own words)
+        self.labels = {**D3D_LABELS, **{part.key: part.label for item in items for part in item.parts}}
         self.words = words
         self.lock = threading.Lock()
         self.cancel = threading.Event()     # set by the web server's threads, read by the engine

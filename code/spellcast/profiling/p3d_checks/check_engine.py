@@ -77,10 +77,10 @@ REAL_LOADER = False                     # --real-loader: the worktree's own Netw
 
 
 def pixal3d_parts() -> tuple:
-    """The parts a Pixal3D prop goes through, in order: the engine's PARTS without Hi3D's geometry."""
+    """The parts a Pixal3D prop goes through, in order: the engine's PARTS without the refiners' geometries."""
     from pixal3d.staged import PARTS
 
-    return tuple(part for part in PARTS if not part.startswith("hi3d_"))
+    return tuple(part for part in PARTS if not part.startswith(("hi3d_", "d3d_")) and part != "mesh_encode")
 
 def test(fn: Callable[[], None]) -> Callable[[], None]:
     TESTS[fn.__name__] = fn
@@ -269,6 +269,7 @@ def install_fakes() -> None:
         sys.modules[f"pixal3d.pipelines.{name}"] = module
         setattr(pipelines, name, module)
     install_hi3d_fakes()
+    install_direct3d_fakes()
 
 
 HI3D_NETWORKS = ("hi3d_dino", "hi3d_clip", "hi3d_t512", "hi3d_t1024", "hi3d_vae", "shape_enc")
@@ -280,7 +281,7 @@ def install_hi3d_fakes() -> None:
     generator state gives other numbers. The coarse mesh, the frames and the guide tables stay the real ones."""
     import numpy as np
     import torch
-    from pixal3d.staged import hi3d
+    from pixal3d.staged import hi3d, refine
 
     def register(loader: Any, paths: Any) -> None:
         for name in HI3D_NETWORKS:
@@ -327,12 +328,12 @@ def install_hi3d_fakes() -> None:
         CURRENT.tap("hi3d_surface_count", resolution=resolution)
         fine = dual_grid(torch.as_tensor(np.ascontiguousarray(vertices)), torch.as_tensor(np.ascontiguousarray(faces)),
                          resolution)[0]
-        return int(fine.shape[0]), hi3d._tokens(fine, resolution)
+        return int(fine.shape[0]), refine._tokens(fine, resolution)
 
     def encode_mesh(encoder: Any, fine: Any, dual: Any, intersected: Any, resolution: int, device: Any) -> Any:
         from pixal3d.modules.sparse import SparseTensor
 
-        CURRENT.tap("hi3d_encode_mesh", resolution=resolution, voxels=fine.shape[0])
+        CURRENT.tap("encode_mesh", resolution=resolution, voxels=fine.shape[0])
         assert encoder.name == "shape_enc"
         coarse, inverse = torch.unique(fine.long() >> 4, dim=0, return_inverse=True)
         offsets = (dual * resolution - fine).float().repeat(1, 11)[:, :32]
@@ -342,7 +343,55 @@ def install_hi3d_fakes() -> None:
 
     hi3d.register, hi3d.scheduler = register, lambda paths: "fake hi3d scheduler"
     hi3d.condition, hi3d.voxelize, hi3d.sample, hi3d.decode = condition, voxelize, sample, decode
-    hi3d.dual_grid, hi3d.encode_mesh, hi3d.surface_count = dual_grid, encode_mesh, surface_count
+    refine.dual_grid, refine.encode_mesh, refine.surface_count = dual_grid, encode_mesh, surface_count
+
+
+D3D_NETWORKS = ("d3d_dino", "d3d_t512", "d3d_t1024", "d3d_t1536", "shape_enc")
+
+
+def install_direct3d_fakes() -> None:
+    """Stand-ins for Direct3D-V3's model calls (staged/direct3d.py: its registration, voxelizer, picture encoder,
+    sampler and marching cubes), with the arithmetic chosen as the other fakes': the wrong prop's tensor, network,
+    picture size or generator state gives other numbers. The plan, the frames and the hand-over stay the real ones."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import direct3d
+
+    def register(loader: Any, paths: Any) -> dict:
+        for name in D3D_NETWORKS:
+            loader.register_builder(name, lambda device, name=name: make_net(name))
+        return {stage: {"resolution": stage, "image_size": stage, "mc_threshold": 0.0,
+                        "denoiser": {"patch_size": 8}, "sampling": {"steps": 3}} for stage in direct3d.STAGES}
+
+    def tokens(vertices: Any, faces: Any, stage: int, config: dict) -> tuple:
+        low, high = vertices.min(0).values, vertices.max(0).values
+        center, factor = (low + high) / 2, torch.as_tensor(0.95 / float((high - low).max()))
+        cells = torch.unique((((vertices - center) * factor + 0.5) * (stage // 64)).floor().long(), dim=0)
+        cells = torch.cat([cells + torch.tensor([0, 0, 64 * copy]) for copy in range(stage // 512)])
+        CURRENT.tap("d3d_tokens", stage=stage, count=cells.shape[0])
+        return torch.cat([torch.zeros(cells.shape[0], 1, dtype=torch.long), cells], dim=1), center, factor
+
+    def condition(encoder: Any, picture: Any, sizes: list) -> dict:
+        CURRENT.tap("d3d_condition", sizes=tuple(sizes), mode=picture.mode)
+        assert encoder.name == "d3d_dino" and picture.mode == "RGBA"
+        mean = float(np.asarray(picture)[..., :3].mean()) / 255
+        return {f"c{size}": torch.full((1, 3, 4), mean + size / 1000) + encoder.weight for size in sizes}
+
+    def sample(denoiser: Any, coords: Any, context: Any, generator: Any, stage: int, config: dict,
+               tick: Any) -> Any:
+        CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows)
+        assert denoiser.name == direct3d.NETWORKS[stage] and config["image_size"] == stage
+        sdf = torch.randn(coords.shape[0], 8, generator=generator) * 0.1 + float(context.mean()) + denoiser.weight
+        for step in range(3):
+            tick(step + 1, 3)
+        return sdf
+
+    def extract(sdf: Any, coords: Any, stage: int, config: dict) -> tuple:
+        points = (coords[:, 1:].double() % 64 + sdf[:, :3].double().clamp(-0.4, 0.4) + 0.5) / (stage // 64) - 0.5
+        return points.float(), torch.arange(points.shape[0] // 3 * 3).reshape(-1, 3)
+
+    direct3d.register, direct3d.tokens, direct3d.condition = register, tokens, condition
+    direct3d.sample, direct3d.extract = sample, extract
 
 
 def make_net(name: str) -> Any:
@@ -835,8 +884,9 @@ class FakeHooks:
             images.append(image if req.multi else image.convert("RGB"))
             if view == 0:
                 cutout = image
-        mesh = (spec.get("mesh") or given_mesh(req)) if getattr(req, "refine_passes", 0) else None
-        if getattr(req, "geometry", "pixal3d") == "hi3d" and not req.multi:
+        refined = getattr(req, "refine_passes", 0) or getattr(req, "geometry", "pixal3d") == "direct3d"
+        mesh = (spec.get("mesh") or given_mesh(req)) if refined else None
+        if getattr(req, "geometry", "pixal3d") != "pixal3d" and not req.multi:
             return Prepared(images, {}, cutout=cutout, mesh=mesh)
         return Prepared(images, {"azimuths": [0, 90, 180, 270][:spec["views"]]} if req.multi else {}, cutout=cutout,
                         mesh=mesh)
@@ -947,7 +997,7 @@ class World:
 
     def build(self, *, check_rng: bool = False, option_waves: int | None = None, guard: bool = True,
               store_ram_mib: int | None = None, spill: bool = False, hooks: type | None = None,
-              paired: bool | None = None, hi3d: bool = False) -> Any:
+              paired: bool | None = None, hi3d: bool = False, direct3d: bool = False) -> Any:
         """`paired`: EngineOptions.paired_finish (each prop's finish right after its texture); None: the engine's
         own default. The tests of the parts' order pass False, since they spell out every part for all props."""
         from pixal3d.staged import EngineOptions, StagedEngine
@@ -958,6 +1008,8 @@ class World:
         chosen = {} if paired is None else {"paired_finish": paired}
         if hi3d:
             chosen["hi3d"] = "fake Hi3D paths"
+        if direct3d:
+            chosen["direct3d"] = "fake Direct3D-V3 paths"
         options = EngineOptions(pipeline_dir=self.pipeline_dir, device="cpu", wave_size=option_waves,
                                 check_rng=check_rng, store_ram_mib=store_ram_mib, spill=spill,
                                 builders={name: (lambda device, name=name: make_net(name)) for name in SMALL_MODELS},
@@ -1039,6 +1091,10 @@ REQUESTS = {
     "H": dict(seed=66, resolution=1536, multi=False, geometry="hi3d", payload={"color": (180, 90, 60), "views": 1}),
     "I": dict(seed=77, resolution=1024, multi=False, geometry="hi3d", payload={"color": (60, 180, 90), "views": 1}),
     "M": dict(seed=88, resolution=1024, multi=True, geometry="hi3d", payload={"color": (90, 60, 180), "views": 3}),
+    "R": dict(seed=99, resolution=1536, multi=False, geometry="direct3d",
+              payload={"color": (120, 40, 200), "views": 1}),
+    "S": dict(seed=111, resolution=1024, multi=True, geometry="direct3d",
+              payload={"color": (40, 200, 120), "views": 2}),
 }
 _alone: dict[str, dict] = {}
 
@@ -3462,7 +3518,7 @@ def resume_runs_only_finish_for_props_whose_sampling_was_done() -> None:
                                                                             "tex_slat"]]
 
 
-HI3D_STORED = ("hi3d_lat", "coords_hr", "shape_slat", "tex_slat", "hi3d_mesh", "hi3d_subs")
+HI3D_STORED = ("hi3d_lat", "coords_hr", "shape_slat", "tex_slat", "refined_mesh", "mesh_subs")
 
 
 def hi3d_signature(world: World, prop_id: str) -> dict[str, Any]:
@@ -3492,7 +3548,8 @@ def hi3d_props_take_their_own_geometry_parts_and_pixal3d_props_theirs() -> None:
     assert world.states() == dict.fromkeys("AHCMI", "done"), world.results
     started = world.starts()
     pixal3d = [part for part in pixal3d_parts()]
-    hi3d_parts = [part for part in PARTS if part not in ("cond_lr", "lr", "upsample", "hr")]
+    hi3d_parts = [part for part in PARTS if part not in ("cond_lr", "lr", "upsample", "hr")
+                  and not part.startswith("d3d_")]
     for prop, multi, passes in (("A", False, 0), ("C", True, 0), ("H", False, 3), ("I", False, 2), ("M", True, 2)):
         want = pixal3d if not passes else [part for part in hi3d_parts
                                            if not (part[:-1] in ("hi3d_p", "hi3d_d") and int(part[-1]) > passes)]
@@ -3530,9 +3587,9 @@ def a_prop_asked_for_without_its_texture_gets_the_shape_alone() -> None:
         assert not {name for name in loaded if name.startswith("tex_flow") or name == "tex_dec"}, loaded
         assert world.checkpoints() == [], "nothing to resume a prop without its texture from"
         if build:       # Hi3D's mesh is the shape: its shape latent, dual grid and conditioning were the texture's
-            assert not [part for part, _ in started if part in ("hi3d_encode", "cond_hr")], started
+            assert not [part for part, _ in started if part in ("mesh_encode", "cond_hr")], started
             assert not loaded & {"shape_enc", "naf"}, loaded
-            assert not {"coords_hr", "shape_slat", "hi3d_subs"} & {key for name in names for key in world.puts[name]}
+            assert not {"coords_hr", "shape_slat", "mesh_subs"} & {key for name in names for key in world.puts[name]}
         for name in names:
             mesh, _ = world.finished[name]
             assert mesh.coords is None and mesh.attrs is None, name
@@ -3575,7 +3632,7 @@ def a_refining_request_runs_hi3ds_last_passes_on_the_mesh_it_was_given() -> None
         total = hi3d.PASSES[grids[-1]]
         last = [part for index in range(total - len(grids), total)
                 for part in (hi3d.SAMPLE_PARTS[index], hi3d.DECODE_PARTS[index])]
-        after = ["hi3d_encode", "cond_hr", "tex", "finish"] if textured else ["finish"]
+        after = ["mesh_encode", "cond_hr", "tex", "finish"] if textured else ["finish"]
         assert own == ["cutout", "camera", "features", "hi3d_cond", *last, *after], (grids, textured, own)
         rungs = [hi3d.PASSES[grid] - 1 for grid in grids]
         first, _ = hi3d.voxelize(*given_mesh(asked), hi3d.STRUCTURES[rungs[0]], 0, "cpu")
@@ -3635,14 +3692,14 @@ def hi3d_results_do_not_depend_on_the_batch_or_its_order() -> None:
 @test
 def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None:
     import numpy as np
-    from pixal3d.staged import hi3d
+    from pixal3d.staged import refine
 
     inside = np.array([[0.4, -0.2, 0.1], [-0.3, 0.45, 0.0]])
-    assert hi3d.into_cube(inside)[1] == 1.0 and hi3d.into_cube(inside)[0] is inside
+    assert refine.into_cube(inside)[1] == 1.0 and refine.into_cube(inside)[0] is inside
     outside = np.array([[0.6, -0.2, 0.1], [-0.3, 0.45, 0.0]])
-    fitted, scale = hi3d.into_cube(outside)
-    assert abs(scale - hi3d.CUBE_FIT / 0.6) < 1e-12 and np.allclose(fitted, outside * scale)
-    assert float(np.abs(fitted).max()) <= hi3d.CUBE_FIT
+    fitted, scale = refine.into_cube(outside)
+    assert abs(scale - refine.CUBE_FIT / 0.6) < 1e-12 and np.allclose(fitted, outside * scale)
+    assert float(np.abs(fitted).max()) <= refine.CUBE_FIT
     # a grid of triangles twice over the target comes back under it, within the same bounds
     side = 40
     xs, ys = np.meshgrid(np.linspace(-0.4, 0.4, side), np.linspace(-0.4, 0.4, side), indexing="ij")
@@ -3651,14 +3708,14 @@ def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None
                       for i in range(side - 1) for j in range(side - 1)])
     faces = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]]).astype(np.int64)
     try:
-        fewer_vertices, fewer_faces = hi3d.simplified(vertices, faces, faces.shape[0] // 2)
+        fewer_vertices, fewer_faces = refine.simplified(vertices, faces, faces.shape[0] // 2)
     except ImportError:
         return                                   # pyfqmr is Hi3D's package: not in every check venv
     assert fewer_faces.shape[0] <= faces.shape[0] // 2 + 2 and fewer_faces.shape[0] > faces.shape[0] // 4
     assert fewer_vertices.dtype == np.float64 and fewer_faces.dtype == np.int64
     assert fewer_vertices.flags["C_CONTIGUOUS"] and fewer_faces.flags["C_CONTIGUOUS"]
     assert np.abs(fewer_vertices).max() <= np.abs(vertices).max() + 1e-6
-    assert hi3d.simplified(vertices, faces, faces.shape[0])[1] is faces     # under the target: untouched
+    assert refine.simplified(vertices, faces, faces.shape[0])[1] is faces     # under the target: untouched
 
 
 def torch_float32() -> Any:
@@ -3743,7 +3800,7 @@ def a_hi3d_encode_out_of_memory_lowers_the_resolution_and_the_prop_is_told() -> 
             raise oom()
 
     world = World()
-    world.taps["hi3d_encode_mesh"] = [fail_once]
+    world.taps["encode_mesh"] = [fail_once]
     world.run([request("H", resolution=1536)], hi3d=True, paired=False)
     assert world.states() == {"H": "done"}, world.results
     assert tried == [1536, 1408], tried
@@ -3753,7 +3810,7 @@ def a_hi3d_encode_out_of_memory_lowers_the_resolution_and_the_prop_is_told() -> 
     assert world.finished["H"][0].resolution == 1408
     tried.clear()
     world = World()
-    world.taps["hi3d_encode_mesh"] = [lambda resolution, voxels: (_ for _ in ()).throw(oom())]
+    world.taps["encode_mesh"] = [lambda resolution, voxels: (_ for _ in ()).throw(oom())]
     world.run([request("H", resolution=1024)], hi3d=True, paired=False, spill=False)
     assert world.states() == {"H": "failed"} and world.results["H"]["error"]["kind"] == "oom", world.results
 
@@ -3773,10 +3830,232 @@ def a_hi3d_prop_frees_its_items_as_their_last_reader_ends() -> None:
     world.run(requests("H"), hi3d=True, paired=False)
     discarded = [entry[3] for entry in world.entries("store", "discard") if entry[2] == "H"]
     for key in ("hi3d_ss64", "cutout", "hi3d_cond", "hi3d_coords", "hi3d_lat", "hi3d_frames", "hi3d_rng",
-                "rng_ss", "coords_ss", "dino1024", "cond_tex", "rng_hr", "hi3d_mesh", "hi3d_subs"):
+                "rng_ss", "coords_ss", "dino1024", "cond_tex", "rng_hr", "refined_mesh", "mesh_subs"):
         assert key in discarded, (key, discarded)
     assert discarded.count("hi3d_lat") == 3, discarded
     assert "dino512" not in [entry[3] for entry in world.entries("store", "put_device") if entry[2] == "H"]
+
+
+D3D_STORED = ("coords_hr", "shape_slat", "tex_slat", "refined_mesh", "mesh_subs")
+
+
+def d3d_signature(world: World, prop_id: str) -> dict[str, Any]:
+    """What a Direct3D-V3 prop left behind: the last value of each of its items and the decoded mesh."""
+    puts = world.puts[prop_id]
+    tensors = {f"{key}/{name}": value for key in D3D_STORED if key in puts for name, value in puts[key].items()}
+    mesh, _ = world.finished[prop_id]
+    tensors.update({f"mesh/{name}": getattr(mesh, name) for name in ("vertices", "faces", "coords", "attrs")})
+    return tensors
+
+
+def d3d_alone(name: str, **changes: Any) -> dict[str, Any]:
+    key = repr((name, sorted(changes.items())))
+    if key not in _alone:
+        world = World()
+        world.run([request(name, **changes)], direct3d=True)
+        assert world.states() == {name: "done"}, world.results
+        _alone[key] = d3d_signature(world, name)
+    return _alone[key]
+
+
+def d3d_own(world: World, prop: str) -> list[str]:
+    return [part for part, who in world.starts() if who == prop]
+
+
+@test
+def direct3d_props_refine_their_given_shape_in_their_own_parts() -> None:
+    """A Direct3D-V3 prop: its picture's contexts and its plan, the planned stage (the highest alone that fits), then
+    the parts both refiners share; no sparse structure. Beside Pixal3D's and Hi3D's props in one batch every prop is
+    made as alone, and a refiner's mesh is handed over as a closed surface, Pixal3D's not."""
+    from pixal3d.staged import PARTS
+
+    world = World()
+    world.run([request("R"), request("S"), request("A"), request("H", refine_passes=(1536,))],
+              hi3d=True, direct3d=True, paired=False)
+    assert world.states() == dict.fromkeys("RSAH", "done"), world.results
+    tail = ["mesh_encode", "cond_hr", "tex", "finish"]
+    assert d3d_own(world, "R") == ["cutout", "camera", "features", "d3d_cond", "d3d_s1536", *tail], d3d_own(world, "R")
+    assert d3d_own(world, "S") == ["cutout", "features", "d3d_cond", "d3d_s1536", *tail], d3d_own(world, "S")
+    order = [part for part, _ in world.starts()]
+    assert order == sorted(order, key=PARTS.index), order
+    for name in "RS":
+        different = differing(d3d_signature(world, name), d3d_alone(name))
+        assert not different, f"Direct3D-V3 prop {name} differs from the same prop made alone in: {different}"
+        assert world.puts[name]["notes"]["direct3d"]["stages"] == [1536]
+    expect_alone(world, "A")
+    assert {name: world.finished[name][0].closed for name in "RSAH"} == {"R": True, "S": True, "A": False, "H": True}
+    mesh, _ = world.finished["R"]
+    assert float(mesh.vertices.abs().max()) <= 0.5 and mesh.vertices.dtype == torch_float32()
+    sampled = []
+    world = World()
+    world.taps["d3d_condition"] = [lambda sizes, mode: sampled.append(sizes)]
+    world.run([request("R")], direct3d=True)
+    assert sampled == [(1024, 1536)], "the 1536 stage alone has the fallback's picture size ready too"
+
+
+@test
+def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh() -> None:
+    """direct3d.plan with nothing asked: the 1536 stage alone where its tokens fit the cap (direct3d.stage_fits), else
+    the 1024 stage alone, else the prop fails with kind "oom" before any stage loads. The rule is foreseen from the
+    token count, under the cap of the part."""
+    from pixal3d.staged import direct3d
+
+    if REAL_LOADER:             # the fake loader answers the cap it was given: the rule compares with it
+        return
+    counted: dict[int, int] = {}
+    kept = direct3d.stage_mib
+    try:
+        for too_big, stages, state in (((), [1536], "done"), ((1536,), [1024], "done"),
+                                       ((1536, 1024), None, "failed")):
+            world = World()
+            counted.clear()
+            world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+            direct3d.stage_mib = lambda tokens: world.limit + 1 if tokens in [counted[s] for s in too_big
+                                                                             if s in counted] else 1
+            world.run([request("R"), request("A")], direct3d=True, paired=False)
+            assert world.states() == {"R": state, "A": "done"}, (too_big, world.results)
+            if stages is None:
+                assert world.results["R"]["error"]["kind"] == "oom", world.results
+                assert "tokens at 1536" in world.results["R"]["error"]["detail"], world.results
+                assert not [name for _, name, *_ in world.entries("load") if name.startswith("d3d_t")]
+                continue
+            assert world.puts["R"]["notes"]["direct3d"]["stages"] == stages
+            assert [part for part in d3d_own(world, "R") if part.startswith("d3d_s")] == [f"d3d_s{stages[0]}"]
+            assert 1024 not in counted or counted[1536] > counted[1024], counted
+    finally:
+        direct3d.stage_mib = kept
+
+
+@test
+def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
+    """PropRequest.refine_stages: the stages asked for run in rising order, the first on the given shape, each later
+    one on the mesh before it voxelized again, the random generator handed on between them per prop. Rising grids
+    only."""
+    from pixal3d.staged import direct3d
+
+    for stages in ((512, 1024, 1536), (1024, 1536), (512,)):
+        world = World()
+        sampled: list[tuple] = []
+        world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+        world.run([request("R", refine_stages=stages), request("R2", refine_stages=stages, seed=7), request("A")],
+                  direct3d=True)
+        assert world.states() == {"R": "done", "R2": "done", "A": "done"}, world.results
+        assert [part for part in d3d_own(world, "R") if part.startswith("d3d_s")] == \
+            [direct3d.STAGE_PARTS[direct3d.STAGES.index(stage)] for stage in stages]
+        assert sampled == [stage for stage in stages for _ in "RR"], sampled
+        different = differing(d3d_signature(world, "R"), d3d_alone("R", refine_stages=stages))
+        assert not different, (stages, different)
+        assert world.puts["R"]["notes"]["direct3d"]["asked"] == list(stages)
+    assert differing(d3d_alone("R", refine_stages=(1024, 1536)), d3d_alone("R", refine_stages=(1536,)))
+    world = World()
+    world.run([request("R", refine_stages=(1536, 512))], direct3d=True)
+    assert world.results["R"]["state"] == "failed" and world.results["R"]["error"]["kind"] == "input", world.results
+
+
+@test
+def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
+    """The 1536 stage's tight rung gives it up: alone, the 1024 stage alone follows on the given shape (d3d_r1024,
+    the same prop as one asked for at 1024 alone); after a 1024 stage, the prop keeps that stage's mesh. The prop's
+    notes say so. Another stage's tight rung runs it again in smaller row blocks."""
+    for stages in ((), (1024, 1536)):
+        world = World()
+        world.fail_step[("d3d_s1536", "R", 1)] = [oom()]
+        world.run([request("R", refine_stages=stages), request("A")], direct3d=True, paired=False)
+        assert world.states() == {"R": "done", "A": "done"}, world.results
+        own = d3d_own(world, "R")
+        assert own.count("d3d_s1536") == 1 and ("d3d_r1024" in own) == (not stages), own
+        noted = world.puts["R"]["notes"]["direct3d"]
+        assert noted["retreat"] == {"from": 1536, "to": 1024, "by": "card"} and noted["stages"] == [1024], noted
+        different = differing(d3d_signature(world, "R"), d3d_alone("R", refine_stages=(1024,)))
+        assert not different, (stages, different)
+        expect_alone(world, "A")
+    rows_seen: list = []
+    world = World()
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows: rows_seen.append((stage, rows))]
+    world.fail_step[("d3d_s1024", "R", 1)] = [oom()]
+    world.run([request("R", refine_stages=(1024,))], direct3d=True, paired=False)
+    assert world.states() == {"R": "done"}, world.results
+    from pixal3d.staged import direct3d
+    assert rows_seen == [(1024, direct3d.LEAN_ROWS), (1024, direct3d.TIGHT_LEAN_ROWS)], rows_seen
+
+
+@test
+def a_shape_refined_by_a_picture_of_its_back_goes_through_direct3d_turned_half_round() -> None:
+    """PropRequest.refine_from_back for Direct3D-V3, as for Hi3D: the stages get the given mesh turned half round
+    about Y, and the mesh they make is turned back."""
+    import numpy as np
+    import torch
+
+    turn = np.array([-1.0, 1.0, -1.0], dtype=np.float32)
+    points = np.random.default_rng(5).uniform((0.1, -0.4, 0.05), (0.4, 0.4, 0.3), size=(36, 3)).astype(np.float32)
+    faces = np.arange(36, dtype=np.int32).reshape(-1, 3)
+    made = {}
+    for name, given, back in (("back", points, True), ("handed over turned", points * turn, False),
+                              ("front", points, False)):
+        world = World()
+        payload = {**REQUESTS["R"]["payload"], "mesh": (given, faces)}
+        world.run([request("R", refine_from_back=back, payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        made[name] = world.finished["R"][0].vertices
+    assert torch.allclose(made["back"], made["handed over turned"] * torch.from_numpy(turn), atol=1e-6)
+    given_middle = torch.from_numpy(points.mean(0))
+    assert float((made["back"].mean(0) - given_middle).abs().max()) < 0.05
+    assert not torch.equal(made["back"], made["front"]), "read from its back, it is another refinement"
+
+
+@test
+def direct3d_props_without_texture_end_with_their_mesh_and_textured_ones_resume_at_finish() -> None:
+    class Died(SystemExit):
+        pass
+
+    world = World()
+    world.run([request("R", textured=False)], direct3d=True)
+    assert world.states() == {"R": "done"}, world.results
+    assert d3d_own(world, "R") == ["cutout", "camera", "features", "d3d_cond", "d3d_s1536", "finish"]
+    mesh, _ = world.finished["R"]
+    assert mesh.attrs is None and mesh.closed
+
+    def die(prop: str, mesh: Any) -> None:
+        if prop == "R":
+            raise Died()
+
+    world = World()
+    world.taps["finish"] = [die]
+    try:
+        world.run([request("R", request_hash="r")], direct3d=True, paired=False)
+    except Died:
+        pass
+    else:
+        raise AssertionError("the simulated process death was swallowed")
+    world.taps.clear()
+    world.log.clear()
+    world.finished.clear()
+    world.run([request("R", request_hash="r")], resume=True, direct3d=True, paired=False)
+    assert world.states() == {"R": "done"}, world.results
+    assert d3d_own(world, "R") == ["finish"]
+    want = {name: value for name, value in d3d_alone("R").items() if name.startswith("mesh/")}
+    got = {f"mesh/{name}": getattr(world.finished["R"][0], name) for name in ("vertices", "faces", "coords", "attrs")}
+    assert not differing(got, want), differing(got, want)
+
+
+@test
+def without_direct3d_files_only_direct3d_props_fail() -> None:
+    world = World()
+    world.run(requests("RA"), hi3d=True)
+    assert world.states() == {"R": "failed", "A": "done"}, world.results
+    assert world.results["R"]["error"]["kind"] == "missing_file"
+    assert not [part for part, prop in world.starts() if prop == "R"]
+
+
+@test
+def a_direct3d_prop_frees_its_items_as_their_last_reader_ends() -> None:
+    world = World()
+    world.run([request("R", refine_stages=(1024, 1536))], direct3d=True, paired=False)
+    discarded = [entry[3] for entry in world.entries("store", "discard") if entry[2] == "R"]
+    for key in ("cutout", "d3d_cond", "d3d_coords", "d3d_mesh1024", "d3d_rng", "given_mesh", "rng_ss", "dino1024",
+                "cond_tex", "rng_hr", "refined_mesh", "mesh_subs"):
+        assert key in discarded, (key, discarded)
+    assert "dino512" not in [entry[3] for entry in world.entries("store", "put_device") if entry[2] == "R"]
 
 
 @test

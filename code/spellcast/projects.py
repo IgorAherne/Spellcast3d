@@ -337,6 +337,13 @@ REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted")
 # (rules.js) know the same four; the stage offers the one-pass ones (refine_choices), and a pick of two is one saved
 # before that, which counts as none (refine_passes).
 REFINE_PASSES: tuple[tuple[int, ...], ...] = ((1024,), (1536,), (1024, 1536), (1536, 1536))
+# Who refines a prop's 3D model (a 3D-Refine job's parameter "refiner"; Hi3D where it names none), and the stages
+# Direct3D-V3 may be asked for (the job's "refine_stages"; () or none: the launcher's engine picks the highest stage
+# alone that the card fits). The launcher (pixal3d_server.py DIRECT3D_STAGES) knows the same.
+REFINERS: tuple[str, ...] = ("hi3d", "direct3d")
+DEFAULT_REFINER = "hi3d"
+DIRECT3D_STAGES: tuple[tuple[int, ...], ...] = ((), (512,), (1024,), (1536,), (512, 1024), (1024, 1536),
+                                                (512, 1024, 1536))
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
 # as they are while a 3D job has the prop (server.py check_shape_pictures_stay).
 REFINE_SIDES = ("front", "back")

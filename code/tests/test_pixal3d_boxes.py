@@ -45,7 +45,7 @@ try:
     from pixal3d.modules.sparse.conv import config as conv_config         # noqa: E402
     from pixal3d.modules.sparse.conv import conv_spconv as cs             # noqa: E402
     from pixal3d.modules.sparse.conv import products_floor as pf          # noqa: E402
-    from pixal3d.staged import hi3d, parts                                # noqa: E402
+    from pixal3d.staged import hi3d, parts, refine                              # noqa: E402
 finally:
     sys.path.remove(str(paths.PIXAL3D_DIR))
 
@@ -1138,7 +1138,7 @@ def test_a_box_of_the_encoder_on_spconv_runs_on_its_own_pair_table(level: dict, 
 
 
 def test_the_room_foreseen_for_hi3ds_shape_encoder_follows_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """hi3d.encode_mib against what the shape encoder took (its peak beside its weights, encbench at 1536): on
+    """refine.encode_mib against what the shape encoder took (its peak beside its weights, encbench at 1536): on
     spconv's products on torch.mm (a GTX 1070, its recorded floor 1,160,440 rows) never below and at most 12 % above
     each of five measurements; on a card whose floor is the default the products' window is the encoder's own,
     0.8 GB less; the boxes on flex_gemm and spconv's implicit GEMM at most 25 % above the 216 bytes a fine voxel
@@ -1148,17 +1148,17 @@ def test_the_room_foreseen_for_hi3ds_shape_encoder_follows_the_backend(monkeypat
     monkeypatch.setattr(pf, "floor", lambda kind="products", device=None: 1_160_440)
     for voxels, measured in ((5_500_000, 1_875), (7_933_791, 2_322), (8_100_000, 2_426), (21_900_000, 4_865),
                              (22_374_194, 4_952)):
-        assert measured <= hi3d.encode_mib(voxels) <= 1.12 * measured, voxels
-    on_1070 = hi3d.encode_mib(22_374_194)
+        assert measured <= refine.encode_mib(voxels) <= 1.12 * measured, voxels
+    on_1070 = refine.encode_mib(22_374_194)
     monkeypatch.setattr(pf, "floor", lambda kind="products", device=None: pf.DEFAULT_FLOOR)
-    assert 700 < on_1070 - hi3d.encode_mib(22_374_194) < 900
+    assert 700 < on_1070 - refine.encode_mib(22_374_194) < 900
     for backend, path_ in (("flex_gemm", "igemm"), ("spconv", "igemm")):
         monkeypatch.setattr(chunked, "backend", lambda backend=backend: backend)
         monkeypatch.setattr(cs, "path", lambda path_=path_: path_)
-        assert 216 <= hi3d.encode_mib(6_900_000) * 2**20 / 6_900_000 <= 1.25 * 216
+        assert 216 <= refine.encode_mib(6_900_000) * 2**20 / 6_900_000 <= 1.25 * 216
     monkeypatch.setattr(chunked, "backend", lambda: "")
-    assert 958 <= hi3d.encode_mib(1_000_000) * 2**20 / 1_000_000 <= 1.1 * 958
-    assert hi3d.encode_mib(22_000_000) > 8_192
+    assert 958 <= refine.encode_mib(1_000_000) * 2**20 / 1_000_000 <= 1.1 * 958
+    assert refine.encode_mib(22_000_000) > 8_192
 
 
 def _per_offset_products(features: torch.Tensor, filters: torch.Tensor, pairs: torch.Tensor, counts: torch.Tensor,

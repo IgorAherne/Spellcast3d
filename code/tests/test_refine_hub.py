@@ -19,7 +19,7 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (MADE_AGAIN, REFINE_PASSES, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
+from spellcast.projects import (DIRECT3D_STAGES, MADE_AGAIN, REFINE_PASSES, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
                                 ProjectError, ProjectStore, mesh_grid, mesh_source, parked, refine_choices,
                                 refine_passes, refined_models, refinements)
 from spellcast.server import MODEL_STAGES
@@ -726,10 +726,14 @@ def test_a_first_record_that_holds_only_the_number_of_its_passes_is_read_as_that
 
 def test_the_launcher_and_the_hub_agree_on_a_refining_request() -> None:
     server = launcher()
-    assert tuple(server.REFINE_PASSES) == REFINE_PASSES
-    asked = types.SimpleNamespace(refine_from="C:/projects/P/props/p_1/mesh/mesh.glb", refine_passes=[1024, 1536])
+    assert tuple(server.REFINE_PASSES) == REFINE_PASSES and tuple(server.DIRECT3D_STAGES) == DIRECT3D_STAGES
+    model = "C:/projects/P/props/p_1/mesh/mesh.glb"
+    asked = types.SimpleNamespace(refine_from=model, refine_passes=[1024, 1536], geometry="hi3d")
     assert server.refining(asked) == {"refine_passes": (1024, 1536)}
-    assert server.refining(types.SimpleNamespace(refine_from=None, refine_passes=[])) == {}
+    assert server.refining(types.SimpleNamespace(refine_from=None, refine_passes=[], geometry="hi3d")) == {}
+    by_stages = types.SimpleNamespace(refine_from=model, refine_passes=[], refine_stages=[1024, 1536],
+                                      geometry="direct3d", shape_back=True)
+    assert server.refining(by_stages) == {"refine_stages": (1024, 1536), "refine_from_back": True}
     # the model to refine is held to the hub's projects folder, as the pictures are
     root = Path("C:/projects").resolve()
     request = server.GenerateRequest(image_path=str(root / "a.png"), out_path=str(root / "a.glb"))
@@ -981,13 +985,13 @@ def test_the_refined_models_glb_goes_back_to_the_artists_place_and_names_the_sid
     monkeypatch.setattr(server.own_model, "back_in_place", lambda rotation, centre, scale: ("BACK", rotation, centre, scale))
     own = types.SimpleNamespace(decimation_target=1000, texture_size=2048, out_path="out.glb", views=None,
                                 refine_from="own.glb", refine_imported=True)
-    assert server.glb_steps(None, "MESH", {}, 1024, own, True, 0, False) == "STEPS"
+    assert server.glb_steps(None, "MESH", {}, 1024, own, True, 0, False, False) == "STEPS"
     assert seen == {"multi": True, "turn": ("BACK", server.GLB_ROTATION, "CENTRE of own.glb", 0.25), "views": 4}
-    server.glb_steps(None, "MESH", {}, 1024, own, False, 0, False)
+    server.glb_steps(None, "MESH", {}, 1024, own, False, 0, False, False)
     assert (seen["multi"], seen["views"]) == (False, 0), "from the front alone"
     made = types.SimpleNamespace(decimation_target=1000, texture_size=2048, out_path="out.glb", views=["front", "back"],
                                  refine_from="mesh.glb", refine_imported=False)
-    server.glb_steps(None, "MESH", {}, 1024, made, True, 0, False)
+    server.glb_steps(None, "MESH", {}, 1024, made, True, 0, False, False)
     assert (seen["turn"], seen["views"]) == (server.GLB_ROTATION, 2)
 
 
@@ -1078,3 +1082,38 @@ def test_a_map_that_repeats_is_drawn_without_a_line_where_it_wraps(tmp_path: Pat
     rgba = np.asarray(own_model.draw(own_model.read(str(path)), device=device, size=256, ambient=1.0)[1]).astype(int)
     tone = rgba[rgba[:, :, 3] == 255][:, 0]
     assert len(tone) > 10_000 and tone.max() - tone.min() <= 2, (tone.min(), tone.max())
+
+
+def test_a_refinement_asked_of_direct3d_names_it_and_its_stages_and_records_the_stage_that_made_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The job's "refiner": "direct3d" sends Direct3D-V3 with the stages asked for (none: the engine plans them) and
+    no Hi3D passes; Hi3D stays the refiner of a job that names none. The refinement is recorded as one pass, at the
+    grid of the last stage that ran (the launcher's result says which); a missing model or code has its own words."""
+    store, pid, folder = a_prop(tmp_path)
+    adapter = Pixal3DAdapter()
+    prop = store.get_prop("P", pid)
+    body = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder).body
+    assert (body["geometry"], body["refine_stages"], body["refine_passes"], body["resolution"]) == \
+        ("direct3d", [], [], 1536)
+    body = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_stages": [1024, 1536]}, folder).body
+    assert body["refine_stages"] == [1024, 1536]
+    assert adapter._request(prop, {"refine": True}, folder).body["geometry"] == "hi3d"
+    adapter.check_settings("mesh", {"refine": True, "refiner": "direct3d", "refine_stages": [512, 1024]})
+    for wrong in ({"refiner": "vecshape"}, {"refiner": "direct3d", "refine_stages": [1536, 512]},
+                  {"refine_stages": [1536]}):
+        with pytest.raises(StageError):
+            adapter.check_settings("mesh", {"refine": True, **wrong})
+    request = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder)
+    request.partial.write_bytes(REFINED + b"\x01")
+    item = types.SimpleNamespace(prop=prop, prop_id=pid, prop_dir=folder)
+    result = {"seconds": 400.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": True,
+              "resolution": 1536, "refine_stages": [1024]}
+    asyncio.run(adapter._complete(Batch(store), item, request, result))
+    refined = store.get_prop("P", pid)["mesh"]["refined"]
+    assert refined["passes"] == [1024] and refined["sides"] == ["front"], refined
+    missing = {"kind": "missing_file", "detail": "Direct3D-V3's networks are not installed."}
+    monkeypatch.setattr(pixal3d.models, "direct3d_on_disk", lambda: False)
+    assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE or \
+        pixal3d._failure(missing, request) == pixal3d.REFINE_NEEDS_DIRECT3D
+    monkeypatch.setattr(pixal3d.paths, "direct3d_code", lambda: tmp_path / "nowhere")
+    assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE

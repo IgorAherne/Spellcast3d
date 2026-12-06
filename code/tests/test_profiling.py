@@ -878,9 +878,9 @@ def test_membench_batch_body_passes_the_launchers_validation(tmp_path: Path, mon
     # never asks for a prop without its texture
     assert all(set(item) | {"geometry", "textured"} == hub_keys for item in body["items"])
     # (and never refines a model that exists: only a 3D job with the parameter "refine" does, _refining)
-    assert set(server.BatchItem.model_fields) == hub_keys | {"refine_from", "refine_passes", "refine_imported",
-                                                             "refine_all_round", "shape_picture", "shape_rect",
-                                                             "shape_back"}
+    assert set(server.BatchItem.model_fields) == hub_keys | {"refine_from", "refine_passes", "refine_stages",
+                                                             "refine_imported", "refine_all_round", "shape_picture",
+                                                             "shape_rect", "shape_back"}
     # ... unless its props file says so: a model refined by the picture of its back, a part of a sheet
     (pictures / "model.glb").write_bytes(b"x")
     (pictures / "refine.json").write_text(json.dumps([{
@@ -891,6 +891,19 @@ def test_membench_batch_body_passes_the_launchers_validation(tmp_path: Path, mon
     [turned] = server.BatchRequest.model_validate(json.loads(json.dumps(refining))).items
     assert server.validate(turned) is None and (turned.shape_rect, turned.shape_back) == ([32, 0, 32, 32], True)
     assert Path(turned.shape_picture).name == "b.png" and server.refining(turned)["refine_from_back"] is True
+    # ... or refined by Direct3D-V3, in the stages named or in those its engine picks
+    (pictures / "direct3d.json").write_text(json.dumps([
+        {"id": "staged", "resolution": 1536, "picture": "a.png", "refine_from": "model.glb", "geometry": "direct3d",
+         "refine_stages": [1024, 1536]},
+        {"id": "planned", "resolution": 1024, "picture": "a.png", "refine_from": "model.glb", "geometry": "direct3d"}]),
+        encoding="utf-8")
+    staged_body = bench.batch_body(bench.stage_inputs(bench.parse_props([str(pictures / "direct3d.json")],
+                                                                        pictures=pictures), work),
+                                   work, "b3", wave_size=1, faces=300_000, texture=2048)
+    by_stages = server.BatchRequest.model_validate(json.loads(json.dumps(staged_body))).items
+    assert [server.validate(item) for item in by_stages] == [None, None]
+    assert [server.refining(item) for item in by_stages] == [{"refine_stages": (1024, 1536)}, {"refine_stages": ()}]
+    assert all(item.geometry == "direct3d" and item.refine_passes == [] for item in by_stages)
     assert set(body) == set(server.BatchRequest.model_fields)
     mv = body["items"][0]
     assert [v["azimuth"] for v in mv["views"]] == [0, 90, 180, 270] and mv["image_path"] == mv["views"][0]["image_path"]

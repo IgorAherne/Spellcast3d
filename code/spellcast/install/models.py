@@ -545,6 +545,14 @@ def hi3d_code() -> Path:
     return Path(override) if override else paths.HI3D_DIR
 
 
+def direct3d_on_disk(folder: Path | None = None) -> bool:
+    """Whether Direct3D-V3 can refine a model here: its code, and every file of paths.DIRECT3D_FILES in models/direct3d
+    (or `folder`)."""
+    root = folder or paths.MODELS_DIRECT3D
+    return ((paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file()
+            and all((root / rel).is_file() for rel in paths.DIRECT3D_FILES))
+
+
 def hi3d_on_disk(folder: Path | None = None) -> bool:
     """Whether Hi3D can make a shape here: its code, and every file of HI3D_FILES in models/hi3d (or `folder`) at its
     size (a few stat calls, no hashing)."""

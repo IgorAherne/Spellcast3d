@@ -79,10 +79,14 @@ START_AGAIN = os.environ.get("SPELLCAST_START_AGAIN", "double-click run-spellcas
 
 ATTN_BACKENDS = ("flash_attn", "sdpa", "xformers")
 RESOLUTIONS = (1024, 1536)
-GEOMETRIES = ("pixal3d", "hi3d")    # whose networks make a prop's shape; the texture is Pixal3D's either way
+# Whose networks make a prop's shape; the texture is Pixal3D's either way. Direct3D-V3 only refines a model.
+GEOMETRIES = ("pixal3d", "hi3d", "direct3d")
 # The passes Hi3D refines a model in, each named by the grid it ends at (the engine's PropRequest.refine_passes; the
 # hub's projects.REFINE_PASSES): the last one is the request's resolution.
 REFINE_PASSES = ((1024,), (1536,), (1024, 1536), (1536, 1536))
+# The stages Direct3D-V3 refines a model in (the engine's PropRequest.refine_stages; the hub's
+# projects.DIRECT3D_STAGES): () lets the engine pick the highest stage alone that the card fits.
+DIRECT3D_STAGES = ((), (512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
 FIRST_JOBS = {"single": "sv", "multi": "mv"}   # --first-job (adapters/pixal3d.py MODES) -> pixal3d_mv's mode
 
 # Progress session id of hub generations in app.py's file-based progress store.
@@ -204,18 +208,20 @@ class GenerateRequest(BaseModel):
     views_dir: str | None = None          # where to save the views the model saw (<n>_<view>.png)
     geometry: str = "pixal3d"             # GEOMETRIES (a batch only; /spellcast/generate is Pixal3D's own)
     textured: bool = True                 # False: the shape alone, flat maps on its UVs (a batch only: glb_steps)
-    # A 3D model that exists, refined (a batch only, geometry "hi3d"): its file - a GLB this launcher wrote, whose
-    # points are the engine's own (mesh_to_refine) -, and the passes Hi3D runs on it (REFINE_PASSES)
+    # A 3D model that exists, refined (a batch only, geometry "hi3d" or "direct3d"): its file - a GLB this launcher
+    # wrote, whose points are the engine's own (mesh_to_refine) -, and the passes Hi3D runs on it (REFINE_PASSES) or
+    # the stages Direct3D-V3 runs (DIRECT3D_STAGES)
     refine_from: str | None = None
     refine_passes: list[int] = []
+    refine_stages: list[int] = []
     # The model refined is the artist's own: no picture made it, so its picture is drawn from it (own_model) - its
     # image_path is then that model's file -, and it is fitted into the engine's cube and put back after
     refine_imported: bool = False
     # ... and drawn from the four sides for its texture (drawn_all_round), where the artist chose that
     refine_all_round: bool = False
-    # A model refined: the picture Hi3D reads the shape by (cut out like any picture) in the place of the prop's own
-    # front - one the artist gave, or the part shape_rect of one ([x, y, w, h], as a view's). shape_back: it shows the
-    # model's back, and Hi3D refines the model turned half round to face it (the engine's refine_from_back). The
+    # A model refined: the picture the refiner reads the shape by (cut out like any picture) in the place of the
+    # prop's own front - one the artist gave, or the part shape_rect of one ([x, y, w, h], as a view's). shape_back: it
+    # shows the model's back, and the model is refined turned half round to face it (the engine's refine_from_back). The
     # texture is still painted by the picture that lies over the model
     shape_picture: str | None = None
     shape_rect: list[int] | None = None
@@ -1275,12 +1281,20 @@ def validate(req: GenerateRequest, projects_root: Path | None = None, work_dir: 
     if req.resolution not in RESOLUTIONS:
         return f"Quality must be 1024 or 1536 (got {req.resolution})."
     if req.geometry not in GEOMETRIES:
-        return f"The geometry must be Pixal3D or Hi3D (got {req.geometry})."
+        return f"The geometry must be Pixal3D, Hi3D or Direct3D-V3 (got {req.geometry})."
+    if req.geometry == "direct3d" and (req.refine_from is None or req.refine_passes
+                                       or tuple(req.refine_stages) not in DIRECT3D_STAGES):
+        return (f"Direct3D-V3 refines a 3D model that exists, in rising stages of 512, 1024 and 1536 (got "
+                f"{req.refine_stages}{', passes ' + str(req.refine_passes) if req.refine_passes else ''}).")
+    if req.refine_stages and req.geometry != "direct3d":
+        return "Only Direct3D-V3 refines a model in stages."
     if req.refine_from is not None:
         passes = tuple(req.refine_passes)
-        if req.geometry != "hi3d" or passes not in REFINE_PASSES or passes[-1] != req.resolution:
+        if req.geometry == "hi3d" and (passes not in REFINE_PASSES or passes[-1] != req.resolution):
             return (f"A 3D model is refined by Hi3D, in passes that end at the request's quality "
-                    f"(got {req.geometry}, {req.refine_passes} for {req.resolution}).")
+                    f"(got {req.refine_passes} for {req.resolution}).")
+        if req.geometry == "pixal3d":
+            return "A 3D model is refined by Hi3D or Direct3D-V3, not by Pixal3D."
         if not Path(req.refine_from).is_file():
             return f"The 3D model to refine was not found: {req.refine_from}. Make it again and retry."
     if req.refine_imported and (req.refine_from is None or views):
@@ -1355,7 +1369,7 @@ def generate(px: ModuleType, modes: pixal3d_mv.ModelModes, notes: RunNotes, req:
         mesh = meshes[0]
         del meshes
         steps = glb_steps(px, mesh, pipeline.pbr_attr_layout, res, req, multi, notes.ss_retries, notes.ss_blocked,
-                          inline=True)
+                          True, inline=True)
         del mesh                   # the steps hold CPU copies: nothing of the decoded mesh stays on the card
         torch.cuda.empty_cache()   # the decoders' freed blocks; the clean-up needs the room
         result = pixal3d_glb.run_all(steps)
@@ -1513,7 +1527,8 @@ def streak_warning(glb: Any) -> str | None:
 
 
 def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req: GenerateRequest, multi: bool,
-              ss_retries: int, blocked: bool, inline: bool = False, work_folder: Path | None = None) -> Any:
+              ss_retries: int, blocked: bool, remesh: bool, inline: bool = False,
+              work_folder: Path | None = None) -> Any:
     """A decoded mesh - the reference pipeline's or the staged engine's (pixal3d.staged DecodedMesh) -> the
     steps that clean, unwrap and bake it into the GLB at the request's out_path, turned to face +Z (GLB_ROTATION) -
     and a refined model of the artist's own put back where theirs was (own_model.back_in_place) -,
@@ -1523,7 +1538,9 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
     the steps to the engine, which runs their CPU half while the next prop is decoded; the reference path runs
     them in a row (`inline`, pixal3d_glb.run_all). `resolution` can be lower than asked when the shape has too
     many tokens; `blocked`: every draw of the sparse structure was a block, so the mesh is the best of them and
-    the artist is warned as for a streaked one. A prop the artist deleted meanwhile fails (kind "input") before
+    the artist is warned as for a streaked one. `remesh`: the surface is rebuilt (Pixal3D's decoded one is
+    double-walled where thin); False for one closed surface (the engine's DecodedMesh.closed: a refiner's mesh), which
+    is simplified only. A prop the artist deleted meanwhile fails (kind "input") before
     its file is written, and its folder is not made again. `work_folder`: the prop's folder in a batch's work folder,
     where its texture volume waits for the bake (pixal3d_glb.TextureVoxels); None keeps it in RAM."""
     views = len(req.views or []) or (len(pixal3d_mv.VIEW_ORDER) if multi else 0)     # (an own model's drawn sides)
@@ -1531,8 +1548,7 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
         if getattr(req, "refine_imported", False) else GLB_ROTATION
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
-                                    views=views, inline=inline, work_folder=work_folder,
-                                    remesh=req.geometry != "hi3d")
+                                    views=views, inline=inline, work_folder=work_folder, remesh=remesh)
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
@@ -1590,6 +1606,33 @@ HI3D_NEEDED = (
     "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors")
 
 
+def direct3d_paths(models_root: Path) -> Any:
+    """Where Direct3D-V3's code and networks lie (spellcast.paths names them: DIRECT3D_FILES in models/direct3d beside
+    Pixal3D's models folder, the code in code/direct3d or SPELLCAST_DIRECT3D_CODE), or None when any is missing."""
+    from pixal3d.staged import direct3d
+
+    from spellcast import paths
+
+    root = Path(models_root).resolve().parent / paths.MODELS_DIRECT3D.name
+    code = paths.direct3d_code()
+    needed = [code / paths.DIRECT3D_CODE_LANDMARK, *[root / rel for rel in paths.DIRECT3D_FILES]]
+    if not all(path.is_file() for path in needed):
+        return None
+    return direct3d.Direct3DPaths(code=code, stages=root / paths.DIRECT3D_STAGES,
+                                  encoder=root / paths.DIRECT3D_ENCODER,
+                                  shape_encoder=(root / paths.DIRECT3D_SHAPE_ENCODER).resolve())
+
+
+def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
+    """What the artist is told when Direct3D-V3 gave up a stage for the card's memory (the engine's notes), else
+    None."""
+    retreat = (staged or {}).get("retreat")
+    if not isinstance(retreat, dict):
+        return None
+    return (f"Refined at Direct3D-V3's {retreat.get('to')} stage: its {retreat.get('from')} stage needs more video "
+            f"memory than the card has free.")
+
+
 def engine_options(models_root: Path, spill: bool = False) -> Any:
     """The engine as the hub uses it: Pixal3D's networks from the snapshot folder its installer downloaded,
     the four small models (background removal, camera, DINOv3, NAF) by the fork's own builders, the rest as
@@ -1607,6 +1650,8 @@ def engine_options(models_root: Path, spill: bool = False) -> Any:
     extra = spill_option(options, spill)
     if "hi3d" in {f.name for f in dataclasses.fields(options)}:
         extra["hi3d"] = hi3d_paths(models_root)
+    if "direct3d" in {f.name for f in dataclasses.fields(options)}:
+        extra["direct3d"] = direct3d_paths(models_root)
     return options(pipeline_dir=snapshot, builders=small, **extra)
 
 
@@ -1784,7 +1829,7 @@ class BatchHooks:
             view = views[0] if views else None
             picture = opened[0].result() if opened else open_picture(payload, view)
             cutout: list[Any] = []
-            image = preprocess(self.px, picture, cutter, keep=cutout if payload.geometry == "hi3d" else None)
+            image = preprocess(self.px, picture, cutter, keep=cutout if payload.geometry != "pixal3d" else None)
             pixal3d_mv.save_views(payload.views_dir,
                                   [(pixal3d_mv.VIEW_NAMES.get(view.azimuth if view else 0, ""), image)])
         except pixal3d_mv.ViewProblem as exc:       # PropDeleted too
@@ -1851,7 +1896,7 @@ class BatchHooks:
         except pixal3d_mv.ViewProblem as exc:
             raise staged_module().PropFailed(f"The {pixal3d_mv.label(azimuth)} picture: {exc}", "input") from None
         if back:
-            print(f"[spellcast] {req.id}: Hi3D reads the shape by a picture of its back, the model turned half round "
+            print(f"[spellcast] {req.id}: the shape is read by a picture of its back, the model turned half round "
                   "to face it.", flush=True)
         return keep[0]
 
@@ -1912,16 +1957,24 @@ class BatchHooks:
         keep_in_ram = os.environ.get("PIXAL3D_VOXELS_ON_DISK", "").lower() in ("0", "off", "false", "no")
         folder = self.work_dir / req.id if self.work_dir is not None and not keep_in_ram else None
         steps = glb_steps(self.px, mesh, mesh.attr_layout, int(mesh.resolution), payload, req.multi,
-                          int(notes.get("ss_retries") or 0), bool(notes.get("ss_blocked")), work_folder=folder)
+                          int(notes.get("ss_retries") or 0), bool(notes.get("ss_blocked")), not mesh.closed,
+                          work_folder=folder)
         cap = notes.get("memory_cap")
-        if isinstance(cap, dict) and cap.get("resolution") != cap.get("without"):
+        lower = lower_detail_words(cap) if isinstance(cap, dict) and cap.get("resolution") != cap.get("without") \
+            else None
+        staged = notes.get("direct3d") if isinstance(notes.get("direct3d"), dict) else None
+        if lower or staged:
             # The engine made the prop at less detail than the token cap allows, to fit the card or the RAM
-            # (parts.resolution_fits): the artist is told with the model, as for a streaked one.
+            # (parts.resolution_fits), or Direct3D-V3 gave up a stage for the card's memory: the artist is told with
+            # the model, as for a streaked one. A Direct3D-V3 refinement says which stages made it.
             inner = steps.result
+            words = [lower, direct3d_retreat_words(staged)]
 
             def result(state: dict[str, Any]) -> dict[str, Any]:
                 made = dict(inner(state))
-                made["warning"] = " ".join(text for text in (made.get("warning"), lower_detail_words(cap)) if text)
+                made["warning"] = " ".join(text for text in (made.get("warning"), *words) if text) or None
+                if staged:
+                    made["refine_stages"] = list(staged.get("stages") or [])
                 return made
 
             steps.result = result
@@ -2072,7 +2125,8 @@ class BatchRunner:
                                             len(views) or (len(pixal3d_mv.VIEW_ORDER) if all_round else 1),
                                             payload.resolution, error,
                                             geometry=payload.geometry, textured=without_texture(payload) is None,
-                                            refine=len(refining(payload).get("refine_passes", ()))))
+                                            refine=len(refining(payload).get("refine_passes", ())),
+                                            stages=tuple(refining(payload).get("refine_stages", ()))))
             if error is None:
                 plans[payload.id] = (payload, payload.seed, multi)
         batch = pixal3d_batch.Batch(body.batch_id, items, failure_words, marker=work_dir / pixal3d_batch.ON_CARD,
@@ -2188,7 +2242,9 @@ class BatchRunner:
         # an engine made before Hi3D's networks were installed finds them only when it is made again
         needs_hi3d = any(payload.geometry == "hi3d" for payload, _, _ in plans.values()) \
             and getattr(self.engine, "hi3d_scheduler", True) is None
-        if spill != self.spill or needs_views or needs_hi3d:
+        needs_direct3d = any(payload.geometry == "direct3d" for payload, _, _ in plans.values()) \
+            and getattr(self.engine, "direct3d_stages", True) is None
+        if spill != self.spill or needs_views or needs_hi3d or needs_direct3d:
             self._rebuild(spill)
         tokens = self.px.CASCADE_MAX_NUM_TOKENS
         samplers = {"ss": sampler_params(self.defaults, "ss"), "shape": sampler_params(self.defaults, "shape_slat"),
@@ -2287,6 +2343,8 @@ def refining(payload: Any) -> dict[str, Any]:
     if not getattr(payload, "refine_from", None):
         return {}
     back = {"refine_from_back": True} if getattr(payload, "shape_back", False) else {}
+    if payload.geometry == "direct3d":
+        return {"refine_stages": tuple(payload.refine_stages), **back}
     return {"refine_passes": tuple(payload.refine_passes), **back}
 
 

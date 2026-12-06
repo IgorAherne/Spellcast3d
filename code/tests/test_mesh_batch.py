@@ -282,7 +282,7 @@ def test_a_prop_made_without_its_texture_has_no_texture_part_and_its_mesh_takes_
     for geometry, resolution in (("pixal3d", 1536), ("hi3d", 1536), ("hi3d", 1024)):
         whole = pixal3d_batch.parts_of(geometry, resolution)
         plain = pixal3d_batch.parts_of(geometry, resolution, textured=False)
-        skipped = pixal3d_batch.HI3D_TEXTURE_PARTS if geometry == "hi3d" else ("tex",)
+        skipped = pixal3d_batch.TEXTURE_PARTS if geometry == "hi3d" else ("tex",)
         assert [part.key for part in plain] == [part.key for part in whole if part.key not in skipped], geometry
         assert plain[0].start == 0.0 and plain[-1].end == 1.0
         assert all(before.end == after.start for before, after in zip(plain, plain[1:])), (geometry, plain)
@@ -291,7 +291,7 @@ def test_a_prop_made_without_its_texture_has_no_texture_part_and_its_mesh_takes_
     assert pixal3d_batch.parts_of("pixal3d", 1536, textured=False)[-1].start == pixal3d_batch.PART["tex"].start
     # A prop that refines a model: no sparse structure, the last passes alone - its bar begins with what it runs.
     keys = lambda refine, textured=True: [part.key for part in pixal3d_batch.parts_of("hi3d", 1536, textured, refine)]  # noqa: E731
-    assert keys(1) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "hi3d_encode", "cond_hr",
+    assert keys(1) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "mesh_encode", "cond_hr",
                        "tex", "finish"]
     assert keys(2)[4:8] == ["hi3d_p2", "hi3d_d2", "hi3d_p3", "hi3d_d3"]
     assert keys(1, textured=False) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "finish"]
