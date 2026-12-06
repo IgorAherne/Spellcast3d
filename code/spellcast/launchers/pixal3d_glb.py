@@ -8,8 +8,8 @@ followed by what the launcher does with the mesh (the turn to face +Z, the strea
 (3D-Refine, and the Hi3D Shape) takes to_glb's remesh=False branch instead: the remesh rebuilds the surface where the
 unsigned distance to the decoded mesh is one cell of a 512 grid, so it lays every surface a cell further out, closes
 every gap under two cells (fingers) and drops what is finer than its grid - Hi3D's mesh is one closed surface made at
-its full grid already, and a model refined again and again grew fatter by a cell each time. It is cut where
-the work changes sides:
+its full grid already, and remeshed after every refinement a model would grow fatter by a cell each time. It is
+cut where the work changes sides:
 
     cpu  bvh       the decoded mesh's BVH: cuBVH builds its tree on the CPU for seconds (without Python's lock, in
                    Spellcast3D's build of cumesh) while the GPU thread decodes the next prop. With a cumesh whose
