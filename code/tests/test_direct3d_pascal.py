@@ -147,3 +147,16 @@ def test_the_gtx_10xxs_attention_is_each_sequences_own(monkeypatch: pytest.Monke
     short = q64[:40]
     got = direct3d.pascal_attention(short, k.double()[:40], v.double()[:40])
     assert calls == [90] and torch.allclose(got, reference(short, k.double()[:40], v.double()[:40]), atol=1e-6)
+
+
+def test_the_memory_rule_takes_the_cards_path_and_leaves_the_other_classes_as_they_were() -> None:
+    """sample_mib(tokens, use): a GTX 10xx on int8 + SageAttention is foreseen as any card on both int8 halves (measured
+    inside that rule there); only its fp32 GEMMs (linears not int8) add FP32_GEMMS_MIB, and no other class's path
+    changes."""
+    for tokens in (24_355, 55_348, 103_516):
+        both = direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "ampere"))
+        assert direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "pascal")) == both
+        exact = {card: direct3d.sample_mib(tokens, direct3d.Kernels(False, False, card))
+                 for card in ("ampere", "turing", "pascal")}
+        assert exact["ampere"] == exact["turing"] == exact["pascal"] - direct3d.FP32_GEMMS_MIB
+        assert exact["ampere"] == direct3d.STAGE_WEIGHTS_MIB + direct3d.SAMPLE_BASE_MIB + tokens * 25.5 / 1024
