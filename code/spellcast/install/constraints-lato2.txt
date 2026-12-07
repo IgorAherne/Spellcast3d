@@ -4,8 +4,8 @@
 # versions and nothing else (install/venv_locks.py).
 # Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
 # on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
-# A line marked sys_platform is that system's alone. Linux's lines are derived, not read from a Linux install:
-# each says from what.
+# A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
+# install made by the installer on Linux.
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1

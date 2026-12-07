@@ -4,11 +4,12 @@
 # versions and nothing else (install/venv_locks.py).
 # Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
 # on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
-# A line marked sys_platform is that system's alone. Linux's lines are derived, not read from a Linux install:
-# each says from what.
+# A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
+# install made by the installer on Linux.
 absl-py==2.5.0
 accelerate==1.13.0
-aiofiles==24.1.0
+# (Windows alone: no package there requires it or ffmpy; a Linux install holds neither)
+aiofiles==24.1.0 ; sys_platform == "win32"
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
@@ -17,14 +18,15 @@ ccimport==0.4.4
 certifi==2026.7.22
 charset-normalizer==3.5.1
 click==8.5.0
-colorama==0.4.6
+# (Windows alone: tqdm's and typer's dependency there)
+colorama==0.4.6 ; sys_platform == "win32"
 cumesh==0.0.1.post7+cu128torch2.8
 cumm-cu126==0.7.11
 diffusers==0.37.1
 easydict==1.13
 einops==0.8.2
 fastapi==0.141.1
-ffmpy==1.0.0
+ffmpy==1.0.0 ; sys_platform == "win32"
 filelock==3.32.3
 fire==0.7.1
 flash-attn==2.8.3+cu128torch2.8 ; sys_platform == "win32"
