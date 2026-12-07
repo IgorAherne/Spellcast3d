@@ -600,17 +600,18 @@ CARD_CLASSES = (("61", "pascal"), ("75", "turing"), ("86", "ampere"), ("89", "am
 
 def test_direct3ds_kernels_are_decided_by_the_cards_class_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     """kernels() and on_card() hand the decision and the installation to the card class's own code and to nothing
-    else: every RTX 30xx or later (sm_86, 89, 100, 120) to Ampere, an RTX 20xx to Turing, a class without its own (the
-    GTX 10xx here) to OtherCard. Through the real rule, the card named by PIXAL3D_CARD_SM."""
+    else: every RTX 30xx or later (sm_86, 89, 100, 120) to Ampere, an RTX 20xx to Turing, a GTX 10xx to Pascal.
+    Through the real rule, the card named by PIXAL3D_CARD_SM."""
     asked: list = []
-    for name in ("Ampere", "Turing", "OtherCard"):
+    for name in ("Ampere", "Turing", "Pascal", "OtherCard"):
         card = getattr(direct3d, name)
         monkeypatch.setattr(card, "kernels", staticmethod(
             lambda device, name=name: asked.append(("kernels", name)) or direct3d.Kernels(False, False, name)))
-        monkeypatch.setattr(card, "install", staticmethod(lambda device, use, name=name: asked.append(("install", name))))
+        monkeypatch.setattr(card, "install", staticmethod(
+            lambda model, device, use, name=name: asked.append(("install", name))))
     monkeypatch.setattr(direct3d, "_int8_kernels", lambda: object())
     monkeypatch.delenv("PIXAL3D_PRECISION", raising=False)
-    want = {"ampere": "Ampere", "turing": "Turing", "pascal": "OtherCard"}
+    want = {"ampere": "Ampere", "turing": "Turing", "pascal": "Pascal"}
     try:
         for sm, kind in CARD_CLASSES:
             monkeypatch.setenv("PIXAL3D_CARD_SM", sm)
@@ -633,9 +634,9 @@ def test_direct3ds_ampere_path_is_the_checkpoints_own_unless_its_int8_halves_run
     seams = (kernels.cross, kernels.windows, kernels.windows_varlen)
     installed: list = []
     monkeypatch.setattr(direct3d, "int8_attention", installed.append)
-    direct3d.Ampere.install(torch.device("cpu"), direct3d.Kernels(True, False, "ampere"))
+    direct3d.Ampere.install(None, torch.device("cpu"), direct3d.Kernels(True, False, "ampere"))
     assert installed == [] and (kernels.cross, kernels.windows, kernels.windows_varlen) == seams
-    direct3d.Ampere.install(torch.device("cpu"), direct3d.Kernels(False, True, "ampere"))
+    direct3d.Ampere.install(None, torch.device("cpu"), direct3d.Kernels(False, True, "ampere"))
     assert installed == [torch.device("cpu")]
 
 
@@ -655,10 +656,10 @@ def test_direct3ds_turing_kernels_are_sage_where_on_and_ready_else_sdpa(monkeypa
         use = direct3d.Turing.kernels(torch.device("cpu"))
         assert use == direct3d.Kernels(linears, attention, "turing"), (linears, sage_env, ready)
         chosen.clear()
-        direct3d.Turing.install(torch.device("cpu"), use)
+        direct3d.Turing.install(None, torch.device("cpu"), use)
         assert chosen == [direct3d.old_card_attention if attention else direct3d.sdpa]
     chosen.clear()
-    direct3d.OtherCard.install(torch.device("cpu"), direct3d.Kernels(False, False, "pascal"))
+    direct3d.OtherCard.install(None, torch.device("cpu"), direct3d.Kernels(False, False, "other"))
     assert chosen == [direct3d.sdpa]
 
 
