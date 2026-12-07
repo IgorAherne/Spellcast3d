@@ -3983,6 +3983,30 @@ def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
 
 
 @test
+def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() -> None:
+    """refine_stages (1536,) whose tokens the rule foresees not to fit: no sampling at 1536, the 1024 stage alone on
+    the given shape (d3d_r1024), as after an out-of-memory."""
+    from pixal3d.staged import direct3d
+
+    if REAL_LOADER:
+        return
+    counted: dict[int, int] = {}
+    sampled: list[int] = []
+    world = World()
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+    kept = direct3d.stage_mib
+    try:
+        direct3d.stage_mib = lambda tokens: world.limit + 1 if tokens == counted.get(1536) else 1
+        world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+    finally:
+        direct3d.stage_mib = kept
+    assert world.states() == {"R": "done"}, world.results
+    assert sampled == [1024], sampled
+    assert world.puts["R"]["notes"]["direct3d"]["retreat"]["to"] == 1024
+
+
+@test
 def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
     """PropRequest.refine_stages: the stages asked for run in rising order, the first on the given shape, each later
     one on the mesh before it voxelized again, the random generator handed on between them per prop. Rising grids
