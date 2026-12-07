@@ -152,10 +152,11 @@ def test_the_gtx_10xxs_attention_is_each_sequences_own(monkeypatch: pytest.Monke
 def test_the_memory_rule_takes_the_cards_path_and_leaves_the_other_classes_as_they_were() -> None:
     """sample_mib(tokens, use): a GTX 10xx's SageAttention adds PASCAL_SAGE_KIB_PER_TOKEN to the int8 rule and its fp32
     GEMMs (linears not int8) FP32_GEMMS_MIB; no other class's numbers change. Its measured peaks lie under it: 3,794 /
-    4,986 / 6,018 MiB reserved at 55 k / 104 k / 131 k tokens."""
+    4,986 / 6,018 MiB reserved at 55 k / 104 k / 131 k tokens (measured where the int8 weights saved 850 MiB, the rule
+    now counts the 700 the layer-at-a-time loading saves: up to 150 more in hand)."""
     for tokens, measured in ((55_348, 3794), (103_516, 4986), (130_559, 6018)):
         pascal = direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "pascal"))
-        assert measured <= pascal < measured + 400, (tokens, pascal)
+        assert measured <= pascal < measured + 550, (tokens, pascal)
     for tokens in (24_355, 55_348, 103_516):
         both = direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "ampere"))
         assert direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "turing")) == both
