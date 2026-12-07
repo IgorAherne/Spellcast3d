@@ -108,6 +108,8 @@ def test_what_the_installer_pins_on_its_command_lines_is_in_no_lock() -> None:
 def test_the_prebuilt_wheels_are_locked() -> None:
     windows = {paths.IMESH: [components.XATLAS_WHEEL, components.Imesh.wheel()],
                **{c.id: list(c.wheels) for c in components.COMPONENTS if isinstance(c, components._RetopoTool)}}
+    if not prebuilt.WINDOWS:        # (there these are this system's downloads, which their pins below speak for)
+        windows = {}
     for venv_id, files in windows.items():
         for wheel in files:
             if wheel is None or not wheel.is_file():
