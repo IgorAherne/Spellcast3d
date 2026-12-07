@@ -150,12 +150,17 @@ def test_the_gtx_10xxs_attention_is_each_sequences_own(monkeypatch: pytest.Monke
 
 
 def test_the_memory_rule_takes_the_cards_path_and_leaves_the_other_classes_as_they_were() -> None:
-    """sample_mib(tokens, use): a GTX 10xx on int8 + SageAttention is foreseen as any card on both int8 halves (measured
-    inside that rule there); only its fp32 GEMMs (linears not int8) add FP32_GEMMS_MIB, and no other class's path
-    changes."""
+    """sample_mib(tokens, use): a GTX 10xx's SageAttention adds PASCAL_SAGE_KIB_PER_TOKEN to the int8 rule and its fp32
+    GEMMs (linears not int8) FP32_GEMMS_MIB; no other class's numbers change. Its measured peaks lie under it: 3,794 /
+    4,986 / 6,018 MiB reserved at 55 k / 104 k / 131 k tokens."""
+    for tokens, measured in ((55_348, 3794), (103_516, 4986), (130_559, 6018)):
+        pascal = direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "pascal"))
+        assert measured <= pascal < measured + 400, (tokens, pascal)
     for tokens in (24_355, 55_348, 103_516):
         both = direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "ampere"))
-        assert direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "pascal")) == both
+        assert direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "turing")) == both
+        assert direct3d.sample_mib(tokens, direct3d.Kernels(True, True, "pascal")) == pytest.approx(
+            both + tokens * direct3d.PASCAL_SAGE_KIB_PER_TOKEN / 1024)
         exact = {card: direct3d.sample_mib(tokens, direct3d.Kernels(False, False, card))
                  for card in ("ampere", "turing", "pascal")}
         assert exact["ampere"] == exact["turing"] == exact["pascal"] - direct3d.FP32_GEMMS_MIB
