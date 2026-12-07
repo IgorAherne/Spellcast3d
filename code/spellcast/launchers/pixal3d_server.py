@@ -1626,13 +1626,13 @@ def direct3d_paths(models_root: Path) -> Any:
 
 
 def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
-    """What the artist is told when Direct3D-V3 gave up a stage for the card's memory (the engine's notes), else
-    None."""
+    """What the artist is told when Direct3D-V3 gave up a stage for the memory (the engine's notes: their "why" is
+    the engine's words, direct3d.gave_way_words), else None."""
     retreat = (staged or {}).get("retreat")
     if not isinstance(retreat, dict):
         return None
-    return (f"Refined at the {retreat.get('to')} grid: Direct3D-V3 at {retreat.get('from')} needs more video memory "
-            f"than the card has free.")
+    why = retreat.get("why") or f"Direct3D-V3's {retreat.get('from')} level needed more video memory than was free."
+    return f"Refined at the {retreat.get('to')} grid: {why}"
 
 
 def engine_options(models_root: Path, spill: bool = False) -> Any:

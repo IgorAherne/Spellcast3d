@@ -3109,11 +3109,18 @@ def test_a_direct3d_refinement_says_its_stages_and_a_closed_surface_is_not_remes
     steps = hooks.finish(req, closed, {"direct3d": {"stages": [1536], "asked": [], "tokens": 55_348}})
     made = steps.result(steps.state)
     assert made["refine_stages"] == [1536] and made["warning"] is None and asked == [False]
-    retreat = {"stages": [1024], "asked": [], "tokens": 131_000, "retreat": {"from": 1536, "to": 1024, "by": "card"}}
+    why = ("Direct3D-V3's 1536 level needed 4.7 GB of RAM and 3.1 GB was free: close other programs and refine "
+           "again.")
+    retreat = {"stages": [1024], "asked": [], "tokens": 131_000,
+               "retreat": {"from": 1536, "to": 1024, "by": "ram", "needed_mib": 4800, "free_mib": 3200, "why": why}}
     steps = hooks.finish(req, closed, {"direct3d": retreat})
     made = steps.result(steps.state)
     assert made["refine_stages"] == [1024]
-    assert made["warning"] == ("Refined at the 1024 grid: Direct3D-V3 at 1536 needs more video memory than the "
-                               "card has free.")
+    assert made["warning"] == f"Refined at the 1024 grid: {why}"
+    older = {**retreat, "retreat": {"from": 1536, "to": 1024, "by": "card"}}       # an engine without the words
+    steps = hooks.finish(req, closed, {"direct3d": older})
+    made = steps.result(steps.state)
+    assert made["warning"] == ("Refined at the 1024 grid: Direct3D-V3's 1536 level needed more video memory than "
+                               "was free.")
     hooks.finish(req, Staged.DecodedMesh(None, None, None, None, 1536, {}, False), {})
-    assert asked == [False, False, True], "Pixal3D's own decoded surface is remeshed"
+    assert asked == [False, False, False, True], "Pixal3D's own decoded surface is remeshed"
