@@ -778,10 +778,10 @@ class FakeStore:
 
         assert 0 < nbytes <= self.world.ram_room, nbytes
         self._log("lend_pinned", nbytes)
-        return torch.empty(0, dtype=torch.uint8)
+        return torch.empty(min(nbytes, 64), dtype=torch.uint8).as_strided((nbytes,), (0,))
 
-    def give_back(self, nbytes: int) -> None:
-        self._log("give_back", nbytes)
+    def give_back(self, buffer: Any) -> None:
+        self._log("give_back", buffer.numel())
 
 
 class RecordedStore:
@@ -879,9 +879,9 @@ class RecordedStore:
         self._log("lend_pinned", nbytes)
         return self.real.lend_pinned(nbytes)
 
-    def give_back(self, nbytes: int) -> None:
-        self._log("give_back", nbytes)
-        self.real.give_back(nbytes)
+    def give_back(self, buffer: Any) -> None:
+        self._log("give_back", buffer.numel())
+        self.real.give_back(buffer)
 
 
 class FakeHooks:
