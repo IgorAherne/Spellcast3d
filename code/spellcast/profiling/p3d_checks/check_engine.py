@@ -392,6 +392,7 @@ def install_direct3d_fakes() -> None:
 
     direct3d.register, direct3d.tokens, direct3d.condition = register, tokens, condition
     direct3d.sample, direct3d.extract = sample, extract
+    direct3d.host_bytes = lambda config, count: count * 24 * 1024
 
 
 def make_net(name: str) -> Any:
@@ -769,6 +770,19 @@ class FakeStore:
     def stats(self) -> dict:
         return {}
 
+    def pinned_room(self) -> int:
+        return self.world.ram_room
+
+    def lend_pinned(self, nbytes: int) -> Any:
+        import torch
+
+        assert 0 < nbytes <= self.world.ram_room, nbytes
+        self._log("lend_pinned", nbytes)
+        return torch.empty(0, dtype=torch.uint8)
+
+    def give_back(self, nbytes: int) -> None:
+        self._log("give_back", nbytes)
+
 
 class RecordedStore:
     """--real-store: the worktree's own PropStore (store.py; on the CPU, its files in the scratch folder) behind
@@ -857,6 +871,17 @@ class RecordedStore:
 
     def stats(self) -> dict:
         return self.real.stats()
+
+    def pinned_room(self) -> int:
+        return min(self.world.ram_room, self.real.pinned_room())
+
+    def lend_pinned(self, nbytes: int) -> Any:
+        self._log("lend_pinned", nbytes)
+        return self.real.lend_pinned(nbytes)
+
+    def give_back(self, nbytes: int) -> None:
+        self._log("give_back", nbytes)
+        self.real.give_back(nbytes)
 
 
 class FakeHooks:
@@ -950,6 +975,7 @@ class World:
         self.cancel_at: tuple | None = None         # (part, prop id, step): ask for a cancel at that step event
         self.cancel = False
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
+        self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
         self.headroom: int | None = None            # what the loader's headroom_mib answers (None: cannot say)
         self.sizes: dict[str, int] = {}             # the fake loader's size_mib of a loaded network, by its name
         #                                             without the kind (".sv" / ".mv"); 1 when not given
@@ -3916,7 +3942,7 @@ def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh()
             assert world.states() == {"R": state, "A": "done"}, (too_big, world.results)
             if stages is None:
                 assert world.results["R"]["error"]["kind"] == "oom", world.results
-                assert "tokens at 1536" in world.results["R"]["error"]["detail"], world.results
+                assert "tokens at 1024" in world.results["R"]["error"]["detail"], world.results
                 assert not [name for _, name, *_ in world.entries("load") if name.startswith("d3d_t")]
                 continue
             assert world.puts["R"]["notes"]["direct3d"]["stages"] == stages
@@ -3924,6 +3950,36 @@ def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh()
             assert 1024 not in counted or counted[1536] > counted[1024], counted
     finally:
         direct3d.stage_mib = kept
+
+
+@test
+def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
+    """A stage whose forward's page-locked RAM (direct3d.host_bytes) the store cannot lend (pinned_room) does not
+    fit: the 1024 stage alone where 1536's does not, else the prop fails with words that name the RAM. Each stage
+    borrows its bytes from the store and gives the same back, an attempt that ran out of memory too."""
+    from pixal3d.staged import direct3d
+
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0                  # (both stages counted)
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    for short, stages in ((0, [1024]), (1, None)):
+        world = World()
+        world.ram_room = direct3d.host_bytes({}, counted[1024]) - short
+        world.run([request("R")], direct3d=True, paired=False)
+        if stages is None:
+            assert world.states() == {"R": "failed"} and "of RAM" in world.results["R"]["error"]["detail"], \
+                world.results
+            continue
+        assert world.states() == {"R": "done"}, world.results
+        assert world.puts["R"]["notes"]["direct3d"]["stages"] == stages
+    world = World()
+    world.fail_step[("d3d_s1536", "R", 2)] = [oom()]
+    world.run([request("R")], direct3d=True, paired=False)
+    lent = [entry[2] for entry in world.entries("store", "lend_pinned")]
+    given = [entry[2] for entry in world.entries("store", "give_back")]
+    assert len(lent) == 2 and lent == given, (lent, given)
 
 
 @test
