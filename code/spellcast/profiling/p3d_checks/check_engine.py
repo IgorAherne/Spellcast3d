@@ -3936,7 +3936,7 @@ def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh()
             world = World()
             counted.clear()
             world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
-            direct3d.stage_mib = lambda tokens: world.limit + 1 if tokens in [counted[s] for s in too_big
+            direct3d.stage_mib = lambda tokens, use: world.limit + 1 if tokens in [counted[s] for s in too_big
                                                                              if s in counted] else 1
             world.run([request("R"), request("A")], direct3d=True, paired=False)
             assert world.states() == {"R": state, "A": "done"}, (too_big, world.results)
@@ -3997,7 +3997,7 @@ def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() 
     world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
     kept = direct3d.stage_mib
     try:
-        direct3d.stage_mib = lambda tokens: world.limit + 1 if tokens == counted.get(1536) else 1
+        direct3d.stage_mib = lambda tokens, use: world.limit + 1 if tokens == counted.get(1536) else 1
         world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
     finally:
         direct3d.stage_mib = kept
