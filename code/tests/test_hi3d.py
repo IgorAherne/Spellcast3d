@@ -803,3 +803,35 @@ def test_the_release_check_compares_hi3ds_pins(monkeypatch: pytest.MonkeyPatch) 
     report = pr.Report()
     pr.check_hi3d_downloads(report)
     assert report.errors == 1
+
+
+def test_the_release_check_refuses_direct3ds_files_without_an_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """install/models.py DIRECT3D_FILES: a release is refused while a file has no address of our copy; with one, the
+    copy must answer with the pinned size (unreachable: a warning)."""
+    pr = _prepare_release()
+    report = pr.Report()
+    pr.check_direct3d_downloads(report)
+    assert report.errors == sum(1 for _size, _sha, url in models.DIRECT3D_FILES.values() if not url)
+    hosted = {name: (size, sha, f"https://example.org/{name}")
+              for name, (size, sha, _url) in models.DIRECT3D_FILES.items()}
+    monkeypatch.setattr(pr.tool_models, "DIRECT3D_FILES", hosted)
+
+    class Answer:
+        def __init__(self, size: int) -> None:
+            self.headers = {"Content-Length": str(size)}
+
+        def __enter__(self) -> "Answer":
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+    sizes = {url: size for size, _sha, url in hosted.values()}
+    monkeypatch.setattr(pr.urllib.request, "urlopen", lambda request, timeout: Answer(sizes[request.full_url]))
+    report = pr.Report()
+    pr.check_direct3d_downloads(report)
+    assert (report.errors, report.warnings) == (0, 0)
+    sizes[next(iter(sizes))] += 1
+    report = pr.Report()
+    pr.check_direct3d_downloads(report)
+    assert report.errors == 1
