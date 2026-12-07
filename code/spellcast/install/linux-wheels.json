@@ -6,6 +6,7 @@
  },
  "flash_attn": {
   "file": "flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp311-cp311-linux_x86_64.whl",
+  "version": "2.8.3",
   "bytes": 256043372,
   "sha256": "3d41b2fc55753faa7f45d6568ea73a96b96afb48b82994ab9b49bcbcb6c87588"
  },

@@ -35,8 +35,8 @@ fastjsonschema==2.22.2
 filelock==3.32.3
 fire==0.7.1
 flash-attn==2.8.3+cu128torch2.8 ; sys_platform == "win32"
-# (Linux: the version of its wheel in linux-wheels.json)
-flash-attn==2.8.3+cu12torch2.8cxx11abiTRUE ; sys_platform == "linux"
+# (Linux: the version its wheel in linux-wheels.json declares; the file name's local label is not part of it)
+flash-attn==2.8.3 ; sys_platform == "linux"
 Flask==3.1.3
 flatbuffers==25.12.19
 fonttools==4.66.0
