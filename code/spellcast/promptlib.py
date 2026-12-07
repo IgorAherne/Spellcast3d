@@ -27,7 +27,12 @@ MAX_TEXT = 20_000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 # The prompts every library is given once, as a new library has them. "4 views": a sheet the Images stage's "4
 # quadrants" slices into the object's sides. "T 4 views": that sheet for a character to be rigged, arms out.
-# "toon": a look.
+# "toon": a look. The five looks after it ("realistic" ... "miniature") name the object's style and ask for a picture
+# the 3D stage reads well: the whole object on a plain background, even light, no cast shadows. They name no view, so
+# they go with "4 views" and "T 4 views". Each of them describes a material or a finish, which Qwen-Image 2.1 Turbo
+# draws faithfully (a look of few polygons, voxels or old pixelated textures it draws smooth all the same).
+_CLEAN = ("The whole object in view on a plain light grey background, soft even lighting, no cast shadows, no text, "
+          "nothing else in the picture.")
 DEFAULTS: tuple[dict[str, Any], ...] = (
     {"id": "views4", "name": "4 views", "shown": True,
      "text": "shown in an orthographic sheet of four quadrants: front, back, left, right."},
@@ -35,6 +40,26 @@ DEFAULTS: tuple[dict[str, Any], ...] = (
      "text": "standing in a t-pose, shown in an orthographic sheet of four quadrants: front, back, left view, "
              "right view.\nAt the top row the arms are spread to the sides."},
     {"id": "toon", "name": "toon", "shown": True, "text": "a stylized hand-painted cartoon style"},
+    {"id": "style-real", "name": "realistic", "shown": True,
+     "text": "as a realistic, highly detailed PBR 3D game asset: true-to-life proportions, physically accurate "
+             "materials such as wood grain, scratched metal, worn leather and fabric weave, subtle wear on edges, "
+             "sharp high-resolution textures. " + _CLEAN},
+    {"id": "style-clay", "name": "clay", "shown": True,
+     "text": "made in the style of claymation: the object itself sculpted from soft colored plasticine, slightly "
+             "uneven handmade surfaces with subtle fingerprints and tool marks, rounded edges, matte finish, warm "
+             "cheerful colors. " + _CLEAN},
+    {"id": "style-wood", "name": "wood carve", "shown": True,
+     "text": "made in the style of a hand-carved wooden sculpture: the object itself carved from one solid block of "
+             "warm natural wood, visible wood grain and chisel marks, simplified forms, softly polished, no paint and "
+             "no other materials. " + _CLEAN},
+    {"id": "style-chibi", "name": "chibi", "shown": True,
+     "text": "in a cute chibi 3D style: squashed, chunky proportions with an oversized main part and short stubby "
+             "details, soft rounded edges, simple clean shapes, smooth surfaces with bright pastel colors and gentle "
+             "gradients. " + _CLEAN},
+    {"id": "style-mini", "name": "miniature", "shown": True,
+     "text": "made in the style of a hand-painted tabletop miniature: the object itself (not a character or figure) "
+             "as finely sculpted resin, painted with crisp edge highlights, dark washes in the recesses and a slight "
+             "matte sheen. " + _CLEAN},
 )
 # A default that stands right after another one (id -> the other's id) in a library that has both: where it is put
 # when it arrives, and where a library that got it at its end before this rule has it moved to, once.

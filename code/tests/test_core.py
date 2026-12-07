@@ -1236,11 +1236,17 @@ def test_the_prompt_library_is_one_file_for_every_project(api: Any, tmp_path: Pa
 
     _app, client, _adapters = api
     defaults = [dict(d) for d in promptlib.DEFAULTS]
-    assert [(d["name"], d["text"], d["shown"]) for d in defaults] == [
+    assert [(d["name"], d["text"], d["shown"]) for d in defaults[:3]] == [
         ("4 views", "shown in an orthographic sheet of four quadrants: front, back, left, right.", True),
         ("T 4 views", "standing in a t-pose, shown in an orthographic sheet of four quadrants: front, back, left view, "
                       "right view.\nAt the top row the arms are spread to the sides.", True),
         ("toon", "a stylized hand-painted cartoon style", True)]
+    styles = defaults[3:]
+    assert [(d["id"], d["name"], d["shown"]) for d in styles] == [
+        ("style-real", "realistic", True), ("style-clay", "clay", True), ("style-wood", "wood carve", True),
+        ("style-chibi", "chibi", True), ("style-mini", "miniature", True)]
+    assert all(d["text"].endswith(promptlib._CLEAN) and "view" not in d["text"].replace("in view", "")
+               for d in styles), "a look asks for a clean picture and names no view (it goes with the view sheets)"
     assert all(len(d["name"]) <= promptlib.MAX_NAME for d in defaults), "a default's chip is not cut short"
     assert client.get("/api/prompt-library").json() == {"prompts": defaults}, "a new library starts with the defaults"
     sent = [{"id": "a1", "name": "  hand-painted  ", "text": "hand-painted style, soft light", "shown": True},
@@ -1266,13 +1272,14 @@ def test_the_prompt_library_is_one_file_for_every_project(api: Any, tmp_path: Pa
     assert client.get("/api/prompt-library").json()["prompts"] == [*saved, *defaults[1:]]
     (tmp_path / "prompt-library.json").write_text(json.dumps({"prompts": saved, "offered": ["views4", "toon"]}),
                                                   encoding="utf-8")
-    assert client.get("/api/prompt-library").json()["prompts"] == [*saved, defaults[1]], "the third reaches a library of two"
+    assert client.get("/api/prompt-library").json()["prompts"] == [*saved, defaults[1], *styles], \
+        "the ones it was not offered reach a library of two"
     # "T 4 views" stands right after "4 views": where it arrives in a library that has that one ...
-    views4, tpose4, toon = defaults
+    views4, tpose4, toon, *_ = defaults
     library = tmp_path / "prompt-library.json"
     library.write_text(json.dumps({"prompts": [saved[0], views4, toon, saved[1]], "offered": ["views4", "toon"]}),
                        encoding="utf-8")
-    assert client.get("/api/prompt-library").json()["prompts"] == [saved[0], views4, tpose4, toon, saved[1]]
+    assert client.get("/api/prompt-library").json()["prompts"] == [saved[0], views4, tpose4, toon, saved[1], *styles]
     # ... and where a library that got it at its end (before it had a place) has it moved to, once
     library.write_text(json.dumps({"prompts": [saved[0], views4, toon, tpose4], "offered": offered}), encoding="utf-8")
     assert client.get("/api/prompt-library").json()["prompts"] == [saved[0], views4, tpose4, toon]
@@ -1282,8 +1289,14 @@ def test_the_prompt_library_is_one_file_for_every_project(api: Any, tmp_path: Pa
     assert client.get("/api/prompt-library").json()["prompts"] == [views4, toon, tpose4], "placed once: left where it is"
     library.write_text(json.dumps({"prompts": [views4, saved[0], tpose4], "offered": ["views4", "tpose4"],
                                    "placed": ["tpose4"]}), encoding="utf-8")
-    assert client.get("/api/prompt-library").json()["prompts"] == [views4, saved[0], tpose4, toon], \
+    assert client.get("/api/prompt-library").json()["prompts"] == [views4, saved[0], tpose4, toon, *styles], \
         "also when another default arrives later"
+    # The looks reach a library made before them, at its end, once; one the artist made with the same id is kept.
+    mine = {**styles[1], "text": "my own clay"}
+    library.write_text(json.dumps({"prompts": [views4, tpose4, toon, mine], "offered": ["views4", "tpose4", "toon"],
+                                   "placed": ["tpose4"]}), encoding="utf-8")
+    assert client.get("/api/prompt-library").json()["prompts"] == [views4, tpose4, toon, mine, styles[0], *styles[2:]]
+    assert client.get("/api/prompt-library").json()["prompts"] == [views4, tpose4, toon, mine, styles[0], *styles[2:]]
     (tmp_path / "prompt-library.json").write_text("{broken", encoding="utf-8")
     assert client.get("/api/prompt-library").json() == {"prompts": defaults}
     assert (tmp_path / "prompt-library.unreadable.json").read_text(encoding="utf-8") == "{broken"
