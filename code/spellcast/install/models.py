@@ -561,29 +561,42 @@ def hi3d_code() -> Path:
 # download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
 # models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT; their README beside them) and
 # DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside it). Each file: (bytes,
-# SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty.
+# SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty. The
+# copies are the assets of the Direct3D-V3 fork's "weights" release, whose text says where each file comes from.
 _D3D = paths.DIRECT3D_STAGES
+_D3D_COPIES = "https://github.com/IgorAherne/Direct3D-V3/releases/download/weights/"
 DIRECT3D_FILES: dict[str, tuple[int, str, str]] = {
-    f"{_D3D}/model_index.json": (253, "8fb279b44bd1fd3de61bb25d50c5cc3765169f8e008b7f12fb7b7b6e2ffd0001", ""),
-    f"{_D3D}/README.md": (5_436, "0fbf2840037b637a41266bf3ff41ffd563e3baf14d775aa15770b2b5a5bb6b23", ""),
+    f"{_D3D}/model_index.json": (253, "8fb279b44bd1fd3de61bb25d50c5cc3765169f8e008b7f12fb7b7b6e2ffd0001",
+                                 _D3D_COPIES + "stages-w8g32.model_index.json"),
+    f"{_D3D}/README.md": (5_436, "0fbf2840037b637a41266bf3ff41ffd563e3baf14d775aa15770b2b5a5bb6b23",
+                          _D3D_COPIES + "stages-w8g32.README.md"),
     f"{_D3D}/shape_transformers_512/config.json":
-        (540, "8a5406931c1be76f4d6da3aa39823b80c157d732778223ea68de124d91be90ba", ""),
+        (540, "8a5406931c1be76f4d6da3aa39823b80c157d732778223ea68de124d91be90ba",
+         _D3D_COPIES + "shape_transformers_512.config.json"),
     f"{_D3D}/shape_transformers_512/model.safetensors":
-        (1_403_608_874, "1c93e246a96b68e764956bfe8284ff439b75a1f82879a4b1ef97f3bc98c87457", ""),
+        (1_403_608_874, "1c93e246a96b68e764956bfe8284ff439b75a1f82879a4b1ef97f3bc98c87457",
+         _D3D_COPIES + "shape_transformers_512.w8g32.safetensors"),
     f"{_D3D}/shape_transformers_1024/config.json":
-        (542, "a0bd7f2825f7696fad6772b8cf48bd2779b6d8749cc45eb47a238bc5a20f4aca", ""),
+        (542, "a0bd7f2825f7696fad6772b8cf48bd2779b6d8749cc45eb47a238bc5a20f4aca",
+         _D3D_COPIES + "shape_transformers_1024.config.json"),
     f"{_D3D}/shape_transformers_1024/model.safetensors":
-        (1_403_608_874, "8e1964ca007565122dab83b1468d35556735d52954ed933d66dd16d031d5afdd", ""),
+        (1_403_608_874, "8e1964ca007565122dab83b1468d35556735d52954ed933d66dd16d031d5afdd",
+         _D3D_COPIES + "shape_transformers_1024.w8g32.safetensors"),
     f"{_D3D}/shape_transformers_1536/config.json":
-        (542, "5a2cab966069922b71ea0f9573f4b93fd1dc7584b8d6afc17a0d1d6a7df0ab46", ""),
+        (542, "5a2cab966069922b71ea0f9573f4b93fd1dc7584b8d6afc17a0d1d6a7df0ab46",
+         _D3D_COPIES + "shape_transformers_1536.config.json"),
     f"{_D3D}/shape_transformers_1536/model.safetensors":
-        (1_403_608_874, "0dc7e6e594160880e53e40fd2c22f9413d5095afef0ecc6a48697aad88ee0837", ""),
+        (1_403_608_874, "0dc7e6e594160880e53e40fd2c22f9413d5095afef0ecc6a48697aad88ee0837",
+         _D3D_COPIES + "shape_transformers_1536.w8g32.safetensors"),
     f"{paths.DIRECT3D_ENCODER}/config.json":
-        (744, "35770e98e425c9383534bcbfa7f3b7a3cb1d943f6d26a37d7d19fea0735eab57", ""),
+        (744, "35770e98e425c9383534bcbfa7f3b7a3cb1d943f6d26a37d7d19fea0735eab57",
+         _D3D_COPIES + "dinov3-vith16plus-fp16.config.json"),
     f"{paths.DIRECT3D_ENCODER}/model.safetensors":
-        (1_681_247_112, "1f641164f2fdadfa69b9c911d95d7a333171731fa3ba9c011f94866a42eac0d5", ""),
+        (1_681_247_112, "1f641164f2fdadfa69b9c911d95d7a333171731fa3ba9c011f94866a42eac0d5",
+         _D3D_COPIES + "dinov3-vith16plus-fp16.safetensors"),
     f"{paths.DIRECT3D_ENCODER}/LICENSE.md":
-        (7_503, "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e", ""),
+        (7_503, "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e",
+         _D3D_COPIES + "dinov3-vith16plus.LICENSE.md"),
 }
 DIRECT3D_BOLD: tuple[str, ...] = tuple(name for name in DIRECT3D_FILES if "/shape_transformers_512/" in name)
 # The shape encoder's entries as Direct3D-V3's download names them, from models/direct3d.
