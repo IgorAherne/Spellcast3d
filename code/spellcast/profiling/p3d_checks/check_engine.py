@@ -4052,7 +4052,8 @@ def a_finished_sampling_is_never_lost_to_its_surface() -> None:
 def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -> None:
     """sample_mib's largest-window term: an RTX 20xx's padded SageAttention copies a window whole (Turing's
     WINDOW_KIB_PER_TOKEN, only where its int8 attention runs); an RTX 30xx's and the exact paths count tokens alone.
-    The four props measured on an RTX 2060 SUPER lie under the rule (tokens, largest window, reserved MiB)."""
+    The four props measured on an RTX 2060 SUPER lie under the rule (tokens, largest window, reserved MiB); a GTX
+    10xx's padded SageAttention the same with its own figure (PASCAL_WINDOW_KIB_PER_TOKEN)."""
     from pixal3d.staged import direct3d
 
     both = direct3d.Kernels(True, True, "turing")
@@ -4061,7 +4062,16 @@ def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -
         rule = direct3d.sample_mib(tokens, both, largest)
         assert measured <= rule < measured + 1_200, (tokens, rule)       # (16.7 KiB a token there against 27.5)
         assert rule - direct3d.sample_mib(tokens, both) == largest * direct3d.TURING_WINDOW_KIB_PER_TOKEN / 1024
-    for use in (direct3d.Kernels(True, True, "ampere"), direct3d.Kernels(False, False, "turing")):
+    # a GTX 10xx's padded SageAttention, measured under the 8 GB cap: Boy, mech, Ork, Knight at 1536, the Tree at 1024
+    pascal = direct3d.Kernels(True, True, "pascal")
+    for tokens, largest, measured in ((55_348, 30_818, 3_780), (103_516, 43_156, 5_084), (130_983, 59_811, 5_828),
+                                      (119_108, 79_712, 5_710), (130_559, 41_096, 6_036)):
+        rule = direct3d.sample_mib(tokens, pascal, largest)
+        assert measured <= rule < measured + 600, (tokens, rule)
+        window = largest * direct3d.PASCAL_WINDOW_KIB_PER_TOKEN / 1024
+        assert abs(rule - direct3d.sample_mib(tokens, pascal) - window) < 1e-6
+    for use in (direct3d.Kernels(True, True, "ampere"), direct3d.Kernels(False, False, "turing"),
+                direct3d.Kernels(False, False, "pascal")):
         assert direct3d.sample_mib(100_000, use, 90_000) == direct3d.sample_mib(100_000, use), use
     assert direct3d.stage_mib(100_000, both, 90_000) == direct3d.sample_mib(100_000, both, 90_000)
 
