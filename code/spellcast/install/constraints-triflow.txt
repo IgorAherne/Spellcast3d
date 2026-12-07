@@ -4,8 +4,8 @@
 # versions and nothing else (install/venv_locks.py).
 # Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
 # on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
-# A line marked sys_platform is that system's alone. Linux's lines are derived, not read from a Linux install:
-# each says from what.
+# A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
+# install made by the installer on Linux.
 accelerate==1.14.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
@@ -157,3 +157,6 @@ hf-xet==1.6.0 ; sys_platform == "linux"
 # (Linux, derived: ipython's dependency there and pexpect's; their newest releases)
 pexpect==4.9.0 ; sys_platform == "linux"
 ptyprocess==0.7.0 ; sys_platform == "linux"
+# (Linux: open3d's dependencies there)
+addict==2.4.0 ; sys_platform == "linux"
+pyquaternion==0.9.9 ; sys_platform == "linux"
