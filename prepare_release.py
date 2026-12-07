@@ -168,8 +168,9 @@ SYSTEM_MUST_HAVE = {"windows": (*layout.SCRIPTS["windows"], "tools/python/python
 # A release's text files: Windows' are checked out with CRLF, Linux' as committed (LF); each keeps that setting in
 # its own .git config, so that git sees no file as edited whatever the user's own Git config says.
 AUTOCRLF = {"windows": "true", "linux": "false"}
-# Hi3D's code (code/hi3d) is a submodule once .gitmodules names it: then a release must have it too (verify_staging).
-HI3D_SUBMODULE = ("code/hi3d", tool_models.HI3D_CODE_LANDMARK)
+# The refiners' code (code/hi3d, code/direct3d) is a submodule once .gitmodules names it: then a release must have it
+# too (verify_staging).
+REFINER_SUBMODULES = {"code/hi3d": tool_models.HI3D_CODE_LANDMARK, "code/direct3d": paths.DIRECT3D_CODE_LANDMARK}
 SUBMODULE_LANDMARKS = {"code/forge": "launch.py", "code/pixal3d": "app.py",
                        "code/instant-meshes": "pyproject.toml", "code/lato2": "scripts/e2e_inference.py",
                        TRIFLOW: "inference.py",
@@ -1646,6 +1647,31 @@ def check_hi3d_downloads(r: Report) -> None:
             r.ok(f"{repo}@{revision[:7]}: {len(files)} file(s) as pinned")
 
 
+def check_direct3d_downloads(r: Report) -> None:
+    """Every file of Direct3D-V3's downloads (install/models.py DIRECT3D_FILES) has the address of our copy, and that
+    copy answers with the pinned size; the downloads check every SHA-256 anyway. No network: a warning."""
+    r.section("Direct3D-V3's downloads")
+    empty = [name for name, (_size, _sha, url) in tool_models.DIRECT3D_FILES.items() if not url]
+    for name in empty:
+        r.fail(f"{name} has no address to download it from: fill it in code/spellcast/install/models.py "
+               f"DIRECT3D_FILES")
+    bad = 0
+    for name, (size, _sha, url) in tool_models.DIRECT3D_FILES.items():
+        if not url:
+            continue
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as answer:
+                length = answer.headers.get("Content-Length")
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            r.warn(f"could not reach {url} ({e}); check again online")
+            continue
+        if length is not None and int(length) != size:
+            bad += 1
+            r.fail(f"{url} is {length} bytes, not the pinned {size}: check code/spellcast/install/models.py")
+    if not empty and not bad:
+        r.ok(f"{len(tool_models.DIRECT3D_FILES)} file(s) with their addresses")
+
+
 def cmd_check(_args: argparse.Namespace) -> int:
     manifest = load_manifest()
     r = Report()
@@ -1659,6 +1685,7 @@ def cmd_check(_args: argparse.Namespace) -> int:
     check_qwen_downloads(r)
     check_linux_wheels(r)
     check_hi3d_downloads(r)
+    check_direct3d_downloads(r)
     check_files(r)
     print(f"\n{r.errors} error(s), {r.warnings} warning(s).")
     if r.errors:
@@ -1889,7 +1916,8 @@ def rel_to(path: Path, base: Path) -> str:
 
 def verify_staging(staging: Path, strict: bool, system: str = "windows") -> None:
     missing = [f for f in (*RELEASE_MUST_HAVE, *SYSTEM_MUST_HAVE[system]) if not (staging / f).is_file()]
-    landmarks = {**SUBMODULE_LANDMARKS, **dict([HI3D_SUBMODULE] if HI3D_SUBMODULE[0] in dict(submodules()) else [])}
+    declared = dict(submodules())
+    landmarks = {**SUBMODULE_LANDMARKS, **{sub: mark for sub, mark in REFINER_SUBMODULES.items() if sub in declared}}
     missing += [f"{sub}/{landmark}" for sub, landmark in landmarks.items()
                 if not (staging / sub / landmark).is_file()]
     sidecar = staging / WHEEL_SIDECAR.relative_to(ROOT)
@@ -1943,8 +1971,8 @@ def verify_staging(staging: Path, strict: bool, system: str = "windows") -> None
 
 
 def print_sizes(staging: Path) -> None:
-    parts = ["tools/python", "tools/git", "code/forge", "code/pixal3d", "code/hi3d", "code/instant-meshes",
-             "code/lato2", "code/triflow", "code/whl"]
+    parts = ["tools/python", "tools/git", "code/forge", "code/pixal3d", "code/hi3d", "code/direct3d",
+             "code/instant-meshes", "code/lato2", "code/triflow", "code/whl"]
     total, files = tree_size(staging)
     print(f"\nStaging folder {staging}: {files:,} files, {mb(total)}")
     counted = 0

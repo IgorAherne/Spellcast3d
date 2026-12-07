@@ -101,7 +101,7 @@ def test_the_pins_follow_the_hubs_sizes_and_name_their_sources(tmp_path: Path) -
         "flux-3-image-klein-Q6_K.gguf", "flux-3-image-klein-Q8_0.gguf"]
     assert models.flux3_manifest(QUALITY, tmp_path) == PINS == models.optional_manifest("flux3", QUALITY, tmp_path)
     assert models.optional_manifest("full", QUALITY, tmp_path) == models.qwen_full_manifest(QUALITY, tmp_path)
-    assert models.OPTIONAL_MODELS == ("full", "flux3", "hi3d") and model_downloads.MODELS["flux3"].folder == paths.MODELS_FLUX3
+    assert models.OPTIONAL_MODELS == ("full", "flux3", "hi3d", "direct3d", "direct3d_bold") and model_downloads.MODELS["flux3"].folder == paths.MODELS_FLUX3
     assert paths.MODELS_FLUX3 == paths.MODELS / "flux3-klein"
     assert models.FLUX3_SOURCES[VAE] == ("Comfy-Org/Flux-2-Klein-4B", "533c4cbc3d3b89af1743d9466c434e89810391c0",
                                          "split_files/vae/flux2-vae.safetensors")

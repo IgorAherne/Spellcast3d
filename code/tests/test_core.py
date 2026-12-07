@@ -405,11 +405,11 @@ def test_projects_and_props(tmp_path: Path) -> None:
     renamed = store.patch_prop("Castle props", first["id"], {"name": "  Big barrel "})
     assert renamed["name"] == "Big barrel"
 
-    ui = store.patch_ui("Castle props", {"ui": {"stage": "retopo", "panel": {"open": True}}})["ui"]
+    ui = store.patch_project("Castle props", {"ui": {"stage": "retopo", "panel": {"open": True}}})["ui"]
     assert ui == {"stage": "retopo", "panel": {"open": True}}
-    assert store.patch_ui("Castle props", {"ui": {"panel": {"wide": 1}}})["ui"]["panel"] == {"open": True, "wide": 1}
+    assert store.patch_project("Castle props", {"ui": {"panel": {"wide": 1}}})["ui"]["panel"] == {"open": True, "wide": 1}
     with pytest.raises(ProjectError):
-        store.patch_ui("Castle props", {"name": "other"})
+        store.patch_project("Castle props", {"name": "other"})
 
     listed = store.list_projects()
     assert listed == [{"id": "Castle props", "name": "Castle props", "untitled": False, "prop_count": 2,

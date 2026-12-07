@@ -267,9 +267,9 @@ def test_the_download_waits_for_an_installer_that_works_on_qwen(tmp_path: Path) 
 
     installer = Installer()
     dl.bg.install = installer                                   # type: ignore[assignment]
-    assert dl.bg._installer_busy()
+    assert dl.bg._held()
     installer.working = False                                   # it works on another tool: no reason to wait
-    assert not dl.bg._installer_busy()
+    assert not dl.bg._held()
 
 
 def test_the_download_needs_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

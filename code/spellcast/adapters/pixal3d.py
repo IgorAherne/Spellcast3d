@@ -45,9 +45,10 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (DEFAULT_REFINER, DIRECT3D_STAGES, GEOMETRIES, REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER,
-                        ProjectError, effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, parked,
-                        refine_passes, refine_side, refine_textured, refined_after, refinements, tileable_prop)
+from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES, REFINERS, UNREFINED,
+                        VIEW_NAMES, VIEW_ORDER, ProjectError, direct3d_stages, effective_views, front_given, mesh_fresh,
+                        mesh_geometry, mesh_source, parked, refine_passes, refine_side, refine_textured, refined_after,
+                        refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -106,8 +107,8 @@ REFINE_OLDER_PICTURE = ("This prop's 3D model was made from another picture than
 REFINE_NEEDS_HI3D = ("Hi3D’s AI models are not on this PC yet, so this 3D model could not be refined. Refine it once "
                      "their download is through (3D-Refine shows how far it is).")
 # A 3D-Refine job's parameter "refiner": "direct3d" refines with Direct3D-V3 instead of Hi3D (projects.REFINERS), in
-# the stages "refine_stages" names (projects.DIRECT3D_STAGES; none: the highest stage alone that the card fits). Its
-# code is code/direct3d, its AI models models/direct3d (paths.DIRECT3D_FILES, models.direct3d_on_disk).
+# the way "refine_way" names (projects.DIRECT3D_WAYS: the stages direct3d_stages gives for each prop's grid). Its code
+# is code/direct3d, its AI models models/direct3d (install/models.py DIRECT3D_FILES, direct3d_on_disk).
 REFINE_NEEDS_DIRECT3D = ("Direct3D-V3’s AI models are not on this PC yet, so this 3D model could not be refined with "
                          "it. Refine it with Hi3D, or once Direct3D-V3’s download is through.")
 DIRECT3D_NOT_HERE = ("Direct3D-V3 is not part of this Spellcast3D yet, so this 3D model could not be refined with it. "
@@ -182,11 +183,9 @@ class Pixal3DAdapter(ToolAdapter):
         refiner = settings.get("refiner", DEFAULT_REFINER)
         if refiner not in REFINERS:
             raise StageError("A 3D model is refined by Hi3D or Direct3D-V3. Reload the page and pick one again.")
-        stages = settings.get("refine_stages")
-        if stages is not None and (refiner != "direct3d" or not isinstance(stages, list)
-                                   or tuple(stages) not in DIRECT3D_STAGES):
-            raise StageError("Direct3D-V3 refines a model in rising stages of 512, 1024 and 1536. Reload the page and "
-                             "try again.")
+        if settings.get("refine_way") is not None and (refiner != "direct3d"
+                                                       or settings["refine_way"] not in DIRECT3D_WAYS):
+            raise StageError("Direct3D-V3 refines a model Faithful or Bold. Reload the page and pick again.")
 
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
@@ -361,7 +360,8 @@ class Pixal3DAdapter(ToolAdapter):
         seed = (made.get("stats") or {}).get("seed")
         passes = refine_passes(made)
         refiner = params.get("refiner", DEFAULT_REFINER)
-        how = ({"geometry": "direct3d", "refine_passes": [], "refine_stages": list(params.get("refine_stages") or [])}
+        how = ({"geometry": "direct3d", "refine_passes": [],
+                "refine_stages": list(direct3d_stages(params.get("refine_way", DEFAULT_DIRECT3D_WAY), passes[-1]))}
                if refiner == "direct3d" else {"geometry": "hi3d", "refine_passes": list(passes)})
         own = {"image_path": str(model.resolve()), "refine_imported": True,
                "refine_all_round": params.get("refine_all_round") is True} if made.get("imported") else {}
@@ -412,7 +412,8 @@ class Pixal3DAdapter(ToolAdapter):
             passes = request.body["refine_passes"] if request.body["geometry"] == "hi3d" \
                 else [_count(ran[-1] if ran else None, request.body["resolution"])]
             patch.update(geometry=was.get("geometry"), source=was.get("source"), imported=was.get("imported"),
-                         unrefined=f"mesh/{UNREFINED}", refined=refined_after(was, passes, side))
+                         unrefined=f"mesh/{UNREFINED}",
+                         refined=refined_after(was, passes, side, request.body["geometry"]))
         return patch
 
     async def _start(self, ctx: BatchContext, requests: dict[str, _Request]) -> None:
@@ -648,7 +649,7 @@ def _failure(error: Any, request: _Request) -> str:
     if error.get("kind") == "missing_file" and request.body.get("geometry") == "hi3d" and not models.hi3d_on_disk():
         return HI3D_NOT_HERE if not paths.hi3d_code_here() else REFINE_NEEDS_HI3D if refining else HI3D_MISSING
     if error.get("kind") == "missing_file" and request.body.get("geometry") == "direct3d" \
-            and not models.direct3d_on_disk():
+            and not models.direct3d_on_disk(bold=512 in request.body.get("refine_stages", ())):
         here = (paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file()
         return REFINE_NEEDS_DIRECT3D if here else DIRECT3D_NOT_HERE
     detail = error.get("detail")

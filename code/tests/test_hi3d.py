@@ -726,6 +726,42 @@ def test_hi3d_code_is_checked_out_once_gitmodules_names_it(tmp_path: Path, monke
     assert components.hi3d_work() is None
 
 
+
+def test_direct3d_code_is_checked_out_with_pixal3d_once_gitmodules_names_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Direct3D-V3's code, the submodule code/direct3d, comes with Pixal3D's install and repair as Hi3D's does
+    (a few MB; its AI models are 3D-Refine's own download): nothing while .gitmodules names it not, a warning where
+    the checkout fails, nothing more to do once it is there. Hi3D's checkout is not touched by it."""
+    root = tmp_path / "sc3d"
+    (root / "code").mkdir(parents=True)
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.setattr(paths, "HI3D_DIR", root / "code" / "hi3d")
+    monkeypatch.setattr(paths, "DIRECT3D_DIR", root / "code" / "direct3d")
+    checkouts: list[tuple[Path, str, str]] = []
+    monkeypatch.setattr(components, "checkout_submodule",
+                        lambda ctx, folder, marker, title: checkouts.append((folder, marker, title)))
+    pixal = components.Pixal3D()
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert checkouts == [] and components.direct3d_work() is None
+    (root / ".gitmodules").write_text('[submodule "direct3d"]\n\tpath = code/direct3d\n'
+                                      '\turl = https://example/direct3d.git\n', encoding="utf-8")
+    assert components.direct3d_submodule() and not components.hi3d_submodule()
+    assert "not checked out" in components.direct3d_work()
+    pixal._checkout_hi3d(_RecordingCtx())
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert checkouts == [(root / "code" / "direct3d", "direct3d/__init__.py", "Direct3D-V3")]
+
+    def fails(*args: Any) -> None:
+        raise components.InstallError("no git here")
+
+    monkeypatch.setattr(components, "checkout_submodule", fails)
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert "Warning: Direct3D-V3's code could not be put into code\\direct3d (no git here)" in capsys.readouterr().out
+    (root / "code" / "direct3d" / "direct3d").mkdir(parents=True)
+    (root / "code" / "direct3d" / "direct3d" / "__init__.py").write_text("", encoding="utf-8")
+    assert components.direct3d_work() is None
+
+
 # ---- the release ------------------------------------------------------------------------------------------------
 
 @functools.cache

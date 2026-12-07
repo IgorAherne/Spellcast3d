@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import struct
 import sys
@@ -19,9 +20,10 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (DIRECT3D_STAGES, MADE_AGAIN, REFINE_PASSES, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
-                                ProjectError, ProjectStore, mesh_grid, mesh_source, parked, refine_choices,
-                                refine_passes, refined_models, refinements)
+from spellcast.projects import (DEFAULT_REFINE, DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN, REFINE_PASSES, REFINED_KEPT,
+                                UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED, ProjectError, ProjectStore, direct3d_stages,
+                                mesh_grid, mesh_source, parked, refine_choices, refine_passes, refined_by,
+                                refined_models, refinements)
 from spellcast.server import MODEL_STAGES
 from test_core import PNG
 from test_sculpt_hub import MODEL, TRIANGLE, UP, glb_bytes, hub  # noqa: F401  (the fixture)
@@ -73,7 +75,7 @@ def test_refine_is_a_stage_of_the_page_whose_work_is_the_3d_stages(tmp_path: Pat
     assert paths.SKIPPABLE_STAGES[0] == "refine"
     store, _pid, _folder = a_prop(tmp_path)
     # the page may stand in it: a project saved there opens there
-    store.patch_ui("P", {"ui": {"stage": "refine"}})
+    store.patch_project("P", {"ui": {"stage": "refine"}})
     assert ProjectStore(tmp_path / "projects").get_project("P")["ui"]["stage"] == "refine"
     adapter = Pixal3DAdapter()
     adapter.check_settings("mesh", {"refine": True})
@@ -202,7 +204,8 @@ def test_the_refined_model_takes_the_models_place_and_the_models_before_it_are_k
     assert mesh["glb"] == MODEL and (folder / MODEL).read_bytes() == REFINED + b"\x01"
     assert (folder / "mesh" / UNREFINED).read_bytes() == MADE and mesh["unrefined"] == f"mesh/{UNREFINED}"
     assert mesh["geometry"] == "pixal3d", "the model stays the one its geometry made"
-    assert mesh["refined"] == {"passes": [1536], "sides": ["front"], "kept": [None], "current": 1, "before": as_made}
+    assert mesh["refined"] == {"passes": [1536], "sides": ["front"], "refiners": ["hi3d"], "kept": [None], "current": 1,
+                               "before": as_made}
     assert (mesh["stats"]["seconds"], mesh["stats"]["resolution"]) == (500.0, 1536)
     assert store.get_prop("P", pid)["retopo"]["stale"] is True, "what was made from the model is of an older one"
     assert (refined_models(mesh), refinements(mesh)[1]) == ([MODEL], 1)
@@ -720,7 +723,7 @@ def test_a_first_record_that_holds_only_the_number_of_its_passes_is_read_as_that
     projects._normalize_mesh(block, {}, True)
     assert block["refined"]["passes"] == [1536, 1536]
     assert projects.refined_sides(block) == ["front", "front"] and projects.refine_side(block, True) == "back"
-    after = projects.refined_after(block, (1536,), "back")
+    after = projects.refined_after(block, (1536,), "back", "hi3d")
     assert (len(after["passes"]), after["sides"], len(after["kept"]), after["current"]) == (3, ["front", "front", "back"], 3, 3)
 
 
@@ -1084,23 +1087,25 @@ def test_a_map_that_repeats_is_drawn_without_a_line_where_it_wraps(tmp_path: Pat
     assert len(tone) > 10_000 and tone.max() - tone.min() <= 2, (tone.min(), tone.max())
 
 
-def test_a_refinement_asked_of_direct3d_names_it_and_its_stages_and_records_the_stage_that_made_it(
+def test_a_refinement_asked_of_direct3d_names_it_and_the_stages_of_its_way_and_records_who_made_it(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The job's "refiner": "direct3d" sends Direct3D-V3 with the stages asked for (none: the engine plans them) and
-    no Hi3D passes; Hi3D stays the refiner of a job that names none. The refinement is recorded as one pass, at the
-    grid of the last stage that ran (the launcher's result says which); a missing model or code has its own words."""
+    """The job's "refiner": "direct3d" sends Direct3D-V3 with the stages of its way for the prop's grid
+    (projects.direct3d_stages: Faithful the grid's stage alone, the default; Bold from 512 up to it) and no Hi3D
+    passes; Hi3D stays the refiner of a job that names none. The refinement is recorded as one pass, at the grid of
+    the last stage that ran (the launcher's result says which), with its refiner; a missing model or code has its own
+    words, Bold's stage its own check."""
     store, pid, folder = a_prop(tmp_path)
     adapter = Pixal3DAdapter()
     prop = store.get_prop("P", pid)
     body = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder).body
     assert (body["geometry"], body["refine_stages"], body["refine_passes"], body["resolution"]) == \
-        ("direct3d", [], [], 1536)
-    body = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_stages": [1024, 1536]}, folder).body
-    assert body["refine_stages"] == [1024, 1536]
+        ("direct3d", [1536], [], 1536)
+    body = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_way": "bold"}, folder).body
+    assert body["refine_stages"] == [512, 1024, 1536]
     assert adapter._request(prop, {"refine": True}, folder).body["geometry"] == "hi3d"
-    adapter.check_settings("mesh", {"refine": True, "refiner": "direct3d", "refine_stages": [512, 1024]})
-    for wrong in ({"refiner": "vecshape"}, {"refiner": "direct3d", "refine_stages": [1536, 512]},
-                  {"refine_stages": [1536]}):
+    adapter.check_settings("mesh", {"refine": True, "refiner": "direct3d", "refine_way": "faithful"})
+    for wrong in ({"refiner": "vecshape"}, {"refiner": "direct3d", "refine_way": "wild"},
+                  {"refine_way": "bold"}, {"refiner": "hi3d", "refine_way": "bold"}):
         with pytest.raises(StageError):
             adapter.check_settings("mesh", {"refine": True, **wrong})
     request = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder)
@@ -1109,11 +1114,43 @@ def test_a_refinement_asked_of_direct3d_names_it_and_its_stages_and_records_the_
     result = {"seconds": 400.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": True,
               "resolution": 1536, "refine_stages": [1024]}
     asyncio.run(adapter._complete(Batch(store), item, request, result))
-    refined = store.get_prop("P", pid)["mesh"]["refined"]
-    assert refined["passes"] == [1024] and refined["sides"] == ["front"], refined
+    mesh = store.get_prop("P", pid)["mesh"]
+    refined = mesh["refined"]
+    assert (refined["passes"], refined["sides"], refined["refiners"]) == ([1024], ["front"], ["direct3d"]), refined
+    assert refined_by(mesh) == ["direct3d"] and refined_by({**mesh, "refined": {"passes": [1536]}}) == ["hi3d"]
     missing = {"kind": "missing_file", "detail": "Direct3D-V3's networks are not installed."}
-    monkeypatch.setattr(pixal3d.models, "direct3d_on_disk", lambda: False)
-    assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE or \
-        pixal3d._failure(missing, request) == pixal3d.REFINE_NEEDS_DIRECT3D
+    asked = []
+    monkeypatch.setattr(pixal3d.models, "direct3d_on_disk", lambda bold=False: asked.append(bold) or False)
+    assert pixal3d._failure(missing, request) in (pixal3d.DIRECT3D_NOT_HERE, pixal3d.REFINE_NEEDS_DIRECT3D)
+    bold = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_way": "bold"}, folder)
+    pixal3d._failure(missing, bold)
+    assert asked == [False, True], "Bold's stage is checked for a Bold job"
     monkeypatch.setattr(pixal3d.paths, "direct3d_code", lambda: tmp_path / "nowhere")
     assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE
+
+
+def test_the_refine_settings_are_the_projects_hi3d_at_first(tmp_path: Path) -> None:
+    """project.json "refine" (projects.refine_settings): Hi3D and Faithful for a new project and for one saved
+    before there was a choice; PATCH /api/projects/{project} changes either key, refuses what is none, and the
+    project keeps it when read again."""
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project("P")
+    assert store.get_project("P")["refine"] == DEFAULT_REFINE == {"refiner": "hi3d", "way": "faithful"}
+    assert store.patch_project("P", {"refine": {"refiner": "direct3d"}})["refine"] == \
+        {"refiner": "direct3d", "way": "faithful"}
+    assert store.patch_project("P", {"refine": {"way": "bold"}})["refine"] == {"refiner": "direct3d", "way": "bold"}
+    for wrong in ({"refiner": "vecshape"}, {"way": "wild"}, {"seed": 1}):
+        with pytest.raises(ProjectError):
+            store.patch_project("P", {"refine": wrong})
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"] == {"refiner": "direct3d", "way": "bold"}
+    file = tmp_path / "projects" / "P" / "project.json"
+    data = json.loads(file.read_text(encoding="utf-8"))
+    del data["refine"]
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert store.get_project("P")["refine"] == DEFAULT_REFINE
+    store.create_project("Q")
+    assert store.get_project("Q")["refine"] == DEFAULT_REFINE, "another project starts with Hi3D"
+    assert [direct3d_stages(way, grid) for way in DIRECT3D_WAYS for grid in (1024, 1536)] == \
+        [(1024,), (1536,), (512, 1024), (512, 1024, 1536)]
+    assert all(stages in DIRECT3D_STAGES for way in DIRECT3D_WAYS for stages in
+               (direct3d_stages(way, 1024), direct3d_stages(way, 1536)))

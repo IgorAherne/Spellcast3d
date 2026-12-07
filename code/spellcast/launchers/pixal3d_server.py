@@ -1607,15 +1607,17 @@ HI3D_NEEDED = (
 
 
 def direct3d_paths(models_root: Path) -> Any:
-    """Where Direct3D-V3's code and networks lie (spellcast.paths names them: DIRECT3D_FILES in models/direct3d beside
-    Pixal3D's models folder, the code in code/direct3d or SPELLCAST_DIRECT3D_CODE), or None when any is missing."""
+    """Where Direct3D-V3's code and networks lie (models/direct3d beside Pixal3D's models folder, the code in
+    code/direct3d or SPELLCAST_DIRECT3D_CODE), or None when any file every refinement by it reads is missing
+    (install/models.py direct3d_manifest; Bold's 512 stage may be: the engine refuses a request for it then)."""
     from pixal3d.staged import direct3d
 
     from spellcast import paths
+    from spellcast.install import models
 
     root = Path(models_root).resolve().parent / paths.MODELS_DIRECT3D.name
     code = paths.direct3d_code()
-    needed = [code / paths.DIRECT3D_CODE_LANDMARK, *[root / rel for rel in paths.DIRECT3D_FILES]]
+    needed = [code / paths.DIRECT3D_CODE_LANDMARK, *[root / rel for rel in models.direct3d_manifest(False)]]
     if not all(path.is_file() for path in needed):
         return None
     return direct3d.Direct3DPaths(code=code, stages=root / paths.DIRECT3D_STAGES,
@@ -1629,8 +1631,8 @@ def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
     retreat = (staged or {}).get("retreat")
     if not isinstance(retreat, dict):
         return None
-    return (f"Refined at Direct3D-V3's {retreat.get('to')} stage: its {retreat.get('from')} stage needs more video "
-            f"memory than the card has free.")
+    return (f"Refined at the {retreat.get('to')} grid: Direct3D-V3 at {retreat.get('from')} needs more video memory "
+            f"than the card has free.")
 
 
 def engine_options(models_root: Path, spill: bool = False) -> Any:

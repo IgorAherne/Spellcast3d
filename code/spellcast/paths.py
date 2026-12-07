@@ -118,7 +118,8 @@ def hi3d_code_here() -> bool:
 
 
 # Direct3D-V3's code: 3D-Refine's second refiner, which Pixal3D's launcher imports from here (its package `direct3d`
-# inside; SPELLCAST_DIRECT3D_CODE names a checkout elsewhere). A plain checkout until it is a submodule.
+# inside; SPELLCAST_DIRECT3D_CODE names a checkout elsewhere): the submodule code/direct3d,
+# which the installer checks out with Pixal3D (install/components.py).
 DIRECT3D_DIR: Path = CODE / "direct3d"
 DIRECT3D_CODE_ENV = "SPELLCAST_DIRECT3D_CODE"
 DIRECT3D_CODE_LANDMARK = "direct3d/__init__.py"
@@ -166,18 +167,12 @@ MODELS_FLUX3: Path = MODELS / "flux3-klein"
 # models/pixal3d.
 MODELS_HI3D: Path = MODELS / "hi3d"
 # Direct3D-V3's networks (5.9 GB): its three stages as int8 (w8g32) files and its picture encoder DINOv3 ViT-H+/16 as
-# an fp16 copy; a refinement's texture also takes TRELLIS.2's shape encoder, which comes with Hi3D's (models/hi3d).
-# Pixal3D's launcher finds them beside models/pixal3d. DIRECT3D_FILES: every file a refinement by it reads.
+# an fp16 copy; a refinement also reads the shape through TRELLIS.2's shape encoder, which lies with Hi3D's
+# (models/hi3d). Pixal3D's launcher finds them beside models/pixal3d; install/models.py DIRECT3D_FILES lists them.
 MODELS_DIRECT3D: Path = MODELS / "direct3d"
 DIRECT3D_STAGES = "stages-w8g32"
 DIRECT3D_ENCODER = "dinov3-vith16plus-fp16"
 DIRECT3D_SHAPE_ENCODER = "../hi3d/trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16"
-DIRECT3D_FILES: tuple[str, ...] = (
-    f"{DIRECT3D_STAGES}/model_index.json",
-    *(f"{DIRECT3D_STAGES}/shape_transformers_{grid}/{name}" for grid in (512, 1024, 1536)
-      for name in ("config.json", "model.safetensors")),
-    *(f"{DIRECT3D_ENCODER}/{name}" for name in ("config.json", "model.safetensors")),
-    f"{DIRECT3D_SHAPE_ENCODER}.json", f"{DIRECT3D_SHAPE_ENCODER}.safetensors")
 
 # Tool ids. "hub" is Spellcast3D itself; the others are the wrapped tools, each in its own venv and process.
 HUB = "hub"

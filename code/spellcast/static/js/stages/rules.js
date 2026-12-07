@@ -153,6 +153,24 @@ export function refineSide(box, back) {
   const current = refinedCurrent(box);
   return back && current && refinedSides(box)[current - 1] === 'front' ? 'back' : 'front';
 }
+/** Who refines a model (the project's refine.refiner), and Direct3D-V3's ways (projects.REFINERS, DIRECT3D_WAYS). */
+export const REFINERS = ['hi3d', 'direct3d'];
+export const DIRECT3D_WAYS = ['faithful', 'bold'];
+/**
+ * The stages Direct3D-V3 runs for a refinement at the tile's grid (1024 or 1536) in `way`: Faithful that grid's stage
+ * alone (1024 where 1536 does not fit the card), Bold the stages from 512 up to that grid (projects.direct3d_stages).
+ */
+export const direct3dStages = (way, grid) => (way === 'bold' ? [512, ...[1024, 1536].filter((s) => s <= grid)] : [grid]);
+/**
+ * The refiner of each pass of the model's refinements (mesh.refined.refiners, one a pass; a pass noted before there
+ * was a choice was Hi3D's) (projects.refined_by).
+ */
+export function refinedBy(box) {
+  const refined = box?.mesh?.refined;
+  const passes = Array.isArray(refined?.passes) ? refined.passes : [];
+  const by = Array.isArray(refined?.refiners) ? refined.refiners.filter((r) => REFINERS.includes(r)) : [];
+  return [...Array(Math.max(0, passes.length - by.length)).fill('hi3d'), ...by];
+}
 
 // ---- views: the sides of the object a prop's pictures show ------------------------------------------
 

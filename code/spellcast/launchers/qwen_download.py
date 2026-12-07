@@ -28,7 +28,8 @@ The files go one after the other; one that is there already is kept.
 Exit codes (EXIT_*; spellcast/model_downloads.py repeats them): 0 the files are there, 1 the download failed (network;
 what arrived is kept), 3 a file arrived in full but is not the pinned one (its SHA-256 differs: a proxy or an antivirus
 may be changing it), 4 the drive is full, 5 the folder cannot be written (access denied: an antivirus, Controlled
-folder access, a read-only folder); 2 is argparse's, a bad command line. What happened is printed for the hub's log
+folder access, a read-only folder), 6 a file has no address yet (a build whose own copies are not hosted); 2 is
+argparse's, a bad command line. What happened is printed for the hub's log
 (code/logs/qwen-full-download.log, flux3-download.log).
 """
 
@@ -47,7 +48,7 @@ if _CODE not in sys.path:
     sys.path.append(_CODE)
 from spellcast.install import models  # noqa: E402
 
-EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED = 0, 1, 3, 4, 5
+EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED, EXIT_NO_SOURCE = 0, 1, 3, 4, 5, 6
 RETRY_DELAY = 30.0          # seconds before an interrupted download is tried again
 MAX_STALLED_ATTEMPTS = 10   # attempts in a row that brought no new bytes before it gives up
 _DISK_FULL_WINERRORS = {112, 39}    # ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
@@ -97,7 +98,8 @@ def local_folders(folder: Path) -> list[Path]:
     return list(dict.fromkeys(found))
 
 
-def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str, tuple[str, str, str]]) -> bool:
+def link_local_copies(folder: Path, manifest: models.Manifest,
+                      sources: dict[str, str | tuple[str, str, str]]) -> bool:
     """Copies on this PC of the manifest's files that are not in `folder` yet, hard-linked into it (local_folders by
     name, then the artist's HuggingFace caches at each file's pinned commit, under its path in the repo; each checked
     against its SHA-256) -> whether all of them are there now."""
@@ -107,6 +109,8 @@ def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str
             return True
         models.link_from_local_dir(src, folder, missing, manifest, say)
     for name in models.missing_files(folder, manifest):
+        if isinstance(sources[name], str):      # Spellcast3D's own copy: in no HuggingFace cache
+            continue
         repo, revision, remote = sources[name]
         for snapshot in models.hf_cache_sources(repo, revision):
             if not models.missing_files(folder, {name: manifest[name]}):
@@ -115,12 +119,15 @@ def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str
     return not models.missing_files(folder, manifest)
 
 
-def download_one(folder: Path, name: str, pin: tuple[int, str], source: tuple[str, str, str]) -> int:
-    """One file of the manifest from its pinned commit, tried again until attempts stop bringing bytes -> an exit
-    code."""
+def download_one(folder: Path, name: str, pin: tuple[int, str], source: str | tuple[str, str, str]) -> int:
+    """One file of the manifest from its pinned commit (or the address of Spellcast3D's own copy), tried again until
+    attempts stop bringing bytes -> an exit code."""
     size, sha = pin
     dst = folder / name
-    url = models.hf_url(*source)
+    url = source if isinstance(source, str) else models.hf_url(*source)
+    if not url:
+        say(f"There is no address to download {name} from in this build of Spellcast3D.")
+        return EXIT_NO_SOURCE
     say(f"Downloading {name} ({size / 1e9:.2f} GB) from {url}" + (f", continuing at {part_bytes(dst):,} bytes"
                                                                   if part_bytes(dst) else "") + ".")
     stalled = 0

@@ -338,12 +338,20 @@ REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted")
 # before that, which counts as none (refine_passes).
 REFINE_PASSES: tuple[tuple[int, ...], ...] = ((1024,), (1536,), (1024, 1536), (1536, 1536))
 # Who refines a prop's 3D model (a 3D-Refine job's parameter "refiner"; Hi3D where it names none), and the stages
-# Direct3D-V3 may be asked for (the job's "refine_stages"; () or none: the launcher's engine picks the highest stage
-# alone that the card fits). The launcher (pixal3d_server.py DIRECT3D_STAGES) knows the same.
+# Direct3D-V3 may be asked for (() lets the launcher's engine pick the highest stage alone that the card fits). The
+# launcher (pixal3d_server.py DIRECT3D_STAGES) knows the same.
 REFINERS: tuple[str, ...] = ("hi3d", "direct3d")
 DEFAULT_REFINER = "hi3d"
 DIRECT3D_STAGES: tuple[tuple[int, ...], ...] = ((), (512,), (1024,), (1536,), (512, 1024), (1024, 1536),
                                                 (512, 1024, 1536))
+# Direct3D-V3's ways (a job's "refine_way"): "faithful" runs the stage of the tile's grid alone - it stays on the model
+# -, "bold" the stages from 512 up to that grid - it redraws the shape, crisper on the front, and may change what the
+# front picture does not show (direct3d_stages).
+DIRECT3D_WAYS: tuple[str, ...] = ("faithful", "bold")
+DEFAULT_DIRECT3D_WAY = "faithful"
+# project.json "refine": what holds for the whole 3D-Refine stage of a project (refine_settings), sent with each of its
+# refine jobs. A project starts with Hi3D.
+DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY}
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
 # as they are while a 3D job has the prop (server.py check_shape_pictures_stay).
 REFINE_SIDES = ("front", "back")
@@ -735,8 +743,9 @@ def refined_models(mesh: Mapping[str, Any]) -> list[str | None]:
     return [mesh["glb"] if index == current else entry and entry["glb"] for index, entry in enumerate(entries, 1)]
 
 
-def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str) -> dict[str, Any]:
-    """mesh.refined once the prop's own model has been refined - in `passes`, its shape read by the picture of `side`:
+def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str, refiner: str) -> dict[str, Any]:
+    """mesh.refined once the prop's own model has been refined by `refiner` - in `passes`, its shape read by the
+    picture of `side`:
     the model refined is parked, with what the record says of it (the caller keeps its file under
     parked(refinements(mesh)[1])), and the last pass's model is the prop's own."""
     entries, current = refinements(mesh)
@@ -746,8 +755,34 @@ def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str) -> 
         entries[current - 1] = {"glb": f"mesh/{parked(current)}", **facts}
     done = earlier.get("passes") if isinstance(earlier.get("passes"), list) else []
     return {"passes": [*done, *passes], "sides": [*refined_sides(mesh), *[side] * len(passes)],
+            "refiners": [*refined_by(mesh), *[refiner] * len(passes)],
             "kept": [*entries, *[None] * len(passes)], "current": len(entries) + len(passes),
             "before": earlier.get("before") or facts if current else facts}
+
+
+def direct3d_stages(way: Any, grid: int) -> tuple[int, ...]:
+    """The stages Direct3D-V3 runs for a refinement at the tile's `grid` (1024 or 1536) in `way` (DIRECT3D_WAYS):
+    Faithful that grid's stage alone (the engine takes the 1024 one where 1536 does not fit the card, and says so),
+    Bold the stages from 512 up to that grid. rules.js direct3dStages gives the same."""
+    return (512, *(stage for stage in (1024, 1536) if stage <= grid)) if way == "bold" else (grid,)
+
+
+def refine_settings(value: Any) -> dict[str, str]:
+    """A project's "refine" as it is read or sent, repaired: a refiner of REFINERS and a way of DIRECT3D_WAYS, the
+    defaults (DEFAULT_REFINE) for what names none."""
+    value = value if isinstance(value, dict) else {}
+    return {"refiner": value.get("refiner") if value.get("refiner") in REFINERS else DEFAULT_REFINER,
+            "way": value.get("way") if value.get("way") in DIRECT3D_WAYS else DEFAULT_DIRECT3D_WAY}
+
+
+def refined_by(mesh: Mapping[str, Any]) -> list[str]:
+    """The refiner of each pass of the model's refinements (mesh.refined.refiners, one a pass of mesh.refined.passes;
+    a pass noted before there was a choice was Hi3D's). rules.js refinedBy gives the same."""
+    refined = mesh.get("refined") if isinstance(mesh.get("refined"), dict) else {}
+    passes = refined.get("passes") if isinstance(refined.get("passes"), list) else []
+    by = [refiner for refiner in refined.get("refiners") or [] if refiner in REFINERS] \
+        if isinstance(refined.get("refiners"), list) else []
+    return [*[DEFAULT_REFINER] * (len(passes) - len(by)), *by]
 
 
 def refine_side(mesh: Mapping[str, Any], back: bool) -> str:
@@ -1518,10 +1553,12 @@ def _pack(data: dict[str, Any], prop: dict[str, Any], file_name: str | None = No
 
 def _normalize(data: dict[str, Any], folder_name: str) -> dict[str, Any]:
     """Fill keys missing from older or hand-edited project.json files. Adds "id" (the folder name); "geometry", the
-    project's Shape for new props, is Pixal3D's where the file names none."""
+    project's Shape for new props, is Pixal3D's where the file names none; "refine", its 3D-Refine settings, the
+    defaults where the file has none (refine_settings)."""
     data["id"] = folder_name
     data["untitled"] = data.get("untitled") is True
     data["geometry"] = data["geometry"] if data.get("geometry") in GEOMETRIES else DEFAULT_GEOMETRY
+    data["refine"] = refine_settings(data.get("refine"))
     name = data.get("name")
     if not data["untitled"] or not isinstance(name, str) or not name.strip():
         data["name"] = UNTITLED if data["untitled"] else folder_name
@@ -1827,11 +1864,19 @@ class ProjectStore:
             raise ProjectError(f'There is no project called "{project}". Pick one from the project list.', 404)
         return d
 
-    def patch_ui(self, project: str, changes: dict[str, Any]) -> dict[str, Any]:
-        """PATCH /api/projects/{project}: only {"ui": {...}} is accepted; nested dicts are merged."""
-        if not isinstance(changes, dict) or set(changes) - {"ui"} or not isinstance(changes.get("ui", {}), dict):
-            raise ProjectError('Only the project\'s "ui" state can be changed here.')
+    def patch_project(self, project: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """PATCH /api/projects/{project}: {"ui": {...}} (nested dicts are merged) and {"refine": {"refiner", "way"}}
+        (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
+        if not isinstance(changes, dict) or set(changes) - {"ui", "refine"} \
+                or not all(isinstance(changes[key], dict) for key in changes):
+            raise ProjectError('Only the project\'s "ui" state and 3D-Refine settings can be changed here.')
+        refine = changes.get("refine") or {}
+        valid = {"refiner": REFINERS, "way": DIRECT3D_WAYS}
+        if any(key not in valid or value not in valid[key] for key, value in refine.items()):
+            raise ProjectError("3D-Refine is done by Hi3D or Direct3D-V3, Faithful or Bold. Reload the page and pick "
+                               "again.")
         with self._editing(project) as data:
+            data["refine"] = {**data["refine"], **refine}
             ui = data["ui"]
             for key, value in (changes.get("ui") or {}).items():
                 if isinstance(value, dict) and isinstance(ui.get(key), dict):

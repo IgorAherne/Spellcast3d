@@ -424,8 +424,9 @@ FLUX3_PINS: Manifest = {**{name: pin for name, pin in FLUX3_DENOISERS.values()},
 # The models that are a download of their own (spellcast/model_downloads.py, launchers/qwen_download.py --model): on
 # the artist's request the full Qwen-Image 2.1 (into models/qwen-image) and FLUX.3 Image Klein (into
 # models/flux3-klein), and with the installation, after the installer, Hi3D's AI models (into models/hi3d: 3D-Refine
-# and the 3D stage's second Shape). The Turbo and Pixal3D's own models are the installer's.
-OPTIONAL_MODELS: tuple[str, ...] = ("full", "flux3", "hi3d")
+# and the 3D stage's second Shape); at the artist's first pick of 3D-Refine's second refiner Direct3D-V3's, and of its
+# Bold way the stage Bold starts from (into models/direct3d). The Turbo and Pixal3D's own models are the installer's.
+OPTIONAL_MODELS: tuple[str, ...] = ("full", "flux3", "hi3d", "direct3d", "direct3d_bold")
 
 
 def flux3_denoiser(quality: str) -> tuple[str, tuple[int, str]]:
@@ -472,17 +473,22 @@ def optional_manifest(model: str, quality: str, folder: Path | None = None) -> M
         return flux3_manifest(quality, folder)
     if model == "hi3d":
         return HI3D_FILES               # one size: the hub's `quality` is Qwen-Image's
+    if model in ("direct3d", "direct3d_bold"):
+        return direct3d_manifest(model == "direct3d_bold")
     raise ValueError(f"no optional model {model!r} (one of {', '.join(OPTIONAL_MODELS)})")
 
 
-def optional_sources(model: str) -> dict[str, tuple[str, str, str]]:
-    """Where the files of the optional model `model` come from: {name: (repo, commit, path in the repo)}."""
+def optional_sources(model: str) -> dict[str, str | tuple[str, str, str]]:
+    """Where the files of the optional model `model` come from: {name: (HuggingFace repo, commit, path in the repo),
+    or the address of Spellcast3D's own copy}."""
     if model == "full":
         return QWEN_SOURCES
     if model == "flux3":
         return FLUX3_SOURCES
     if model == "hi3d":
         return HI3D_SOURCES
+    if model in ("direct3d", "direct3d_bold"):
+        return direct3d_sources(model == "direct3d_bold")
     raise ValueError(f"no optional model {model!r} (one of {', '.join(OPTIONAL_MODELS)})")
 
 
@@ -499,6 +505,14 @@ HI3D_SOURCES_PINNED: dict[str, tuple[str, str]] = {      # its folder here -> (H
     "dinov2-large": ("facebook/dinov2-large", "47b73eefe95e8d44ec3623f8890bd894b6ea2d6c"),
     "clip-vit-large-patch14": ("openai/clip-vit-large-patch14", "32bd64288804d66eefd0ccbe215aa642df71cc41"),
     "trellis2-shape-encoder": ("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"),
+}
+# TRELLIS.2's shape encoder, which both refiners read the given shape through: in models/hi3d, brought by whichever of
+# Hi3D's and Direct3D-V3's downloads runs first.
+SHAPE_ENCODER_FILES: Manifest = {
+    "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.json":
+        (653, "5a960a5c419d70f8d4a7a6b6e52ae689cd948c88bd7ed92346adfbf82cd12007"),
+    "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors":
+        (708_797_208, "f37c5ff5b983b68e9946060000f09bc131f3e84318a2c8b7430a81e4b4636c41"),
 }
 HI3D_FILES: Manifest = {
     "Hi3Dv1.0/model_index.json": (224, "e24988612733dad44b7354fbfa0b2ef50073ba6ef8d7a677e41023dc2d651386"),
@@ -526,10 +540,7 @@ HI3D_FILES: Manifest = {
         (1_710_540_580, "a2bf730a0c7debf160f7a6b50b3aaf3703e7e88ac73de7a314903141db026dcb"),
     "clip-vit-large-patch14/preprocessor_config.json":
         (316, "910e70b3956ac9879ebc90b22fb3bc8a75b6a0677814500101a4c072bd7857bd"),
-    "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.json":
-        (653, "5a960a5c419d70f8d4a7a6b6e52ae689cd948c88bd7ed92346adfbf82cd12007"),
-    "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors":
-        (708_797_208, "f37c5ff5b983b68e9946060000f09bc131f3e84318a2c8b7430a81e4b4636c41"),
+    **SHAPE_ENCODER_FILES,
 }
 # Where each file comes from: its name here -> (HuggingFace repo, commit, its path in the repo).
 HI3D_SOURCES: dict[str, tuple[str, str, str]] = {
@@ -545,12 +556,60 @@ def hi3d_code() -> Path:
     return Path(override) if override else paths.HI3D_DIR
 
 
-def direct3d_on_disk(folder: Path | None = None) -> bool:
-    """Whether Direct3D-V3 can refine a model here: its code, and every file of paths.DIRECT3D_FILES in models/direct3d
-    (or `folder`)."""
-    root = folder or paths.MODELS_DIRECT3D
+# Direct3D-V3 (DreamTech, MIT): 3D-Refine's second refiner (projects.REFINERS). A download of its own, asked for when
+# the artist first picks it ("direct3d": its 1024 and 1536 stages, the picture encoder, the shape encoder where Hi3D's
+# download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
+# models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT; their README beside them) and
+# DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside it). Each file: (bytes,
+# SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty.
+_D3D = paths.DIRECT3D_STAGES
+DIRECT3D_FILES: dict[str, tuple[int, str, str]] = {
+    f"{_D3D}/model_index.json": (253, "8fb279b44bd1fd3de61bb25d50c5cc3765169f8e008b7f12fb7b7b6e2ffd0001", ""),
+    f"{_D3D}/README.md": (5_436, "0fbf2840037b637a41266bf3ff41ffd563e3baf14d775aa15770b2b5a5bb6b23", ""),
+    f"{_D3D}/shape_transformers_512/config.json":
+        (540, "8a5406931c1be76f4d6da3aa39823b80c157d732778223ea68de124d91be90ba", ""),
+    f"{_D3D}/shape_transformers_512/model.safetensors":
+        (1_403_608_874, "1c93e246a96b68e764956bfe8284ff439b75a1f82879a4b1ef97f3bc98c87457", ""),
+    f"{_D3D}/shape_transformers_1024/config.json":
+        (542, "a0bd7f2825f7696fad6772b8cf48bd2779b6d8749cc45eb47a238bc5a20f4aca", ""),
+    f"{_D3D}/shape_transformers_1024/model.safetensors":
+        (1_403_608_874, "8e1964ca007565122dab83b1468d35556735d52954ed933d66dd16d031d5afdd", ""),
+    f"{_D3D}/shape_transformers_1536/config.json":
+        (542, "5a2cab966069922b71ea0f9573f4b93fd1dc7584b8d6afc17a0d1d6a7df0ab46", ""),
+    f"{_D3D}/shape_transformers_1536/model.safetensors":
+        (1_403_608_874, "0dc7e6e594160880e53e40fd2c22f9413d5095afef0ecc6a48697aad88ee0837", ""),
+    f"{paths.DIRECT3D_ENCODER}/config.json":
+        (744, "35770e98e425c9383534bcbfa7f3b7a3cb1d943f6d26a37d7d19fea0735eab57", ""),
+    f"{paths.DIRECT3D_ENCODER}/model.safetensors":
+        (1_681_247_112, "1f641164f2fdadfa69b9c911d95d7a333171731fa3ba9c011f94866a42eac0d5", ""),
+    f"{paths.DIRECT3D_ENCODER}/LICENSE.md":
+        (7_503, "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e", ""),
+}
+DIRECT3D_BOLD: tuple[str, ...] = tuple(name for name in DIRECT3D_FILES if "/shape_transformers_512/" in name)
+# The shape encoder's entries as Direct3D-V3's download names them, from models/direct3d.
+_HI3D_FROM_DIRECT3D = f"../{paths.MODELS_HI3D.name}/"
+DIRECT3D_SHAPE_ENCODER: Manifest = {_HI3D_FROM_DIRECT3D + name: pin for name, pin in SHAPE_ENCODER_FILES.items()}
+
+
+def direct3d_manifest(bold: bool) -> Manifest:
+    """The files of Direct3D-V3's download (bold false: what every refinement by it reads) or of Bold's (true)."""
+    own = {name: (size, sha) for name, (size, sha, _url) in DIRECT3D_FILES.items() if (name in DIRECT3D_BOLD) == bold}
+    return own if bold else {**own, **DIRECT3D_SHAPE_ENCODER}
+
+
+def direct3d_sources(bold: bool) -> dict[str, str | tuple[str, str, str]]:
+    """Where each file of direct3d_manifest(bold) comes from: our copy's address, or the shape encoder's HuggingFace
+    pin (repo, commit, path)."""
+    return {name: DIRECT3D_FILES[name][2] if name in DIRECT3D_FILES
+            else HI3D_SOURCES[name.removeprefix(_HI3D_FROM_DIRECT3D)] for name in direct3d_manifest(bold)}
+
+
+def direct3d_on_disk(folder: Path | None = None, bold: bool = False) -> bool:
+    """Whether Direct3D-V3 can refine a model here (bold: in Bold's way too): its code, and every file of
+    direct3d_manifest in models/direct3d (or `folder`) at its size."""
     return ((paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file()
-            and all((root / rel).is_file() for rel in paths.DIRECT3D_FILES))
+            and not missing_files(folder or paths.MODELS_DIRECT3D, direct3d_manifest(False))
+            and (not bold or not missing_files(folder or paths.MODELS_DIRECT3D, direct3d_manifest(True))))
 
 
 def hi3d_on_disk(folder: Path | None = None) -> bool:

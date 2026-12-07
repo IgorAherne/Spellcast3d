@@ -754,7 +754,8 @@ async function pollStatus() {
   }
   const starting = Object.values(store.status?.tools || {}).some((t) => t.state === 'starting' || t.state === 'stopping')
     || !!store.status?.multiview?.downloading || !!store.status?.qwen_full?.downloading
-    || !!store.status?.flux3?.downloading || !!store.status?.hi3d?.downloading || !!store.status?.hi3d?.finishing;
+    || !!store.status?.flux3?.downloading || !!store.status?.hi3d?.downloading || !!store.status?.hi3d?.finishing
+    || !!store.status?.direct3d?.downloading || !!store.status?.direct3d_bold?.downloading;
   pollStatusSoon(document.hidden ? HIDDEN_POLL : starting || !store.connected ? 1500 : 2500);
 }
 
@@ -784,6 +785,33 @@ export async function downloadHi3d() {
     emit('status');
   }
   pollStatusSoon(1500);
+}
+
+/**
+ * Starts the one-time download of Direct3D-V3's AI models (bold false) or of the stage its Bold way starts from (true),
+ * into models\direct3d; the status poll follows it (status.direct3d / status.direct3d_bold: {available, code,
+ * downloading, waiting, done_bytes, total_bytes, error}).
+ */
+export async function downloadDirect3d(bold) {
+  const [route, key] = bold ? ['/api/direct3d/bold/download', 'direct3d_bold'] : ['/api/direct3d/download', 'direct3d'];
+  const state = await api('POST', route);
+  if (store.status && state) {
+    store.status[key] = state;
+    emit('status');
+  }
+  pollStatusSoon(1500);
+}
+
+/**
+ * Changes what holds for the open project's whole 3D-Refine stage (project.refine: {refiner, way}; projects.py
+ * refine_settings), saved in the project at once: every refine job of the project sends it.
+ */
+export async function setRefine(patch) {
+  const id = projectId();
+  Object.assign(store.project.refine, patch);
+  emit('project', { hard: false });
+  const saved = await api('PATCH', projectApi(id), { refine: patch });
+  if (projectId() === id) store.project.refine = saved.refine;
 }
 
 // The Images stage's models that are a download of their own: its route and its key in /api/status.

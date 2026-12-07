@@ -4033,6 +4033,26 @@ def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
 
 
 @test
+def a_stage_not_on_disk_fails_the_prop_that_asks_for_it_as_a_missing_file() -> None:
+    """The 512 stage is a download of its own (Bold's): where its files are not there, direct3d.register leaves it out,
+    a prop that asks for it fails with the kind "missing_file", and the props that do not ask for it are made."""
+    from pixal3d.staged import direct3d
+
+    kept = direct3d.register
+    direct3d.register = lambda loader, paths: {stage: config for stage, config in kept(loader, paths).items()
+                                               if stage != 512}
+    try:
+        world = World()
+        world.run([request("R", refine_stages=(512, 1024)), request("R2", refine_stages=(1536,)), request("A")],
+                  direct3d=True)
+    finally:
+        direct3d.register = kept
+    assert world.results["R"]["state"] == "failed" and world.results["R"]["error"]["kind"] == "missing_file", \
+        world.results
+    assert world.states()["R2"] == "done" and world.states()["A"] == "done", world.results
+
+
+@test
 def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
     """The 1536 stage's tight rung gives it up: alone, the 1024 stage alone follows on the given shape (d3d_r1024,
     the same prop as one asked for at 1024 alone); after a 1024 stage, the prop keeps that stage's mesh. The prop's
