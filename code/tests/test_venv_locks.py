@@ -121,6 +121,7 @@ def test_the_prebuilt_wheels_are_locked() -> None:
     for venv_id, projects in linux.items():
         for project in projects:
             name, version = _version(pinned[project]["file"])
+            version = pinned[project].get("version", version)     # what its METADATA declares, where that differs
             assert _lock(venv_id, "linux")[name] == version, f"{venv_id}: {pinned[project]['file']}"
 
 
