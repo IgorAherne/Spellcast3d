@@ -5,6 +5,8 @@ the venv takes it as constraints (Ctx.pip), so a new release of any package, how
 changes nothing. After an install, check() compares the venv with it (pip inspect) and asks pip which requirements
 of the installed packages are unmet (pip check): the ones UNMET lists are left so on purpose and said nothing about;
 anything else is reported as a problem, and so is a listed one that no longer holds, so the list cannot rot.
+A package the lock does not name is a hole in it only if a package of the lock requires it; one that none requires
+(left by an older install, or added by hand) cannot change what was tested, and is named in the log alone.
 """
 
 from __future__ import annotations
@@ -121,20 +123,29 @@ def pip_options(venv_id: str) -> list[str]:
 
 def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet_here: tuple[Unmet, ...] = ()) -> None:
     """After an install: the venv holds its lock's versions (or `pinned_here`'s: {key: version} the installer pins on
-    its own command lines) and nothing else, and every unmet requirement is one of UNMET's (or `unmet_here`'s). What is
-    not is printed as a warning; nothing is printed when all is as tested."""
+    its own command lines), nothing else that a locked package requires, and every unmet requirement is one of
+    UNMET's (or `unmet_here`'s). What is not is printed as a warning; nothing is printed when all is as tested."""
     if ctx.dry_run:
         ctx.out.line(f"  > (the check of {title}'s packages: pip inspect, pip check)")
         return
     try:
         installed, exact = _inspect(ctx, venv_id)
         broken = _pip_check(ctx, venv_id)
+        allowed = {**read_lock(lock_file(venv_id)), **exact, **pinned_here}
+        outside = [(name, version) for name, version in installed if key(name) not in allowed]
+        required_by = _required_by(ctx, venv_id, [name for name, _ in outside])
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         ctx.out.line(f"Warning: {title}'s packages could not be checked ({e}).")
         return
-    allowed = {**read_lock(lock_file(venv_id)), **exact, **pinned_here}
-    differ = [f"{name} {version}, " + (f"tested: {allowed[key(name)]}" if key(name) in allowed else "not in the lock")
-              for name, version in installed if allowed.get(key(name)) != version]
+    differ = [f"{name} {version}, tested: {allowed[key(name)]}" for name, version in installed
+              if key(name) in allowed and allowed[key(name)] != version]
+    leftovers = []
+    for name, version in outside:
+        locked_requirers = [r for r in required_by[key(name)] if key(r) in allowed]
+        if locked_requirers:
+            differ.append(f"{name} {version}, not in the lock (required by {', '.join(locked_requirers)})")
+        else:
+            leftovers.append(f"{name} {version}")
     on_purpose = UNMET[venv_id] + unmet_here
     versions = {key(name): version for name, version in installed}
     met: set[Unmet] = set()
@@ -163,9 +174,12 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
     if differ or problems:
         ctx.out.line(f"  {title} may not work as tested. Please report this, with "
                      f"{paths.shown(paths.log_file('install'))}.")
+    if leftovers:
+        ctx.out.log_only(f"{title}'s venv also holds packages its lock does not name and none of its packages "
+                         f"requires (left by an older install, or added by hand): {', '.join(leftovers)}.")
     if not (differ or problems or rotten):
-        ctx.out.log_only(f"{title}'s {len(installed)} packages are the tested ones; {len(on_purpose)} requirements "
-                         f"left unmet on purpose.")
+        ctx.out.log_only(f"{title}'s {len(installed) - len(leftovers)} packages are the tested ones; "
+                         f"{len(on_purpose)} requirements left unmet on purpose.")
 
 
 _REQUIRES = re.compile(r"^(\S+) (\S+) requires (\S+), which is not installed\.$")
@@ -209,6 +223,28 @@ def _inspect(ctx: Ctx, venv_id: str) -> tuple[list[tuple[str, str]], dict[str, s
                 if m and "extra" not in (m.group(3) or ""):
                     exact[key(m.group(1))] = m.group(2)
     return installed, exact
+
+
+def _required_by(ctx: Ctx, venv_id: str, names: list[str]) -> dict[str, list[str]]:
+    """{key: [names of the installed packages that require it]} for those packages, as pip show tells it: pip weighs
+    each requirement's environment markers, and leaves out those of extras."""
+    if not names:
+        return {}
+    res = _pip(ctx, venv_id, "show", *names)
+    if res.returncode != 0:
+        raise ValueError(f"pip show failed: {res.stderr.strip()[-300:]}")
+    found: dict[str, list[str]] = {}
+    name = None
+    for line in res.stdout.splitlines():
+        field, _, value = line.partition(":")
+        if field == "Name":
+            name = key(value.strip())
+        elif field == "Required-by" and name is not None:
+            found[name] = [r.strip() for r in value.split(",") if r.strip()]
+    missing = [n for n in names if key(n) not in found]
+    if missing:
+        raise ValueError(f"pip show named no requirers for {', '.join(missing)}")
+    return found
 
 
 def _pip_check(ctx: Ctx, venv_id: str) -> list[str]:

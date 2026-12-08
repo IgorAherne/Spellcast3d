@@ -1,7 +1,7 @@
 # The lock of the hub's venv (code/venvs/hub): the exact version of every package it may hold.
 # Read from a fresh install made by the installer.
 # Every pip install into the venv takes this file as constraints (-c); after an install the venv must hold these
-# versions and nothing else (install/venv_locks.py).
+# versions and nothing else that one of these packages requires (install/venv_locks.py).
 # A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
 # install made by the installer on Linux.
 annotated-doc==0.0.5

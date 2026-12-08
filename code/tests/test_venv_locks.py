@@ -195,18 +195,27 @@ class _Out(Output):
 
 
 def _check(monkeypatch: pytest.MonkeyPatch, venv_id: str, installed: dict[str, str], pip_check: list[str],
-           pinned_here: dict[str, str] | None = None) -> list[str]:
-    """venv_locks.check on a venv that pip inspect / pip check (test doubles) describe so -> the console's lines."""
+           pinned_here: dict[str, str] | None = None, required_by: dict[str, list[str]] | None = None,
+           logged: list[str] | None = None) -> list[str]:
+    """venv_locks.check on a venv that pip inspect / pip check / pip show (test doubles) describe so -> the console's
+    lines (`required_by`: {name: the installed packages that require it}, none where absent; `logged` collects the
+    log's lines)."""
     def pip(ctx: Ctx, venv: str, *args: str) -> subprocess.CompletedProcess[str]:
         if args[0] == "inspect":
             dists = [{"metadata": {"name": name, "version": version}} for name, version in installed.items()]
             return subprocess.CompletedProcess(args, 0, json.dumps({"version": "1", "installed": dists}), "")
+        if args[0] == "show":
+            blocks = [f"Name: {name}\nVersion: {installed[name]}\nRequires: \n"
+                      f"Required-by: {', '.join((required_by or {}).get(name, []))}" for name in args[1:]]
+            return subprocess.CompletedProcess(args, 0, "\n---\n".join(blocks) + "\n", "")
         lines = "\n".join(pip_check) or "No broken requirements found."
         return subprocess.CompletedProcess(args, 1 if pip_check else 0, lines + "\n", "")
 
     monkeypatch.setattr(venv_locks, "_pip", pip)
     ctx = Ctx(_Out(), False, Path(sys.executable))
     venv_locks.check(ctx, venv_id, "Pixal3D", pinned_here or {})
+    if logged is not None:
+        logged.extend(ctx.out.logged)       # type: ignore[attr-defined]
     return ctx.out.lines        # type: ignore[attr-defined]
 
 
@@ -237,13 +246,31 @@ def test_a_real_conflict_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     assert f"    {odd}" in _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE + [odd])
 
 
-def test_a_package_outside_the_lock_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    lines = _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked() | {"numpy": "2.3.0", "xformers": "0.0.32"}, MOGE)
+def test_another_version_and_a_package_a_locked_one_requires_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed = _pixal3d_as_locked() | {"numpy": "2.3.0", "fsspec-extra": "1.0", "xformers": "0.0.32"}
+    lines = _check(monkeypatch, paths.PIXAL3D, installed, MOGE,
+                   required_by={"fsspec-extra": ["xformers", "accelerate"]})
     assert lines[0].startswith("Warning: Pixal3D's packages are not the tested ones (")
-    assert set(lines[1:3]) == {"    numpy 2.3.0, tested: 2.2.6", "    xformers 0.0.32, not in the lock"}
+    assert set(lines[1:3]) == {"    numpy 2.3.0, tested: 2.2.6",
+                               "    fsspec-extra 1.0, not in the lock (required by accelerate)"}
+    assert len(lines) == 4 and "may not work as tested" in lines[3]
     # what the installer pins on its own command lines is no departure
     assert _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked() | {"torch": "2.8.0+cu128"}, MOGE,
                   {"torch": "2.8.0+cu128"}) == []
+
+
+def test_a_package_no_locked_one_requires_is_named_in_the_log_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What an older install left (1.1.2's gradio brought aiofiles and ffmpy; xformers came with an older Pixal3D)
+    or a developer added cannot change what was tested: the artist is told nothing. A package only such a leftover
+    requires (pytest's pluggy) is one too."""
+    leftovers = {"aiofiles": "24.1.0", "ffmpy": "1.0.0", "xformers": "0.0.32.post2", "pytest": "9.0.0",
+                 "pluggy": "1.6.0"}
+    logged: list[str] = []
+    lines = _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked() | leftovers, MOGE,
+                   required_by={"pluggy": ["pytest"]}, logged=logged)
+    assert lines == []
+    assert any(all(f"{name} {version}" in text for name, version in leftovers.items()) for text in logged)
+    assert any(f"{len(_pixal3d_as_locked())} packages are the tested ones" in text for text in logged)
 
 
 def test_a_listed_requirement_that_no_longer_is_unmet_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
