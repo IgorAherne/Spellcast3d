@@ -358,10 +358,12 @@ def install_direct3d_fakes() -> None:
     from pixal3d.staged import direct3d, direct3d_memory as memory
 
     def register(loader: Any, paths: Any) -> dict:
+        on_disk = CURRENT.d3d_on_disk
         for name in D3D_NETWORKS:
-            loader.register_builder(name, lambda device, name=name: make_net(name))
+            if not name.startswith("d3d_t") or int(name[5:]) in on_disk:
+                loader.register_builder(name, lambda device, name=name: make_net(name))
         return {stage: {"resolution": stage, "image_size": stage, "mc_threshold": 0.0,
-                        "denoiser": {"patch_size": 8}, "sampling": {"steps": 3}} for stage in direct3d.STAGES}
+                        "denoiser": {"patch_size": 8}, "sampling": {"steps": 3}} for stage in on_disk}
 
     def tokens(vertices: Any, faces: Any, stage: int, config: dict) -> tuple:
         low, high = vertices.min(0).values, vertices.max(0).values
@@ -387,9 +389,10 @@ def install_direct3d_fakes() -> None:
         return sdf
 
     def extract(sdf: Any, coords: Any, stage: int, config: dict, tables: str | None = None) -> tuple:
-        CURRENT.tap("d3d_extract", stage=stage, tables=tables)
-        if CURRENT.surface_ooms:
-            CURRENT.surface_ooms -= 1
+        CURRENT.tap("d3d_extract", stage=stage, tables=tables,
+                    beside=direct3d.NETWORKS[stage] in CURRENT.loader.loaded())
+        if CURRENT.surface_ooms.get(stage):
+            CURRENT.surface_ooms[stage] -= 1
             raise torch.OutOfMemoryError("out of memory (injected into the surface)")
         points = (coords[:, 1:].double() % 64 + sdf[:, :3].double().clamp(-0.4, 0.4) + 0.5) / (stage // 64) - 0.5
         return points.float(), torch.arange(points.shape[0] // 3 * 3).reshape(-1, 3)
@@ -572,8 +575,8 @@ class FakeLoader:
         return {"pinned_bytes": 0, "cap_mib": self.world.limit if self.cap else None, "loads": []}
 
     def prefetch(self, name: str | None, *more: str) -> None:
-        self._log("prefetch", name)
-        for each in more:
+        for each in (name, *more):
+            assert each is None or each in self.checkpoints or each in self.builders, f"{each} was never registered"
             self._log("prefetch", each)
 
     def close(self) -> None:
@@ -981,7 +984,8 @@ class World:
         self.cancel = False
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
         self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
-        self.surface_ooms = 0                       # Direct3D-V3 surfaces (extract) that run out of memory first
+        self.surface_ooms: dict[int, int] = {}      # Direct3D-V3 surfaces (extract) of a stage that run out of memory
+        self.d3d_on_disk = (512, 1024, 1536)        # the Direct3D-V3 stages whose files are there (register)
         self.headroom: int | None = None            # what the loader's headroom_mib answers (None: cannot say)
         self.sizes: dict[str, int] = {}             # the fake loader's size_mib of a loaded network, by its name
         #                                             without the kind (".sv" / ".mv"); 1 when not given
@@ -1123,9 +1127,9 @@ REQUESTS = {
     "H": dict(seed=66, resolution=1536, multi=False, geometry="hi3d", payload={"color": (180, 90, 60), "views": 1}),
     "I": dict(seed=77, resolution=1024, multi=False, geometry="hi3d", payload={"color": (60, 180, 90), "views": 1}),
     "M": dict(seed=88, resolution=1024, multi=True, geometry="hi3d", payload={"color": (90, 60, 180), "views": 3}),
-    "R": dict(seed=99, resolution=1536, multi=False, geometry="direct3d",
+    "R": dict(seed=99, resolution=1536, multi=False, geometry="direct3d", refine_stages=(1536,),
               payload={"color": (120, 40, 200), "views": 1}),
-    "S": dict(seed=111, resolution=1024, multi=True, geometry="direct3d",
+    "S": dict(seed=111, resolution=1024, multi=True, geometry="direct3d", refine_stages=(1536,),
               payload={"color": (40, 200, 120), "views": 2}),
 }
 _alone: dict[str, dict] = {}
@@ -3896,8 +3900,8 @@ def d3d_own(world: World, prop: str) -> list[str]:
 
 @test
 def direct3d_props_refine_their_given_shape_in_their_own_parts() -> None:
-    """A Direct3D-V3 prop: its picture's contexts and its plan, the planned stage (the highest alone that fits), then
-    the parts both refiners share; no sparse structure. Beside Pixal3D's and Hi3D's props in one batch every prop is
+    """A Direct3D-V3 prop: its picture's contexts and its plan, the stage it names, then the parts both refiners
+    share; no sparse structure. Beside Pixal3D's and Hi3D's props in one batch every prop is
     made as alone, and a refiner's mesh is handed over as a closed surface, Pixal3D's not."""
     from pixal3d.staged import PARTS
 
@@ -3926,42 +3930,59 @@ def direct3d_props_refine_their_given_shape_in_their_own_parts() -> None:
 
 
 @test
-def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh() -> None:
-    """direct3d.plan with nothing asked: the 1536 stage alone where its tokens fit the cap (direct3d_memory.shortfall), else
-    the 1024 stage alone, else the prop fails with kind "oom" before any stage loads. The rule is foreseen from the
-    token count, under the cap of the part."""
-    from pixal3d.staged import direct3d_memory as memory
+def the_plan_foresees_the_first_stage_and_only_a_1536_stage_alone_gives_way_there() -> None:
+    """direct3d.plan foresees the first stage the request names against the cap (direct3d_memory.shortfall): a 1536
+    stage alone that does not fit becomes the 1024 stage alone, its retreat noted, before any stage loads; where that
+    does not fit either, or the first stage of any other plan does not, the prop fails with kind "oom" and the words of
+    a shape too large, no stage's network loaded."""
+    from pixal3d.staged import direct3d, direct3d_memory as memory
 
     if REAL_LOADER:             # the fake loader answers the cap it was given: the rule compares with it
         return
     counted: dict[int, int] = {}
     kept = memory.sample_mib
     try:
-        for too_big, stages, state in (((), [1536], "done"), ((1536,), [1024], "done"),
-                                       ((1536, 1024), None, "failed")):
+        for asked, too_big, stages in (((1536,), (), [1536]), ((1536,), (1536,), [1024]), ((1536,), (1536, 1024), None),
+                                       ((1024,), (1024,), None), ((512, 1024, 1536), (512,), None),
+                                       ((1024, 1536), (1024,), None)):
             world = World()
             counted.clear()
             world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
-            memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens in [counted[s] for s in too_big
-                                                                             if s in counted] else 1
-            world.run([request("R"), request("A")], direct3d=True, paired=False)
-            assert world.states() == {"R": state, "A": "done"}, (too_big, world.results)
+            memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens in [
+                counted[s] for s in too_big if s in counted] else 1
+            world.run([request("R", refine_stages=asked), request("A")], direct3d=True, paired=False)
+            assert world.states() == {"R": "done" if stages else "failed", "A": "done"}, (asked, world.results)
             if stages is None:
-                assert world.results["R"]["error"]["kind"] == "oom", world.results
-                assert "tokens at 1024" in world.results["R"]["error"]["detail"], world.results
+                error = world.results["R"]["error"]
+                assert error["kind"] == "oom" and f"tokens at {too_big[-1]}" in error["detail"], world.results
+                assert "too large to refine" in error["detail"], error
                 assert not [name for _, name, *_ in world.entries("load") if name.startswith("d3d_t")]
                 continue
-            assert world.puts["R"]["notes"]["direct3d"]["stages"] == stages
-            assert [part for part in d3d_own(world, "R") if part.startswith("d3d_s")] == [f"d3d_s{stages[0]}"]
-            assert 1024 not in counted or counted[1536] > counted[1024], counted
+            noted = world.puts["R"]["notes"]["direct3d"]
+            assert noted["stages"] == stages and noted["asked"] == list(asked), noted
+            assert [part for part in d3d_own(world, "R") if part.startswith("d3d_")] == ["d3d_cond", f"d3d_s{stages[0]}"]
+            if stages != list(asked):
+                assert noted["retreat"]["from"] == 1536 and noted["retreat"]["to"] == 1024, noted
+                assert "d3d_t1536" not in [name for _, name, *_ in world.entries("load")]
+            else:
+                assert "retreat" not in noted, noted
     finally:
         memory.sample_mib = kept
 
 
 @test
+def a_direct3d_request_that_names_no_stage_or_falling_stages_is_refused_before_any_part() -> None:
+    world = World()
+    world.run([request("R", refine_stages=()), request("R2", refine_stages=(1536, 512)), request("A")], direct3d=True)
+    assert world.states() == {"R": "failed", "R2": "failed", "A": "done"}, world.results
+    assert {world.results[name]["error"]["kind"] for name in ("R", "R2")} == {"input"}, world.results
+    assert not [part for part, prop in world.starts() if prop in ("R", "R2")]
+
+
+@test
 def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
-    """A stage whose forward's page-locked RAM (direct3d_memory.host_bytes) the store cannot lend (pinned_room) does not
-    fit: the 1024 stage alone where 1536's does not, else the prop fails with words that name the RAM. The plan counts
+    """A stage whose forward's page-locked RAM (direct3d_memory.host_bytes) the store cannot lend (pinned_room) does
+    not fit: a 1536 stage alone gives way to the 1024 stage alone, else the prop fails with words that name the RAM. The plan counts
     beside them what loading the stage's network leaves in the process (STAGE_LOAD_RAM_MIB), so that the stage's own
     judgement at its start finds the room the plan saw. Each stage borrows its bytes from the store and gives the same
     back, an attempt that ran out of memory too."""
@@ -3982,8 +4003,9 @@ def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
                 world.results
             continue
         assert world.states() == {"R": "done"}, world.results
-        assert world.puts["R"]["notes"]["direct3d"]["stages"] == stages
-        assert "retreat" not in world.puts["R"]["notes"]["direct3d"], world.puts["R"]["notes"]
+        noted = world.puts["R"]["notes"]["direct3d"]
+        assert noted["stages"] == stages, noted
+        assert (stages == [1024]) == ("retreat" in noted) and noted.get("retreat", {"by": "ram"})["by"] == "ram", noted
     world = World()
     world.fail_step[("d3d_s1536", "R", 2)] = [oom()]
     world.run([request("R")], direct3d=True, paired=False)
@@ -3995,7 +4017,7 @@ def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
 @test
 def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() -> None:
     """refine_stages (1536,) whose tokens the rule foresees not to fit: no sampling at 1536, the 1024 stage alone on
-    the given shape (d3d_r1024), as after an out-of-memory."""
+    the given shape instead."""
     from pixal3d.staged import direct3d_memory as memory
 
     if REAL_LOADER:
@@ -4028,19 +4050,19 @@ def a_finished_sampling_is_never_lost_to_its_surface() -> None:
     plain = d3d_alone("R")
     for ooms, tables in ((1, [None, None]), (2, [None, None, "cpu"])):
         world = World()
-        world.surface_ooms = ooms
+        world.surface_ooms = {1536: ooms}
         seen: list = []
         sampled: list = []
-        world.taps["d3d_extract"] = [lambda stage, tables: seen.append(tables)]
+        world.taps["d3d_extract"] = [lambda stage, tables, beside: seen.append((tables, beside))]
         world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
         world.run([request("R")], direct3d=True, paired=False)
         assert world.states() == {"R": "done"} and sampled == [1536], (world.results, sampled)
-        dropped = [entry for entry in world.log if "drop" in entry and "d3d_t1536" in entry]
-        assert seen == tables and dropped, (seen, dropped)
+        # the first try beside the stage's network, every later one with it let go
+        assert seen == [(tables[0], True), *[(each, False) for each in tables[1:]]], seen
         assert "retreat" not in world.puts["R"]["notes"]["direct3d"], world.puts["R"]["notes"]
         assert not differing(d3d_signature(world, "R"), plain), ooms
     world = World()
-    world.surface_ooms = 3
+    world.surface_ooms = {1536: 3}
     world.run([request("R")], direct3d=True, paired=False)
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["from"] == 1536 and retreat["to"] == 1024, world.results
@@ -4077,9 +4099,9 @@ def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -
 
 @test
 def a_stage_given_way_at_its_start_says_what_was_short() -> None:
-    """The 1536 stage judged again at its start and given way says why, in the prop's notes and in the words the
-    launcher shows (direct3d.gave_way_words): video memory short - needed and free as the rule and the cap say -, or
-    the page-locked RAM the store cannot lend; an attempt that ran out of memory as it ran says that."""
+    """A 1536 stage alone given way says why, in the prop's notes and in the words the launcher shows
+    (direct3d.gave_way_words): video memory short - needed and free as the rule and the cap say -, or the page-locked
+    RAM the store cannot lend; an attempt that ran out of memory as it ran says that."""
     from pixal3d.staged import direct3d, direct3d_memory as memory
 
     if REAL_LOADER:
@@ -4102,8 +4124,7 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     assert retreat["why"] == direct3d.gave_way_words(1536, memory.Lack("card", world.limit + 2048, world.limit))
     assert "of video memory and" in retreat["why"] and "close other programs" in retreat["why"], retreat
     world = World()
-    world.ram_room = memory.host_bytes({}, counted[1536]) - 1
-    assert world.ram_room >= memory.host_bytes({}, counted[1024])
+    world.ram_room = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
     world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
@@ -4143,22 +4164,41 @@ def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
 
 @test
 def a_stage_not_on_disk_fails_the_prop_that_asks_for_it_as_a_missing_file() -> None:
-    """The 512 stage is a download of its own (Bold's): where its files are not there, direct3d.register leaves it out,
-    a prop that asks for it fails with the kind "missing_file", and the props that do not ask for it are made."""
-    from pixal3d.staged import direct3d
-
-    kept = direct3d.register
-    direct3d.register = lambda loader, paths: {stage: config for stage, config in kept(loader, paths).items()
-                                               if stage != 512}
-    try:
-        world = World()
-        world.run([request("R", refine_stages=(512, 1024)), request("R2", refine_stages=(1536,)), request("A")],
-                  direct3d=True)
-    finally:
-        direct3d.register = kept
+    """The 512 stage is a download of its own (Bold's): where its files are not there, direct3d.register leaves it out
+    and registers no network for it; a prop that asks for it is refused before any of its parts (kind
+    "missing_file"), nothing reads its network ahead, and the props that do not ask for it are made."""
+    world = World()
+    world.d3d_on_disk = (1024, 1536)
+    world.run([request("R", refine_stages=(512, 1024)), request("R2", refine_stages=(1536,)), request("A")],
+              direct3d=True)
     assert world.results["R"]["state"] == "failed" and world.results["R"]["error"]["kind"] == "missing_file", \
         world.results
+    assert "512 stage is not on this PC" in world.results["R"]["error"]["detail"], world.results
     assert world.states()["R2"] == "done" and world.states()["A"] == "done", world.results
+    assert not [part for part, prop in world.starts() if prop == "R"]
+
+
+@test
+def a_cascade_hands_its_mesh_back_in_the_given_shapes_frame() -> None:
+    """Each stage fits the mesh it is given into its own grid; the chain of the fits (centre and factor of every stage)
+    takes the last stage's surface back to the given shape's frame: a small shape off the cube's centre comes back
+    where it was and as large, through one stage or three."""
+    import numpy as np
+    import torch
+
+    rng = np.random.default_rng(3)
+    points = (rng.uniform(-0.05, 0.05, size=(60, 3)) + (0.2, -0.1, 0.15)).astype(np.float32)
+    faces = np.arange(60, dtype=np.int32).reshape(-1, 3)
+    middle, extent = points.mean(0), float(np.ptp(points, axis=0).max())
+    payload = {**REQUESTS["R"]["payload"], "mesh": (points, faces)}
+    for stages in ((1536,), (512, 1024, 1536), (1024, 1536)):
+        world = World()
+        world.run([request("R", refine_stages=stages, payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        made = world.finished["R"][0].vertices
+        low, high = made.min(0).values, made.max(0).values
+        assert float(((low + high) / 2 - torch.from_numpy(middle)).abs().max()) < 0.2 * extent, (stages, low, high)
+        assert 0.7 < float((high - low).max()) / extent < 1.4, (stages, low, high)
 
 
 @test
@@ -4168,13 +4208,13 @@ def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
     notes say so. Another stage's tight rung runs it again in smaller row blocks."""
     from pixal3d.staged import direct3d
 
-    for stages in ((), (1024, 1536)):
+    for stages in ((1536,), (1024, 1536)):
         world = World()
         world.fail_step[("d3d_s1536", "R", 1)] = [oom()]
         world.run([request("R", refine_stages=stages), request("A")], direct3d=True, paired=False)
         assert world.states() == {"R": "done", "A": "done"}, world.results
         own = d3d_own(world, "R")
-        assert own.count("d3d_s1536") == 1 and ("d3d_r1024" in own) == (not stages), own
+        assert own.count("d3d_s1536") == 1 and ("d3d_r1024" in own) == (stages == (1536,)), own
         noted = world.puts["R"]["notes"]["direct3d"]
         assert noted["retreat"] == {"from": 1536, "to": 1024, "by": "card",
                                     "why": direct3d.gave_way_words(1536, None)} and noted["stages"] == [1024], noted
@@ -4189,6 +4229,124 @@ def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
     assert world.states() == {"R": "done"}, world.results
     from pixal3d.staged import direct3d
     assert rows_seen == [(1024, direct3d.LEAN_ROWS), (1024, direct3d.TIGHT_LEAN_ROWS)], rows_seen
+
+
+PLANS = ((512,), (1024,), (1536,), (512, 1024), (512, 1536), (1024, 1536), (512, 1024, 1536))
+GIVE_WAYS = ("plan card", "plan ram", "start card", "start ram", "sampling oom", "surface lost")
+
+
+def d3d_give_way(stages: tuple, stage: int, way: str) -> Any:
+    """A world that made prop R asking for `stages`, its stage `stage` short in the way `way` (GIVE_WAYS): foreseen
+    short of video memory or RAM at the plan (d3d_cond) or at the stage's start, out of memory at a step of its
+    sampling, or its surface lost in every try."""
+    from pixal3d.staged import direct3d, direct3d_memory as memory
+
+    part = direct3d.STAGE_PARTS[direct3d.STAGES.index(stage)]
+    world = World()
+    tokenized: list = [None]
+    world.taps["d3d_tokens"] = [lambda stage, count: tokenized.__setitem__(0, stage)]
+    where, what = way.split()
+
+    def short() -> bool:
+        if where == "plan":
+            return world.now[0] == "d3d_cond" and tokenized[0] == stage
+        return where == "start" and world.now[0] == part
+
+    kept = memory.sample_mib, memory.host_bytes
+    memory.sample_mib = lambda tokens, use, largest=0: (world.limit + 1 if what == "card" and short()
+                                                         else kept[0](tokens, use, largest))
+    memory.host_bytes = lambda config, count: (world.ram_room + 1 if what == "ram" and short()
+                                               else kept[1](config, count))
+    if way == "sampling oom":
+        world.fail_step[(part, "R", 2)] = [oom()]
+    if way == "surface lost":
+        world.surface_ooms = {stage: len(direct3d.SURFACE_TRIES)}
+    world.ram_room = 1 << 30
+    sampled: list = []
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append((stage, rows))]
+    world.sampled = sampled
+    try:
+        world.run([request("R", refine_stages=stages)], direct3d=True, paired=False)
+    finally:
+        memory.sample_mib, memory.host_bytes = kept
+    return world
+
+
+@test
+def every_way_a_plan_gives_way_ends_with_the_best_mesh_it_has_and_says_why() -> None:
+    """Every plan of one, two or three stages, each of its stages short in each way (d3d_give_way): a later stage
+    hands over the mesh of the stage before it and no later stage runs; a 1536 stage alone gives way to the 1024 stage
+    alone (at the plan: planned so; later: d3d_r1024); in both the notes say from, to and why in gave_way_words' words
+    (the need and the room where foreseen, the surface where it was lost), and the mesh is the one the stages it kept
+    make when asked for alone. Any other first stage has nowhere to go: foreseen short, the prop fails as too large
+    with nothing sampled; out of memory, it is made again in smaller row blocks - the same mesh."""
+    from pixal3d.staged import direct3d
+
+    if REAL_LOADER:
+        return
+    for stages in PLANS:
+        for stage in stages:
+            way_back = direct3d.way_back(stages, stage)
+            for way in GIVE_WAYS:
+                if way.startswith("plan") and stage != stages[0]:
+                    continue                # the plan foresees the first stage alone
+                case = (stages, stage, way)
+                world = d3d_give_way(stages, stage, way)
+                where, what = way.split()
+                if way_back is None and where in ("plan", "start"):
+                    assert world.states() == {"R": "failed"}, (case, world.results)
+                    error = world.results["R"]["error"]
+                    assert error["kind"] == "oom" and "too large to refine" in error["detail"], (case, error)
+                    assert f"tokens at {stage}" in error["detail"] and ("of RAM" in error["detail"]) == (what == "ram")
+                    assert not [s for s, _ in world.sampled if s >= stage], (case, world.sampled)
+                    continue
+                assert world.states() == {"R": "done"}, (case, world.results)
+                noted = world.puts["R"]["notes"]["direct3d"]
+                if way_back is None:        # out of memory once: made again in smaller row blocks
+                    rows = [rows for s, rows in world.sampled if s == stage]
+                    assert rows[-1] == direct3d.TIGHT_LEAN_ROWS and "retreat" not in noted, (case, rows, noted)
+                    assert not differing(d3d_signature(world, "R"), d3d_alone("R", refine_stages=stages)), case
+                    continue
+                kept = stages[:stages.index(stage)] or (direct3d.FALLBACK,)
+                retreat = noted["retreat"]
+                assert retreat["from"] == stage and retreat["to"] == kept[-1], (case, retreat)
+                assert noted["stages"] == list(kept), (case, noted)
+                foreseen = what in ("card", "ram")
+                assert retreat["by"] == ("ram" if what == "ram" else "card"), (case, retreat)
+                assert ("needed_mib" in retreat) == foreseen, (case, retreat)
+                if foreseen:
+                    named = "of RAM and" if what == "ram" else "of video memory and"
+                    assert retreat["why"].startswith(f"Direct3D-V3's {stage} level needed "), (case, retreat)
+                    assert named in retreat["why"], (case, retreat)
+                else:
+                    assert retreat["why"] == direct3d.gave_way_words(stage, None, surface=what == "lost"), case
+                assert not [s for s, _ in world.sampled if s > stage], (case, world.sampled)
+                own = d3d_own(world, "R")
+                assert ("d3d_r1024" in own) == (way_back == "fallback" and where != "plan"), (case, own)
+                assert not differing(d3d_signature(world, "R"), d3d_alone("R", refine_stages=kept)), case
+
+
+@test
+def the_fallback_that_does_not_fit_either_fails_the_prop_as_too_large() -> None:
+    """A 1536 stage alone gave way and the 1024 stage alone, foreseen at the plan or at its own start, does not fit
+    this PC either: the prop fails as a shape too large, with words that name the 1024 stage."""
+    from pixal3d.staged import direct3d_memory as memory
+
+    if REAL_LOADER:
+        return
+    kept = memory.sample_mib
+    try:
+        for short_from in ("d3d_cond", "d3d_r1024"):
+            world = World()
+            if short_from == "d3d_r1024":
+                world.fail_step[("d3d_s1536", "R", 1)] = [oom()]
+            memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if world.now[0] == short_from else 1
+            world.run([request("R")], direct3d=True, paired=False)
+            assert world.states() == {"R": "failed"}, (short_from, world.results)
+            error = world.results["R"]["error"]
+            assert error["kind"] == "oom" and "tokens at 1024" in error["detail"], (short_from, error)
+    finally:
+        memory.sample_mib = kept
 
 
 @test
