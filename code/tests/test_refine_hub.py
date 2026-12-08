@@ -787,11 +787,14 @@ def test_the_launcher_cuts_the_backs_picture_out_and_has_the_engine_turn_the_mod
     engine = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = engine         # (dataclasses looks the module up by its name)
     spec.loader.exec_module(engine)
-    request = lambda **shape: types.SimpleNamespace(refine_from="m.glb", refine_passes=[1536], **shape)     # noqa: E731
-    told = [server.refining(request(shape_back=back)) for back in (True, False)]
+    request = lambda **shape: types.SimpleNamespace(refine_from="m.glb", **shape)     # noqa: E731
+    by_hi3d = {"geometry": "hi3d", "refine_passes": [1536]}
+    told = [server.refining(request(shape_back=back, **by_hi3d)) for back in (True, False)]
     assert told == [{"refine_passes": (1536,), "refine_from_back": True}, {"refine_passes": (1536,)}]
+    told.append(server.refining(request(shape_back=True, geometry="direct3d", refine_stages=[1024, 1536])))
+    assert told[-1] == {"refine_stages": (1024, 1536), "refine_from_back": True}
     made = [engine.PropRequest(id="p_1", seed=1, resolution=1536, multi=False, sampler_params={}, **said) for said in told]
-    assert [prop.refine_from_back for prop in made] == [True, False]
+    assert [prop.refine_from_back for prop in made] == [True, False, True]
 
 
 def test_the_launcher_draws_the_artists_own_model_and_puts_the_refined_one_back_in_its_place(tmp_path: Path) -> None:
