@@ -439,6 +439,25 @@ def test_an_early_start_that_fails_once_the_tool_is_installed_is_an_error(tmp_pa
     asyncio.run(main())
 
 
+def test_a_start_before_the_plan_of_a_tool_the_installer_then_installs_is_no_error(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Settings > Debugging's start in the hub's first seconds: the installer then says it installs the tool."""
+    state, adapters = adapters_with_state(tmp_path, {"forge": "installed"})
+    installer = Installer(tmp_path, [
+        ["sleep", 0.6], ["progress", progress("forge", forge=("running", "Installing torch", 0.3))],
+        ["wait_for", str(tmp_path / "never")]])
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            pm.start("forge")
+            await until(lambda: pm.status("forge")["state"] == "installing", what="the installer's plan")
+            await asyncio.sleep(0.5)
+            assert pm.get("forge").state == "stopped" and launches(pm, "forge") == 0
+
+    asyncio.run(main())
+    assert errors_logged(caplog) == []
+
+
 def test_a_job_that_asks_first_drops_an_early_start_waiting_for_the_installer(
         tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """As the page's early start is refused while jobs wait or run, one that waits for the installer is dropped when a
