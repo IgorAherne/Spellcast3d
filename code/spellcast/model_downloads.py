@@ -85,8 +85,8 @@ EXIT_NOT_SERVED, EXIT_CERTIFICATE = 7, 8
 @dataclass(frozen=True)
 class OptionalModel:
     """How the hub names and places an optional model (install/models.py OPTIONAL_MODELS)."""
-    key: str                # "full" | "flux3": the script's --model, the prop's qwen_model
-    status: str             # its key in /api/status: "qwen_full" | "flux3"
+    key: str                # models.OPTIONAL_MODELS: the script's --model ("full" | "flux3": a prop's qwen_model)
+    status: str             # its key in /api/status ("qwen_full" for "full", else its key)
     name: str               # in a sentence: "the full Qwen-Image 2.1"
     folder: Path            # where it lives (paths.MODELS_QWEN | paths.MODELS_FLUX3)
     log_name: str           # its download's output, in code/logs
@@ -187,7 +187,7 @@ class BackgroundDownload:
         self.wait_poll = wait_poll
         self.proc: subprocess.Popen[bytes] | None = None
         self.error: str | None = None
-        self.waiting = False               # started, but not yet running: an installer works on its folder
+        self.waiting = False               # started, not yet running: held back (_held)
         self.then = then
         self.shares: list[BackgroundDownload] = []
         if shares is not None:
@@ -325,7 +325,7 @@ class BackgroundDownload:
         return available(self.model, self.quality, self.folder)
 
     def downloading(self) -> bool:
-        """It runs, or waits for an installer to finish with Qwen-Image."""
+        """It runs, or is held back before it runs (_held), or its `then` step runs."""
         return self._task is not None and not self._task.done()
 
     def fetching(self) -> bool:
@@ -341,7 +341,7 @@ class BackgroundDownload:
         return sum(files[name][0] for name in names) if names else total_bytes(self.model, self.quality, self.folder)
 
     def snapshot(self) -> dict[str, Any]:
-        """/api/status "qwen_full" | "flux3": {"available", "downloading", "waiting", "done_bytes", "total_bytes",
+        """Its /api/status entry: {"available", "downloading", "waiting", "done_bytes", "total_bytes",
         "error"}: total_bytes the files missing when the running download started (none running: those missing now;
         all there: every file), done_bytes what is on disk of them; waiting while it has not started (an installer
         at work on its folder)."""
