@@ -85,8 +85,8 @@ GEOMETRIES = ("pixal3d", "hi3d", "direct3d")
 # hub's projects.REFINE_PASSES): the last one is the request's resolution.
 REFINE_PASSES = ((1024,), (1536,), (1024, 1536), (1536, 1536))
 # The stages Direct3D-V3 refines a model in (the engine's PropRequest.refine_stages; the hub's
-# projects.DIRECT3D_STAGES): () lets the engine pick the highest stage alone that the card fits.
-DIRECT3D_STAGES = ((), (512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
+# projects.DIRECT3D_STAGES): a 1536 stage alone that does not fit the card gives way to the 1024 one.
+DIRECT3D_STAGES = ((512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
 FIRST_JOBS = {"single": "sv", "multi": "mv"}   # --first-job (adapters/pixal3d.py MODES) -> pixal3d_mv's mode
 
 # Progress session id of hub generations in app.py's file-based progress store.

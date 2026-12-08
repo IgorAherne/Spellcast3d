@@ -54,8 +54,7 @@ a second until it ends, as the hub polls. --props lists the props, each one of:
                                          true it is the artist's own, drawn for its picture (no "picture" then),
                                          from the four sides with "refine_all_round": true;
                                          "geometry": "direct3d" refines it with Direct3D-V3 instead, in the
-                                         "refine_stages" given (rising grids of 512, 1024, 1536; none: the
-                                         engine picks the highest stage alone that the card fits);
+                                         "refine_stages" given (rising grids of 512, 1024, 1536);
                                          "shape_picture": a picture Hi3D reads the refined shape by (the part
                                          "shape_rect": [x, y, w, h] of it; with "shape_back": true it shows the
                                          model's back, and Hi3D gets the model turned to face it);

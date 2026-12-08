@@ -3143,15 +3143,15 @@ def test_a_direct3d_refinement_says_its_stages_and_a_closed_surface_is_not_remes
     out = tmp_path / "props" / "p_a" / "mesh" / "mesh.partial.glb"
     out.parent.parent.mkdir(parents=True)
     payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
-                               texture_size=1024, geometry="direct3d", refine_from=str(out), refine_stages=[])
+                               texture_size=1024, geometry="direct3d", refine_from=str(out), refine_stages=[1536])
     req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
     closed = Staged.DecodedMesh(None, None, None, None, 1536, {}, True)
-    steps = hooks.finish(req, closed, {"direct3d": {"stages": [1536], "asked": [], "tokens": 55_348}})
+    steps = hooks.finish(req, closed, {"direct3d": {"stages": [1536], "asked": [1536], "tokens": 55_348}})
     made = steps.result(steps.state)
     assert made["refine_stages"] == [1536] and made["warning"] is None and asked == [False]
     why = ("Direct3D-V3's 1536 level needed 4.7 GB of RAM and 3.1 GB was free: close other programs and refine "
            "again.")
-    retreat = {"stages": [1024], "asked": [], "tokens": 131_000,
+    retreat = {"stages": [1024], "asked": [1536], "tokens": 131_000,
                "retreat": {"from": 1536, "to": 1024, "by": "ram", "needed_mib": 4800, "free_mib": 3200, "why": why}}
     steps = hooks.finish(req, closed, {"direct3d": retreat})
     made = steps.result(steps.state)
