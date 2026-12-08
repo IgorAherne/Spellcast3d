@@ -380,8 +380,9 @@ def install_direct3d_fakes() -> None:
         return {f"c{size}": torch.full((1, 3, 4), mean + size / 1000) + encoder.weight for size in sizes}
 
     def sample(denoiser: Any, coords: Any, context: Any, generator: Any, stage: int, config: dict,
-               tick: Any) -> Any:
+               tick: Any, *, exact: bool) -> Any:
         CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows)
+        CURRENT.tap("d3d_exact", exact=exact)
         assert denoiser.name == direct3d.NETWORKS[stage] and config["image_size"] == stage
         sdf = torch.randn(coords.shape[0], 8, generator=generator) * 0.1 + float(context.mean()) + denoiser.weight
         for step in range(3):
@@ -4347,6 +4348,26 @@ def the_fallback_that_does_not_fit_either_fails_the_prop_as_too_large() -> None:
             assert error["kind"] == "oom" and "tokens at 1024" in error["detail"], (short_from, error)
     finally:
         memory.sample_mib = kept
+
+
+@test
+def the_unconditional_forward_is_skipped_where_it_only_rounds_off_the_exact_path_alone() -> None:
+    """direct3d.sample keeps every unconditional forward on the exact path (both int8 halves off: the checkpoint's
+    own arithmetic, bit for bit) and skips the three outside the guidance interval wherever an int8 half runs."""
+    from pixal3d.staged import direct3d_cards as cards
+
+    kept = cards.kernels
+    try:
+        for linears, attention in ((False, False), (True, True), (True, False), (False, True)):
+            cards.kernels = lambda device: cards.Kernels(linears, attention, "ampere")
+            world = World()
+            seen: list = []
+            world.taps["d3d_exact"] = [lambda exact: seen.append(exact)]
+            world.run([request("R", refine_stages=(512, 1536))], direct3d=True, paired=False)
+            assert world.states() == {"R": "done"}, world.results
+            assert seen == [not (linears or attention)] * 2, (linears, attention, seen)
+    finally:
+        cards.kernels = kept
 
 
 @test

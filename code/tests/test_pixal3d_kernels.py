@@ -747,6 +747,34 @@ def test_direct3ds_attention_seams_take_one_sequence_and_one_window_at_a_time(mo
         assert torch.allclose(got[start:stop].double(), reference(*flat[start:stop].unbind(1)), atol=1e-5)
 
 
+def test_direct3ds_sampler_skips_the_unconditional_forward_only_where_the_guidance_scale_is_1() -> None:
+    """The port's x0 sampler with the stages' own settings (15 steps, guidance 4 inside (0.1, 0.9)): by default every
+    step runs both forwards, as upstream's; with unguided_forward=False the three steps outside the interval (t 0,
+    1/15 and 14/15) run the conditional forward alone, and the answer is the one guidance 1 gives up to rounding."""
+    _attention_kernels()                                # (Direct3D-V3's code on the path, or skipped)
+    from direct3d.schedulers import sample_x0
+
+    calls: list = []
+
+    class Flow(torch.nn.Module):
+        out_channels = 1
+
+        def forward(self, x, index, layout, t, context):
+            calls.append((round(float(t) * 15), bool(context.any())))
+            return torch.tanh(x * 0.7 + context.mean() * 0.3 + t)
+
+    answers = {}
+    for unguided in (True, False):
+        calls.clear()
+        answers[unguided] = sample_x0(Flow(), torch.zeros(40, 4, dtype=torch.long), torch.ones(1, 3),
+                                      torch.Generator().manual_seed(4), patch_size=2, steps=15, guidance_scale=4.0,
+                                      cfg_interval=(0.1, 0.9), unguided_forward=unguided)
+        alone = sorted(step for step in range(15) if (step, False) not in calls)
+        assert [step for step, _ in calls if _] == list(range(15)), calls
+        assert alone == ([] if unguided else [0, 1, 14]), (unguided, alone)
+    assert torch.allclose(answers[True], answers[False], atol=1e-5)
+
+
 def test_direct3ds_old_card_attention_pads_as_hi3ds_and_falls_back_to_sdpa(monkeypatch: pytest.MonkeyPatch) -> None:
     """old_card_attention is hi3d.old_card_attention on the sequence (its padding and scale: tested above) where that
     answers, and sdpa where it gives the call back (None: the kernel cannot take it)."""
