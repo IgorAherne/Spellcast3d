@@ -355,7 +355,7 @@ def install_direct3d_fakes() -> None:
     picture size or generator state gives other numbers. The plan, the frames and the hand-over stay the real ones."""
     import numpy as np
     import torch
-    from pixal3d.staged import direct3d
+    from pixal3d.staged import direct3d, direct3d_memory as memory
 
     def register(loader: Any, paths: Any) -> dict:
         for name in D3D_NETWORKS:
@@ -396,8 +396,8 @@ def install_direct3d_fakes() -> None:
 
     direct3d.register, direct3d.tokens, direct3d.condition = register, tokens, condition
     direct3d.sample, direct3d.extract = sample, extract
-    direct3d.largest_window = lambda coords, config: coords.shape[0] // 2
-    direct3d.host_bytes = lambda config, count: count * 24 * 1024
+    memory.largest_window = lambda coords, config: coords.shape[0] // 2
+    memory.host_bytes = lambda config, count: count * 24 * 1024
 
 
 def make_net(name: str) -> Any:
@@ -3927,22 +3927,22 @@ def direct3d_props_refine_their_given_shape_in_their_own_parts() -> None:
 
 @test
 def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh() -> None:
-    """direct3d.plan with nothing asked: the 1536 stage alone where its tokens fit the cap (direct3d.stage_fits), else
+    """direct3d.plan with nothing asked: the 1536 stage alone where its tokens fit the cap (direct3d_memory.shortfall), else
     the 1024 stage alone, else the prop fails with kind "oom" before any stage loads. The rule is foreseen from the
     token count, under the cap of the part."""
-    from pixal3d.staged import direct3d
+    from pixal3d.staged import direct3d_memory as memory
 
     if REAL_LOADER:             # the fake loader answers the cap it was given: the rule compares with it
         return
     counted: dict[int, int] = {}
-    kept = direct3d.stage_mib
+    kept = memory.sample_mib
     try:
         for too_big, stages, state in (((), [1536], "done"), ((1536,), [1024], "done"),
                                        ((1536, 1024), None, "failed")):
             world = World()
             counted.clear()
             world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
-            direct3d.stage_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens in [counted[s] for s in too_big
+            memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens in [counted[s] for s in too_big
                                                                              if s in counted] else 1
             world.run([request("R"), request("A")], direct3d=True, paired=False)
             assert world.states() == {"R": state, "A": "done"}, (too_big, world.results)
@@ -3955,27 +3955,27 @@ def the_plan_takes_the_highest_stage_alone_that_fits_and_never_a_shrunken_mesh()
             assert [part for part in d3d_own(world, "R") if part.startswith("d3d_s")] == [f"d3d_s{stages[0]}"]
             assert 1024 not in counted or counted[1536] > counted[1024], counted
     finally:
-        direct3d.stage_mib = kept
+        memory.sample_mib = kept
 
 
 @test
 def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
-    """A stage whose forward's page-locked RAM (direct3d.host_bytes) the store cannot lend (pinned_room) does not
+    """A stage whose forward's page-locked RAM (direct3d_memory.host_bytes) the store cannot lend (pinned_room) does not
     fit: the 1024 stage alone where 1536's does not, else the prop fails with words that name the RAM. The plan counts
     beside them what loading the stage's network leaves in the process (STAGE_LOAD_RAM_MIB), so that the stage's own
     judgement at its start finds the room the plan saw. Each stage borrows its bytes from the store and gives the same
     back, an attempt that ran out of memory too."""
-    from pixal3d.staged import direct3d
+    from pixal3d.staged import direct3d_memory as memory
 
     counted: dict[int, int] = {}
     world = World()
     world.ram_room = 0                  # (both stages counted)
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.run([request("R")], direct3d=True, paired=False)
-    load = direct3d.STAGE_LOAD_RAM_MIB * direct3d.MIB
+    load = memory.STAGE_LOAD_RAM_MIB * memory.MIB
     for stage, short, stages in ((1536, 0, [1536]), (1536, 1, [1024]), (1024, 0, [1024]), (1024, 1, None)):
         world = World()
-        world.ram_room = direct3d.host_bytes({}, counted[stage]) + load - short
+        world.ram_room = memory.host_bytes({}, counted[stage]) + load - short
         world.run([request("R")], direct3d=True, paired=False)
         if stages is None:
             assert world.states() == {"R": "failed"} and "of RAM" in world.results["R"]["error"]["detail"], \
@@ -3996,7 +3996,7 @@ def the_plan_counts_the_page_locked_ram_a_stage_borrows() -> None:
 def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() -> None:
     """refine_stages (1536,) whose tokens the rule foresees not to fit: no sampling at 1536, the 1024 stage alone on
     the given shape (d3d_r1024), as after an out-of-memory."""
-    from pixal3d.staged import direct3d
+    from pixal3d.staged import direct3d_memory as memory
 
     if REAL_LOADER:
         return
@@ -4005,12 +4005,12 @@ def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() 
     world = World()
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
-    kept = direct3d.stage_mib
+    kept = memory.sample_mib
     try:
-        direct3d.stage_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens == counted.get(1536) else 1
+        memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens == counted.get(1536) else 1
         world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
     finally:
-        direct3d.stage_mib = kept
+        memory.sample_mib = kept
     assert world.states() == {"R": "done"}, world.results
     assert sampled == [1024], sampled
     assert world.puts["R"]["notes"]["direct3d"]["retreat"]["to"] == 1024
@@ -4050,30 +4050,29 @@ def a_finished_sampling_is_never_lost_to_its_surface() -> None:
 
 @test
 def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -> None:
-    """sample_mib's largest-window term: an RTX 20xx's padded SageAttention copies a window whole (Turing's
-    WINDOW_KIB_PER_TOKEN, only where its int8 attention runs); an RTX 30xx's and the exact paths count tokens alone.
-    The four props measured on an RTX 2060 SUPER lie under the rule (tokens, largest window, reserved MiB); a GTX
-    10xx's padded SageAttention the same with its own figure (PASCAL_WINDOW_KIB_PER_TOKEN)."""
-    from pixal3d.staged import direct3d
+    """sample_mib's largest-window term: an RTX 20xx's padded SageAttention copies a window whole (its class's
+    window figure, only where its int8 attention runs); an RTX 30xx's and the exact paths count tokens alone. Four
+    props measured on an RTX 2060 SUPER lie under the rule (tokens, largest window, reserved MiB); a GTX 10xx's padded
+    SageAttention the same with its own figure."""
+    from pixal3d.staged import direct3d_cards as cards, direct3d_memory as memory
 
-    both = direct3d.Kernels(True, True, "turing")
+    both = cards.Kernels(True, True, "turing")
     for tokens, largest, measured in ((55_348, 30_818, 3_540), (103_516, 43_156, 4_562), (130_983, 59_811, 5_340),
                                       (137_869, 94_923, 6_132)):
-        rule = direct3d.sample_mib(tokens, both, largest)
+        rule = memory.sample_mib(tokens, both, largest)
         assert measured <= rule < measured + 1_200, (tokens, rule)       # (16.7 KiB a token there against 27.5)
-        assert rule - direct3d.sample_mib(tokens, both) == largest * direct3d.TURING_WINDOW_KIB_PER_TOKEN / 1024
+        assert rule - memory.sample_mib(tokens, both) == largest * memory.FIGURES["turing"].window_kib_per_token / 1024
     # a GTX 10xx's padded SageAttention, measured under the 8 GB cap: Boy, mech, Ork, Knight at 1536, the Tree at 1024
-    pascal = direct3d.Kernels(True, True, "pascal")
+    pascal = cards.Kernels(True, True, "pascal")
     for tokens, largest, measured in ((55_348, 30_818, 3_780), (103_516, 43_156, 5_084), (130_983, 59_811, 5_828),
                                       (119_108, 79_712, 5_710), (130_559, 41_096, 6_036)):
-        rule = direct3d.sample_mib(tokens, pascal, largest)
+        rule = memory.sample_mib(tokens, pascal, largest)
         assert measured <= rule < measured + 600, (tokens, rule)
-        window = largest * direct3d.PASCAL_WINDOW_KIB_PER_TOKEN / 1024
-        assert abs(rule - direct3d.sample_mib(tokens, pascal) - window) < 1e-6
-    for use in (direct3d.Kernels(True, True, "ampere"), direct3d.Kernels(False, False, "turing"),
-                direct3d.Kernels(False, False, "pascal")):
-        assert direct3d.sample_mib(100_000, use, 90_000) == direct3d.sample_mib(100_000, use), use
-    assert direct3d.stage_mib(100_000, both, 90_000) == direct3d.sample_mib(100_000, both, 90_000)
+        window = largest * memory.FIGURES["pascal"].window_kib_per_token / 1024
+        assert abs(rule - memory.sample_mib(tokens, pascal) - window) < 1e-6
+    for use in (cards.Kernels(True, True, "ampere"), cards.Kernels(False, False, "turing"),
+                cards.Kernels(False, False, "pascal")):
+        assert memory.sample_mib(100_000, use, 90_000) == memory.sample_mib(100_000, use), use
 
 
 @test
@@ -4081,7 +4080,7 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     """The 1536 stage judged again at its start and given way says why, in the prop's notes and in the words the
     launcher shows (direct3d.gave_way_words): video memory short - needed and free as the rule and the cap say -, or
     the page-locked RAM the store cannot lend; an attempt that ran out of memory as it ran says that."""
-    from pixal3d.staged import direct3d
+    from pixal3d.staged import direct3d, direct3d_memory as memory
 
     if REAL_LOADER:
         return
@@ -4090,21 +4089,21 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     world.ram_room = 0                  # (both stages counted)
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.run([request("R")], direct3d=True, paired=False)
-    kept = direct3d.stage_mib
+    kept = memory.sample_mib
     try:
-        direct3d.stage_mib = lambda tokens, use, largest=0: world.limit + 2048 if tokens == counted[1536] else 1
+        memory.sample_mib = lambda tokens, use, largest=0: world.limit + 2048 if tokens == counted[1536] else 1
         world = World()
         world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
     finally:
-        direct3d.stage_mib = kept
+        memory.sample_mib = kept
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["by"] == "card", (world.results, retreat)
     assert (retreat["needed_mib"], retreat["free_mib"]) == (world.limit + 2048, world.limit), retreat
-    assert retreat["why"] == direct3d.gave_way_words(1536, direct3d.Lack("card", world.limit + 2048, world.limit))
+    assert retreat["why"] == direct3d.gave_way_words(1536, memory.Lack("card", world.limit + 2048, world.limit))
     assert "of video memory and" in retreat["why"] and "close other programs" in retreat["why"], retreat
     world = World()
-    world.ram_room = direct3d.host_bytes({}, counted[1536]) - 1
-    assert world.ram_room >= direct3d.host_bytes({}, counted[1024])
+    world.ram_room = memory.host_bytes({}, counted[1536]) - 1
+    assert world.ram_room >= memory.host_bytes({}, counted[1024])
     world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
