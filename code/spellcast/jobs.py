@@ -315,6 +315,7 @@ class JobQueue:
                   params=dict(params or {}))
         self._jobs[job.id] = job
         self._drop_handoff()        # the job's own tool takes the card: no early start of another meanwhile
+        self.procman.drop_early_starts()
         self._wake.set()
         self._prune()
         log.info("Job %s queued: %s with %s for %d prop(s) in %s", job.id, stage, tool_id, len(prop_ids), project)

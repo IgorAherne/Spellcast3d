@@ -13,7 +13,8 @@ On Linux a tool is the leader of a session of its own, the kernel kills it when 
 (PR_SET_PDEATHSIG), a stop asks it with SIGTERM, and its tree is its process group and its descendants in /proc.
 
 While the background installer (installer_bg.py) installs a tool, the tool's state is "installing" and
-it cannot be started; a start waits until the installer has said what it installs.
+it cannot be started; a start waits until the installer has said what it installs, and an early start (start_early)
+until the installer is through with the tool: waiting for the installer is no error.
 
 GPU exclusivity concerns the uses_gpu tools only: Instant Meshes (CPU) starts and runs beside any of them, which
 is how it unwraps the UVs of LATO.2's and TriFlow's clean meshes while they hold the graphics card.
@@ -87,6 +88,7 @@ CALIBRATION_WAIT = "Waiting for the graphics-card calibration of the 3D step to 
 # How long a start waits for the background installer to say what it installs (it knows within a second
 # or two; much longer only while an installer runs in another window).
 INSTALL_SETTLE_TIMEOUT = 120.0
+INSTALL_POLL = 0.5          # seconds between an early start's looks at the installer (start_early)
 # Log lines worth quoting when a tool dies (ToolProcess.last_words); the launchers' own hints
 # ("[spellcast] Pixal3D could not start ...") match too, their progress lines do not.
 _MEANINGFUL_LINE = re.compile(r"error|exception|failed|fatal|ran out of|out of memory|not found|missing|"
@@ -384,6 +386,7 @@ class ToolProcess:
         self.stop_task: asyncio.Task[None] | None = None
         self.monitor_task: asyncio.Task[None] | None = None
         self.anew_task: asyncio.Task[None] | None = None    # stopping to start anew for another wish (warm)
+        self.early_task: asyncio.Task[None] | None = None   # an early start waiting for the installer (start_early)
         # A job has taken the graphics card for this process (ProcessManager.claim_gpu); a new process starts without.
         self.gpu_claimed = False
 
@@ -703,9 +706,10 @@ class ProcessManager:
         is stopped and started anew for the wish, also in the middle of loading, so that nothing is loaded the
         artist no longer wants; a wish that comes before the process is launched replaces the one before. ->
         whether a start began (or is under way for the wish).
-        Never raises for a tool that cannot start now (not installed, unsupported, being installed, in error,
-        another tool on the card); a tool in error is started again by a job or from Settings > Debugging, so a
-        start that fails is not repeated at every arrival. ToolError (404) only for a tool that does not exist."""
+        Never raises for a tool that cannot start now (not installed, unsupported, in error, another tool on the
+        card; one the installer still has starts when it is through, see start_early); a tool in error is started
+        again by a job or from Settings > Debugging, so a start that fails is not repeated at every arrival.
+        ToolError (404) only for a tool that does not exist."""
         tp = self.get(tool_id)
         wish = wish or {}
         unlaunched = tp.state == STARTING and not tp.alive()
@@ -735,9 +739,17 @@ class ProcessManager:
         is busy (whatever gpu_exclusive says: such a start never puts a second tool on the card). With `displace`
         also while another GPU tool holds the card without a job on it: that one is stopped for this one as a start
         would (the job runner's hand-off between stages, jobs.NEXT_STAGE; the page's arrival at Images). Never while
-        a GPU tool is busy with a job. The start is for `wish` (ToolAdapter.aim; none: the tool's default)."""
+        a GPU tool is busy with a job. The start is for `wish` (ToolAdapter.aim; none: the tool's default).
+        While the background installer still has the tool (install_wait: it installs it, has not said yet whether it
+        does, or measures the card for a GPU tool) the start waits for it, then is decided by these same rules; a
+        later wish replaces the waiting one, a stop or a job that asks first drops it (drop_early_starts)."""
         tp = self.get(tool_id)
-        if tp.state != STOPPED or tp.alive() or self._availability(tp)[0] is not None:
+        if tp.state != STOPPED or tp.alive():
+            return False
+        if self.install_wait(tool_id) is not None:
+            self._start_early_after_install(tp, wish, displace)
+            return False
+        if self._availability(tp)[0] is not None:
             return False
         if tp.adapter.uses_gpu and tp.adapter.gpu_at_start:
             others = [o for o in self.tools.values() if o is not tp and o.adapter.uses_gpu]
@@ -753,6 +765,25 @@ class ProcessManager:
             return False
         log.info("Starting %s early, before a job asks for it", tp.name)
         return True
+
+    def _start_early_after_install(self, tp: ToolProcess, wish: Mapping[str, Any] | None, displace: bool) -> None:
+        if tp.early_task is not None and not tp.early_task.done():
+            tp.early_task.cancel()
+        else:
+            log.info("%s starts once the installer is through with it", tp.name)
+        tp.early_task = asyncio.create_task(self._early_once_installed(tp, wish, displace), name=f"early-{tp.tool_id}")
+
+    async def _early_once_installed(self, tp: ToolProcess, wish: Mapping[str, Any] | None, displace: bool) -> None:
+        while self.install_wait(tp.tool_id) is not None:
+            await asyncio.sleep(INSTALL_POLL)
+        self.start_early(tp.tool_id, wish=wish, displace=displace)
+
+    def drop_early_starts(self) -> None:
+        """A job asks first: the early starts waiting for the installer that would take the graphics card are
+        dropped, as the page's early start is refused while jobs wait or run (server: POST /api/tools/{tool}/warm)."""
+        for tp in self.tools.values():
+            if tp.adapter.uses_gpu and tp.adapter.gpu_at_start and tp.early_task is not None:
+                tp.early_task.cancel()
 
     async def claim_gpu(self, tool_id: str) -> ToolProcess:
         """Give the graphics card to a running tool just before a job runs on it: every other tool that holds the
@@ -815,7 +846,10 @@ class ProcessManager:
         """Stop the GPU tool that holds the card (only for a tool that takes it at start), spawn, wait for health.
         Never raises: the outcome is tp.state / tp.message."""
         try:
-            await self._install_settled(tp)
+            if not await self._install_settled(tp):
+                log.info("%s was not started: the installer has it to install", tp.name)
+                tp.state, tp.message = STOPPED, ""      # waiting for the installer, not failed (status says so)
+                return
             if tp.stop_task and not tp.stop_task.done():
                 await asyncio.shield(tp.stop_task)
                 tp.state, tp.message, tp.started_at = STARTING, "", time.monotonic()
@@ -835,17 +869,20 @@ class ProcessManager:
             self._fail(tp, f"{tp.name} could not be started: {e}. If this keeps happening, close Spellcast3D "
                            f"and run {paths.LAUNCHER} again to repair the installation.")
 
-    async def _install_settled(self, tp: ToolProcess) -> None:
+    async def _install_settled(self, tp: ToolProcess) -> bool:
         """Wait until the background installer has said what it installs (a tool must not start while its
-        files are being replaced); ToolError when that includes this tool."""
+        files are being replaced) -> False when that includes this tool."""
         if self.install is None or self.install.settled():
-            return
+            return True
         deadline = time.monotonic() + INSTALL_SETTLE_TIMEOUT
         while not self.install.settled():
             if time.monotonic() > deadline:
                 raise ToolError(f"{tp.name} cannot start yet. {self.install.settle_message()}")
             await asyncio.sleep(0.2)
-        self.check_available(tp.tool_id, installing_ok=False)
+        if self._availability(tp)[0] == INSTALLING:
+            return False
+        self.check_available(tp.tool_id)       # not installed, or unsupported: that is an error
+        return True
 
     def _spawn(self, tp: ToolProcess, settings: dict[str, Any]) -> float:
         """Launch the process; returns the adapter's ready_timeout."""
@@ -929,9 +966,12 @@ class ProcessManager:
     def request_stop(self, tool_id: str) -> asyncio.Task[None]:
         """Begin stopping a tool (non-blocking). Concurrent requests share one stop task.
 
-        An unfinished start is cancelled, unless the caller IS that start (ready timeout).
+        An unfinished start is cancelled, unless the caller IS that start (ready timeout), and so is an early start
+        that waits for the installer.
         """
         tp = self.get(tool_id)
+        if tp.early_task is not None:
+            tp.early_task.cancel()
         if tp.stop_task is None or tp.stop_task.done():
             start_task = tp.start_task
             if start_task and not start_task.done() and start_task is not asyncio.current_task():

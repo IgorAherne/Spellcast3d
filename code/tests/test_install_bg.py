@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import msvcrt
 import os
 import sys
@@ -332,6 +333,142 @@ def test_the_hubs_own_gpu_tools_leave_the_card_for_the_calibration(tmp_path: Pat
             await until(lambda: pm.status("forge")["state"] == "ready", what="the tool to start once it is measured")
 
     asyncio.run(main())
+
+
+# ---- early starts while the installer has the tool ---------------------------------------------------
+
+def errors_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def launches(pm: ProcessManager, tool: str) -> int:
+    return sum(line.startswith("==== ") and " starting " in line for line in pm.log_tail(tool, 2000))
+
+
+def test_an_early_start_while_the_installer_has_the_tool_waits_and_then_happens(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The page asks for the image generator as the artist arrives, before the installer has said what it installs,
+    and the installer then updates that tool: the tool waits for the installer (no error), then starts early once."""
+    state, adapters = adapters_with_state(tmp_path, {"imesh": "installed", "forge": "installed"})
+    go = tmp_path / "go"
+    installer = Installer(tmp_path, [
+        ["sleep", 0.6], ["progress", progress(None, forge=("pending", "", None), imesh=("skipped", "", None))],
+        ["wait_for", str(go)],
+        ["progress", progress("forge", forge=("running", "Installing torch", 0.3), imesh=("skipped", "", None))],
+        ["sleep", 0.6], ["state", str(state), {"imesh": "installed", "forge": "installed"}],
+        ["progress", progress(None, forge=("done", "", 1.0), imesh=("skipped", "", None))],
+        ["wait_for", str(tmp_path / "never")]])
+    seen: set[str] = set()
+
+    def forge_state(pm: ProcessManager) -> str:
+        seen.add(pm.status("forge")["state"])
+        return pm.status("forge")["state"]
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            assert pm.warm("forge", {"stage": "images"}, displace=True) is False     # nothing began yet
+            await until(lambda: forge_state(pm) == "installing", what="the installer's plan")
+            assert pm.status("forge")["message"] == "Fake forge is waiting to be installed."
+            assert pm.warm("forge", {"stage": "images"}) is False                    # the artist arrives again
+            go.touch()
+            await until(lambda: forge_state(pm) == "ready", what="the tool to start once it is installed")
+            assert installer.bg.snapshot()["running"], "started once the installer was through with it"
+            await asyncio.sleep(1.0)
+            assert forge_state(pm) == "ready" and launches(pm, "forge") == 1
+            assert "error" not in seen
+
+    asyncio.run(main())
+    assert errors_logged(caplog) == []
+
+
+def test_an_early_start_of_a_tool_still_to_be_installed_happens_once_it_is(tmp_path: Path) -> None:
+    """A first install: the tool is not there yet when the page asks for it; it starts once the installer has it."""
+    state, adapters = adapters_with_state(tmp_path, {"imesh": "installed"})
+    go = tmp_path / "go"
+    installer = Installer(tmp_path, [
+        ["progress", progress("forge", forge=("running", "Installing torch", 0.3), imesh=("skipped", "", None))],
+        ["wait_for", str(go)], ["state", str(state), {"imesh": "installed", "forge": "installed"}],
+        ["progress", progress(None, forge=("done", "", 1.0), imesh=("skipped", "", None))], ["exit", 0]])
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            await until(lambda: pm.status("forge")["state"] == "installing", what="the installer's plan")
+            assert pm.warm("forge") is False
+            go.touch()
+            await until(lambda: pm.status("forge")["state"] == "ready", what="the tool to start once it is installed")
+
+    asyncio.run(main())
+
+
+def test_an_early_start_of_a_tool_the_installer_fails_leaves_the_installers_reason(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    state, adapters = adapters_with_state(tmp_path, {"imesh": "installed", "forge": "installed"})
+    sentence = "A disk is full (drive C:). Free up some space, then start Spellcast3D again."
+    installer = Installer(tmp_path, [
+        ["sleep", 0.6],
+        ["progress", progress("forge", forge=("running", "Installing torch", 0.3), imesh=("skipped", "", None))],
+        ["sleep", 0.6], ["state", str(state), {"imesh": "installed", "forge": ["failed", sentence]}], ["exit", 1]])
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            pm.warm("forge")
+            await until(lambda: installer.bg.snapshot()["finished"], what="the installer to end")
+            await asyncio.sleep(1.0)
+            forge = pm.status("forge")
+            assert forge["state"] == "not_installed" and forge["message"] == f"Fake forge is not installed. {sentence}"
+            assert pm.get("forge").state == "stopped" and launches(pm, "forge") == 0
+            assert installer.bg.snapshot()["components"]["forge"]["status"] == "failed"
+
+    asyncio.run(main())
+    assert errors_logged(caplog) == []
+
+
+def test_an_early_start_that_fails_once_the_tool_is_installed_is_an_error(tmp_path: Path) -> None:
+    state, _ = adapters_with_state(tmp_path, {"forge": "installed"})
+    adapters = {"forge": InstallingAdapter(state, "forge", "images", True, tmp_path, ("--exit-now",))}
+    installer = Installer(tmp_path, [
+        ["sleep", 0.6], ["progress", progress(None, forge=("pending", "", None))], ["sleep", 0.6],
+        ["progress", progress(None, forge=("done", "", 1.0))], ["wait_for", str(tmp_path / "never")]])
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            pm.warm("forge")
+            await until(lambda: pm.status("forge")["state"] == "error", what="the start to fail")
+            assert "stopped while starting (exit code 2)" in pm.status("forge")["message"]
+
+    asyncio.run(main())
+
+
+def test_a_job_that_asks_first_drops_an_early_start_waiting_for_the_installer(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """As the page's early start is refused while jobs wait or run, one that waits for the installer is dropped when a
+    job comes: the card is the job's tool's first."""
+    state, adapters = adapters_with_state(tmp_path, {"imesh": "installed", "forge": "installed"})
+    go = tmp_path / "go"
+    installer = Installer(tmp_path, [
+        ["sleep", 0.6], ["progress", progress("forge", forge=("running", "Installing torch", 0.3),
+                                              imesh=("skipped", "", None))],
+        ["wait_for", str(go)], ["progress", progress(None, forge=("done", "", 1.0), imesh=("skipped", "", None))],
+        ["wait_for", str(tmp_path / "never")]])
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project("Demo")
+    pid = store.add_prop("Demo", "Box")["id"]
+
+    async def main() -> None:
+        async with running(tmp_path, adapters, installer.bg) as pm:
+            pm.warm("forge")
+            queue = JobQueue(pm, store, pm.settings, adapters, pm.client)
+            queue.start()
+            job = await queue.submit("retopo", "Demo", [pid], {"method": "imesh"})
+            await until(lambda: queue.get(job["id"])["status"] == "done", what="the job")
+            go.touch()
+            await until(lambda: installer.bg.component("forge") is None, what="the installer to be through")
+            await asyncio.sleep(1.0)
+            assert pm.status("forge")["state"] == "stopped" and launches(pm, "forge") == 0
+            await queue.close()
+
+    asyncio.run(main())
+    assert errors_logged(caplog) == []
 
 
 def test_a_progress_file_of_an_earlier_run_is_ignored(tmp_path: Path) -> None:
