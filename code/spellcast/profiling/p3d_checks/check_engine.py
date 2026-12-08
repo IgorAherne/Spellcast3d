@@ -3739,8 +3739,9 @@ def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None
     assert refine.into_cube(inside)[1] == 1.0 and refine.into_cube(inside)[0] is inside
     outside = np.array([[0.6, -0.2, 0.1], [-0.3, 0.45, 0.0]])
     fitted, scale = refine.into_cube(outside)
-    assert abs(scale - refine.CUBE_FIT / 0.6) < 1e-12 and np.allclose(fitted, outside * scale)
-    assert float(np.abs(fitted).max()) <= refine.CUBE_FIT
+    assert abs(scale - refine.CUBE_FIT / 0.6) < 1e-7 and np.allclose(fitted, outside * scale)
+    assert scale == float(np.float32(scale)), "the scale as the store keeps it"
+    assert float(np.abs(fitted).max()) <= refine.CUBE_FIT + 1e-7
     # a grid of triangles twice over the target comes back under it, within the same bounds
     side = 40
     xs, ys = np.meshgrid(np.linspace(-0.4, 0.4, side), np.linspace(-0.4, 0.4, side), indexing="ij")
@@ -3757,6 +3758,66 @@ def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None
     assert fewer_vertices.flags["C_CONTIGUOUS"] and fewer_faces.flags["C_CONTIGUOUS"]
     assert np.abs(fewer_vertices).max() <= np.abs(vertices).max() + 1e-6
     assert refine.simplified(vertices, faces, faces.shape[0])[1] is faces     # under the target: untouched
+
+
+@test
+def a_refined_mesh_past_the_cube_is_handed_over_fitted_with_the_scale_that_takes_it_back_out() -> None:
+    """A refiner's mesh that reaches past the cube (a given shape that fills it does) is handed over fitted into it,
+    for the texture's grids, with the fit's scale (DecodedMesh.cube_scale): divided by it, the positions are the
+    refiner's own - Hi3D's and Direct3D-V3's, with the texture and without, and a textured one resumed at its finish.
+    A mesh inside the cube is handed over as it is, its scale 1."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import refine
+
+    class Died(SystemExit):
+        pass
+
+    def die(prop: str, mesh: Any) -> None:
+        raise Died()
+
+    points = np.random.default_rng(7).uniform((-0.3, -0.45, -0.2), (0.3, 0.56, 0.2), size=(36, 3)).astype(np.float32)
+    faces = np.arange(36, dtype=np.int32).reshape(-1, 3)
+    made: list = []
+    fit = refine.into_cube
+    refine.into_cube = lambda vertices: (made.append(np.array(vertices)), fit(vertices))[1]
+    try:
+        for name, build, extra in (("H", {"hi3d": True}, {"refine_passes": (1536,)}), ("R", {"direct3d": True}, {})):
+            for given, past in ((points, True), (points * 0.6, False)):
+                payload = {**REQUESTS[name]["payload"], "mesh": (given, faces)}
+                for textured in (True, False):
+                    made.clear()
+                    world = World()
+                    world.run([request(name, textured=textured, payload=payload, **extra)], **build)
+                    assert world.states() == {name: "done"}, world.results
+                    mesh, _ = world.finished[name]
+                    own = made[-1]
+                    assert (float(np.abs(own).max()) > refine.CUBE_FIT) == past, (name, float(np.abs(own).max()))
+                    assert float(mesh.vertices.abs().max()) <= refine.CUBE_FIT + 1e-6, name
+                    if not past:
+                        assert mesh.cube_scale == 1.0 and torch.equal(mesh.vertices, torch.from_numpy(own).float())
+                        continue
+                    assert abs(mesh.cube_scale - refine.CUBE_FIT / float(np.abs(own).max())) < 1e-7, name
+                    assert np.allclose(mesh.vertices.double().numpy() / mesh.cube_scale, own, atol=1e-6), name
+                    if not textured:
+                        continue
+                    world = World()
+                    world.taps["finish"] = [die]
+                    try:
+                        world.run([request(name, request_hash="k", payload=payload, **extra)], paired=False,
+                                  **build)
+                    except Died:
+                        pass
+                    world.taps.clear()
+                    world.log.clear()
+                    world.finished.clear()
+                    world.run([request(name, request_hash="k", payload=payload, **extra)], resume=True,
+                              paired=False, **build)
+                    assert world.states() == {name: "done"}, world.results
+                    assert [part for part, prop in world.starts() if prop == name] == ["finish"], name
+                    assert world.finished[name][0].cube_scale == mesh.cube_scale, name
+    finally:
+        refine.into_cube = fit
 
 
 def torch_float32() -> Any:

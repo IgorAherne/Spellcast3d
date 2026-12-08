@@ -1115,6 +1115,17 @@ def plain_maps(size: int) -> tuple[Any, Any]:
     return base, packed
 
 
+def out_of_cube(rotation: Any, cube_scale: float) -> Any:
+    """The 4x4 `rotation` with the engine's fit of a refiner's mesh into the cube taken out first (DecodedMesh.
+    cube_scale: the positions divided by it about the cube's centre), so the GLB keeps the size the shape was made or
+    given at while its texture was baked in the cube. `rotation` itself where there was no fit."""
+    if cube_scale == 1.0:
+        return rotation
+    import numpy as np
+
+    return np.asarray(rotation, dtype=np.float64) @ np.diag([1.0 / cube_scale] * 3 + [1.0])
+
+
 def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], *, views: int = 1, inline: bool = False,
@@ -1127,7 +1138,8 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     (TextureVoxels); None keeps it in RAM.
 
     `resolution`: the grid the prop was decoded at; `rotation`: the 4x4 turn the GLB gets (pixal3d_server.
-    GLB_ROTATION); `streak_warning(glb)`: the artist's warning for a streaked mesh or None (pixal3d_server); `blocked`:
+    GLB_ROTATION), after a refiner's mesh is taken out of the engine's fit into the cube (`mesh.cube_scale`,
+    out_of_cube); `streak_warning(glb)`: the artist's warning for a streaked mesh or None (pixal3d_server); `blocked`:
     every draw of the sparse structure was a block, so the mesh is warned about as a streaked one; `views`: how many
     views a multi-view prop was made from. `inline`: the steps run one after the other on the calling thread
     (run_all), so every step reports to_glb's bar and "Saving GLB" as to_glb and save_glb did; under the engine
@@ -1140,8 +1152,8 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     types = types if types is not None else staged_types()
     textured = getattr(mesh, "attrs", None) is not None
     glb = _Glb(px, attr_layout, resolution, decimation_target, texture_size, out_path, multi, views, ss_retries,
-               blocked, rotation, streak_warning, inline, types, faces=int(mesh.faces.shape[0]), textured=textured,
-               remesh=remesh)
+               blocked, out_of_cube(rotation, getattr(mesh, "cube_scale", 1.0)), streak_warning, inline, types,
+               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh)
     state = {"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(),
              "voxels": TextureVoxels(mesh.coords.cpu(), mesh.attrs.cpu(), work_folder) if textured else None}
     known = {f.name for f in dataclasses.fields(types.FinishSteps)}

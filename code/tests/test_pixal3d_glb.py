@@ -1131,6 +1131,45 @@ def test_a_mesh_without_the_remesh_goes_through_to_glbs_branch_without_it(fakes:
     assert not ours.visual.material.doubleSided and theirs.visual.material.doubleSided
 
 
+@needs_sources
+def test_a_refined_mesh_comes_out_of_the_cube_at_its_own_size_once_its_texture_is_baked(
+        fakes: Fakes, staged_types: Any, tmp_path: Path) -> None:
+    """A refiner's mesh the engine fitted into the cube (DecodedMesh.cube_scale under 1: it reached past it) goes
+    through the same steps as at scale 1 - the same faces, UVs and texture, baked where the texture volume lies, in
+    the cube - and its file's positions are divided by the scale about the cube's centre: the size and place the
+    refiner made it at. Without its texture alike. At scale 1 the file is byte for byte that of a mesh without the
+    field (Pixal3D's own props, the reference pipeline's)."""
+    import trimesh
+
+    scale = 0.8
+
+    def made(name: str, cube_scale: float | None, textured: bool = True) -> tuple[bytes, Any]:
+        out = tmp_path / name / "mesh" / "mesh.glb"
+        out.parent.parent.mkdir()
+        mesh = decoded()
+        if cube_scale is not None:
+            mesh.cube_scale = cube_scale
+        if not textured:
+            mesh.coords = mesh.attrs = None
+        steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
+                                    ROTATION, streak(None), types=staged_types, remesh=False)
+        with CardMode():
+            glbmod.run_all(steps)
+        return out.read_bytes(), trimesh.load(str(out), force="mesh", process=False)
+
+    for textured in (True, False):
+        kind = "textured" if textured else "plain"
+        plain_file, plain = made(f"{kind}-without", None, textured)
+        assert made(f"{kind}-at-one", 1.0, textured)[0] == plain_file
+        _, fitted = made(f"{kind}-fitted", scale, textured)
+        assert np.allclose(np.asarray(fitted.vertices), np.asarray(plain.vertices) / scale, rtol=0, atol=1e-6), kind
+        assert np.array_equal(np.asarray(fitted.faces), np.asarray(plain.faces)), kind
+        assert np.array_equal(np.asarray(fitted.visual.uv), np.asarray(plain.visual.uv)), kind
+        assert np.allclose(np.asarray(fitted.vertex_normals), np.asarray(plain.vertex_normals), atol=1e-6), kind
+        assert np.array_equal(np.asarray(fitted.visual.material.baseColorTexture),
+                              np.asarray(plain.visual.material.baseColorTexture)), kind
+
+
 class _HoleMesh:
     """cumesh.CuMesh where it matters to fill_after_remesh: a square of two faces with a hole beside it, which
     fill_holes closes with a fan around a new vertex put anywhere (as cumesh leaves it), wound against the square."""
