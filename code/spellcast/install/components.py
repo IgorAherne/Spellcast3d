@@ -213,8 +213,11 @@ XATLAS_WHEEL = prebuilt.file("xatlas")
 # (measured: the forge and pixal3d venvs have 7.4 GB of identical big files).
 SHARED_TORCH_GB = 7.0
 
-# Free disk (GB) wanted to update or repair a venv that already exists.
+# Free disk (GB) an update or repair of an installed venv (the same PyTorch) takes while it runs: pip keeps each
+# package it replaces until its successor is in, and its cache keeps what it downloads. Of that, UPDATE_KEPT_GB stays
+# used once it is done (newer versions, pip's cache), so the components of one update are not booked the peak each.
 UPDATE_GB = 3.0
+UPDATE_KEPT_GB = 0.5
 
 LOG_HINT = f"Details are in {paths.shown(paths.log_file('install'))}."
 
@@ -495,24 +498,42 @@ class Component(abc.ABC):
                          {venv_locks.key(name): version for name, version in pinned.items()}, self.unmet_here())
 
     def disk_needed_gb(self, fresh: bool = False) -> float:
-        """fresh: the venv is deleted and made again (--reinstall): its files that other venvs share stay on disk
-        through their links, so it needs as much as a first install."""
-        update = min(UPDATE_GB, self.size_gb)
-        if fresh or not paths.venv_python(self.id).exists():
+        """Free disk it takes while it installs. fresh: the venv is deleted and made again (--reinstall): its files
+        that other venvs share stay on disk through their links, so it needs as much as a first install."""
+        if self._updates_in_place(fresh):
+            need = min(UPDATE_GB, self.size_gb)
+        elif fresh or not paths.venv_python(self.id).exists() or self._torch_changes():
             need = self.size_gb - self.models_gb
-        elif (state.load().get(self.id) or {}).get("status") == state.INSTALLED:
-            need = update
         else:  # an earlier attempt stopped part-way: the rest of a fresh install
-            need = max(update, self.size_gb - self.models_gb - dir_size_gb(paths.venv_dir(self.id)))
-        return need + max(0.0, self.models_gb - self.models_present_gb())
+            need = max(min(UPDATE_GB, self.size_gb),
+                       self.size_gb - self.models_gb - dir_size_gb(paths.venv_dir(self.id)))
+        return need + self._models_missing_gb()
 
     def disk_kept_gb(self, torch_twin: bool, fresh: bool = False) -> float:
-        """Of disk_needed_gb(), what stays used once it is installed: a fresh venv that shares its identical files
-        with another venv's (torch_twin: one has, or gets in this run, the same torch) gives torch_shared_gb back."""
+        """Of disk_needed_gb(), what stays used once it is installed: an installed venv updated in place gives back
+        what pip held while it replaced packages; a fresh venv that shares its identical files with another venv's
+        (torch_twin: one has, or gets in this run, the same torch) gives torch_shared_gb back."""
+        if self._updates_in_place(fresh):
+            return min(UPDATE_KEPT_GB, self.size_gb) + self._models_missing_gb()
         need = self.disk_needed_gb(fresh)
         if torch_twin and self.torch_shared_gb and (fresh or not paths.venv_python(self.id).exists()):
             return max(0.0, need - self.torch_shared_gb)
         return need
+
+    def _updates_in_place(self, fresh: bool) -> bool:
+        """It is installed, and its install runs again over the venv as it is, with the same PyTorch."""
+        return (not fresh and paths.venv_python(self.id).exists() and not self._torch_changes()
+                and (state.load().get(self.id) or {}).get("status") == state.INSTALLED)
+
+    def _torch_changes(self) -> bool:
+        """Its venv holds another PyTorch than the one it installs: pip replaces nearly all of it."""
+        if not self.needs_torch:
+            return False
+        held = venvs.torch_dist(paths.venv_dir(self.id))
+        return held is not None and held != torch_build().dist
+
+    def _models_missing_gb(self) -> float:
+        return max(0.0, self.models_gb - self.models_present_gb())
 
     def prepare(self, ctx: Ctx) -> None:
         """Make sure the files it installs from are here (checking out its git submodule if needed)."""
