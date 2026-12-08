@@ -273,6 +273,11 @@ def test_a_package_no_locked_one_requires_is_named_in_the_log_alone(monkeypatch:
     assert any(f"{len(_pixal3d_as_locked())} packages are the tested ones" in text for text in logged)
 
 
+def test_the_check_names_each_tool_as_the_owner_in_plain_english() -> None:
+    assert venv_locks.possessive("Pixal3D") == "Pixal3D's"
+    assert venv_locks.possessive("Instant Meshes") == "Instant Meshes'"
+
+
 def test_a_listed_requirement_that_no_longer_is_unmet_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     lines = _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE[:2])
     assert "is out of date" in lines[0] and lines[1:] == ["    moge -> trimesh"]
