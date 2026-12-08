@@ -181,6 +181,33 @@ def test_every_pip_install_takes_the_venvs_lock() -> None:
 
 # ---- the check after an install ---------------------------------------------------------------------------
 
+def test_every_install_ends_with_the_check_of_its_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """install/main.py: a component's install() is followed by its check (before it is called ready); a repair, which
+    installs no package, is not."""
+    import argparse
+
+    from spellcast.install import main as install_main, preflight, state
+    from spellcast.install.main import Pending
+
+    monkeypatch.setattr(paths, "INSTALL_STATE", tmp_path / "install-state.json")
+    monkeypatch.setattr(install_main.venvs, "ensure", lambda *a, **k: None)
+    monkeypatch.setattr(install_main, "_gpu_info", lambda: None)
+    hub = components.Hub()
+    steps: list[str] = []
+    monkeypatch.setattr(hub, "prepare", lambda ctx: None)
+    monkeypatch.setattr(hub, "install", lambda ctx: steps.append("install"))
+    monkeypatch.setattr(hub, "repair", lambda ctx: steps.append("repair"))
+    monkeypatch.setattr(hub, "check_packages", lambda ctx: steps.append("check"))
+    args = argparse.Namespace(reinstall=(), force_pixal3d=False)
+    ctx = Ctx(_Out(), False, Path(sys.executable))
+    assert install_main._install_one(ctx, hub, preflight.Report(), args, Pending("an update changed it"))[0] \
+        == state.INSTALLED
+    assert steps == ["install", "check"]
+    steps.clear()
+    install_main._install_one(ctx, hub, preflight.Report(), args, Pending("models are missing", repair=True))
+    assert steps == ["repair"]
+
+
 class _Out(Output):
     def __init__(self) -> None:
         super().__init__(transient=False)
