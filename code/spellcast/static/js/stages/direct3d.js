@@ -40,7 +40,7 @@ export function direct3dNote(status, bold) {
     const size = sizeOf(part, state);
     if (state.downloading) {
       const f = state.total_bytes ? state.done_bytes / state.total_bytes : null;
-      return { text: state.waiting ? `${WHAT[part].name} ${WHAT[part].waits} for Hi3D’s download to finish…`
+      return { text: state.waiting ? `${WHAT[part].name} ${WHAT[part].waits} while Hi3D’s download brings a file both use…`
         : `Downloading ${WHAT[part].name} (${size})…${f == null ? '' : ` ${Math.round(f * 100)}%`}`,
       button: null, failed: false, fraction: f, bold: part };
     }

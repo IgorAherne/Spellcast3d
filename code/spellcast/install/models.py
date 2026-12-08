@@ -515,6 +515,7 @@ SHAPE_ENCODER_FILES: Manifest = {
         (708_797_208, "f37c5ff5b983b68e9946060000f09bc131f3e84318a2c8b7430a81e4b4636c41"),
 }
 HI3D_FILES: Manifest = {
+    **SHAPE_ENCODER_FILES,          # first: Direct3D-V3's download waits while Hi3D's fetches it
     "Hi3Dv1.0/model_index.json": (224, "e24988612733dad44b7354fbfa0b2ef50073ba6ef8d7a677e41023dc2d651386"),
     "Hi3Dv1.0/scheduler/scheduler_config.json":
         (127, "40cdcdaaa6149dea32b86a5ff730e581b069ae619d7f580444ef503737fb0bf3"),
@@ -540,7 +541,6 @@ HI3D_FILES: Manifest = {
         (1_710_540_580, "a2bf730a0c7debf160f7a6b50b3aaf3703e7e88ac73de7a314903141db026dcb"),
     "clip-vit-large-patch14/preprocessor_config.json":
         (316, "910e70b3956ac9879ebc90b22fb3bc8a75b6a0677814500101a4c072bd7857bd"),
-    **SHAPE_ENCODER_FILES,
 }
 # Where each file comes from: its name here -> (HuggingFace repo, commit, its path in the repo).
 HI3D_SOURCES: dict[str, tuple[str, str, str]] = {
@@ -974,12 +974,18 @@ def hf_url(repo_id: str, revision: str, name: str) -> str:
     return f"https://huggingface.co/{repo_id}/resolve/{revision}/{name}"
 
 
+def file_in(folder: Path, rel: str) -> Path:
+    """`rel` (it may climb out with "..": Direct3D-V3's names for Hi3D's shape encoder) under `folder`, resolved as
+    text: Linux resolves ".." on disk, so a folder that does not exist yet would hide a file beside it."""
+    return Path(os.path.normpath(folder / rel))
+
+
 def missing_files(folder: Path, manifest: Manifest) -> list[str]:
     """The manifest's files that are not in `folder` at their size (a few stat calls: no hashing)."""
     missing = []
     for rel, (size, _sha) in manifest.items():
         try:
-            if os.stat(folder / rel).st_size == size:
+            if os.stat(file_in(folder, rel)).st_size == size:
                 continue
         except OSError:
             pass
@@ -992,13 +998,13 @@ def present_bytes(folder: Path, manifest: Manifest) -> int:
     total = 0
     for rel, (size, _sha) in manifest.items():
         try:
-            if os.stat(folder / rel).st_size == size:
+            if os.stat(file_in(folder, rel)).st_size == size:
                 total += size
                 continue
         except OSError:
             pass
         try:
-            total += min(os.stat(folder / (rel + ".part")).st_size, size)
+            total += min(os.stat(file_in(folder, rel + ".part")).st_size, size)
         except OSError:
             pass
     return total
@@ -1011,6 +1017,18 @@ def sha256_file(path: Path) -> str:
 
 class ChecksumError(OSError):
     """A download arrived in full but is not the pinned file (its SHA-256 differs)."""
+
+
+NOT_SERVED = (401, 403, 404, 410)
+
+
+class NotServed(OSError):
+    """The server answered that it does not give the file out (NOT_SERVED: HTTP 401, 403, 404, 410): no other try
+    changes it. `code` is its answer."""
+
+    def __init__(self, text: str, code: int):
+        super().__init__(text)
+        self.code = code
 
 
 # ---- what was checked on this PC already -------------------------------------------------------------------------
@@ -1094,11 +1112,11 @@ def unverified_files(folder: Path, manifest: Manifest) -> list[str]:
     out = []
     for rel, (size, sha) in manifest.items():
         try:
-            if os.stat(folder / rel).st_size != size:
+            if os.stat(file_in(folder, rel)).st_size != size:
                 continue            # missing_files' part
         except OSError:
             continue
-        if not is_recorded(folder / rel, sha, records):
+        if not is_recorded(file_in(folder, rel), sha, records):
             out.append(rel)
     return out
 
@@ -1109,7 +1127,7 @@ def check_unverified(folder: Path, manifest: Manifest, log: Log) -> list[str]:
     wrong = []
     for rel in unverified_files(folder, manifest):
         size, sha = manifest[rel]
-        path = folder / rel
+        path = file_in(folder, rel)
         log(f"Checking {rel} ({size / 1e9:.2f} GB) once: it was not downloaded by Spellcast3D ...")
         try:
             ok = sha256_file(path) == sha
@@ -1196,7 +1214,7 @@ def link_from_local_dir(src: Path, dst: Path, files: list[str] | tuple[str, ...]
     for rel in files:
         size, sha = expected[rel]
         src_rel = (names or {}).get(rel, rel)
-        source, target = src / src_rel, dst / rel
+        source, target = file_in(src, src_rel), file_in(dst, rel)
         if not missing_files(dst, {rel: expected[rel]}) or not source.is_file():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1311,8 +1329,8 @@ def _fetch(url: str, part: Path, size: int, log: Log, name: str) -> bool:
                         f.write(chunk)
         except urllib.error.HTTPError as e:
             problem, last = f"the server answered HTTP {e.code}", e
-            if e.code in (401, 403, 404):
-                break
+            if e.code in NOT_SERVED:
+                raise NotServed(f"{name}: the server answered HTTP {e.code} for {url}", e.code) from e
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             _raise_refused(e, url)
             problem, last = str(getattr(e, "reason", e)) or type(e).__name__, e

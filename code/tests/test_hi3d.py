@@ -355,6 +355,43 @@ def test_the_download_runs_the_stand_in_script_then_measures_hi3ds_convolutions(
     asyncio.run(main())
 
 
+def test_hi3ds_and_direct3ds_downloads_never_write_their_shared_file_at_once(tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """TRELLIS.2's shape encoder is in both downloads (models\\hi3d, Direct3D-V3's as ../hi3d/...): while one's script
+    runs and the file is missing, the other waits - either way round. Nothing else holds Direct3D-V3's back: not
+    Hi3D's step after its download (its calibration writes no file), not the shared file once it is there, and Hi3D's
+    download fetches that file first."""
+    assert list(models.HI3D_FILES)[:len(models.SHAPE_ENCODER_FILES)] == list(models.SHAPE_ENCODER_FILES)
+    small = {rel: (len(rel), _sha(rel.encode())) for rel in models.SHAPE_ENCODER_FILES}   # each file: its name
+    for rel, pin in small.items():
+        monkeypatch.setitem(models.HI3D_FILES, rel, pin)
+        monkeypatch.setitem(models.DIRECT3D_SHAPE_ENCODER, f"../hi3d/{rel}", pin)
+    hi3d = model_downloads.BackgroundDownload("hi3d", "Q4_K_M", tmp_path / "models" / "hi3d")
+    direct3d = model_downloads.BackgroundDownload("direct3d", "Q4_K_M", tmp_path / "models" / "direct3d", shares=hi3d)
+    bold = model_downloads.BackgroundDownload("direct3d_bold", "Q4_K_M", tmp_path / "models" / "direct3d")
+
+    class Proc:
+        def __init__(self, code: int | None) -> None:
+            self.code = code
+
+        def poll(self) -> int | None:
+            return self.code
+
+    assert not hi3d._held() and not direct3d._held()
+    hi3d.proc = Proc(None)                                   # Hi3D's script runs; the shared file is not there
+    assert direct3d._held() and not bold._held()
+    hi3d.proc = Proc(0)                                      # it ended: its `then` (the calibration) may run now
+    assert not direct3d._held()
+    direct3d.proc = Proc(None)                               # the other way round
+    assert hi3d._held()
+    for rel in small:                                        # the shared file is there: nothing to wait for
+        (tmp_path / "models" / "hi3d" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "models" / "hi3d" / rel).write_bytes(rel.encode())
+    hi3d.proc = Proc(None)
+    assert not direct3d._held() and not hi3d._held()
+    assert models.file_in(tmp_path / "models" / "direct3d", "../hi3d/x") == tmp_path / "models" / "hi3d" / "x"
+
+
 def test_hi3ds_models_are_fetched_once_the_installer_is_through(tmp_path: Path) -> None:
     """hi3d_with_the_installation: the download starts by itself after the installer, where Hi3D can be used; never
     before the installer has finished, nor where Pixal3D or Hi3D's code is missing; a drive without room is the

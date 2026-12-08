@@ -647,7 +647,7 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
             then=lambda log_file: model_downloads.hi3d_measured(log_file, installer))
     if direct3d_download is None:   # (Hi3D's shape encoder too, where Hi3D's download has not brought it)
         direct3d_download = model_downloads.BackgroundDownload(
-            "direct3d", quality, paths.MODELS_DIRECT3D, after=hi3d_download,
+            "direct3d", quality, paths.MODELS_DIRECT3D, shares=hi3d_download,
             log_file=logs_dir / model_downloads.MODELS["direct3d"].log_name)
     if direct3d_bold_download is None:
         direct3d_bold_download = model_downloads.BackgroundDownload(

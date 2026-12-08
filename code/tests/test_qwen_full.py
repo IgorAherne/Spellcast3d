@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterator
 import pytest
 from fastapi.testclient import TestClient
 
-from spellcast import model_downloads, paths
+from spellcast import certs, model_downloads, paths
 from spellcast.install import models
 from spellcast.procman import ToolError
 from spellcast.projects import ProjectStore
@@ -155,10 +155,30 @@ def test_the_full_model_is_there_only_whole(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_the_exit_codes_are_the_scripts() -> None:
-    md, script = model_downloads, qwen_download
-    assert (md.EXIT_OK, md.EXIT_FAILED, md.EXIT_CHECKSUM, md.EXIT_DISK_FULL, md.EXIT_DENIED) == (
-        script.EXIT_OK, script.EXIT_FAILED, script.EXIT_CHECKSUM, script.EXIT_DISK_FULL, script.EXIT_DENIED)
-    assert 2 not in (script.EXIT_FAILED, script.EXIT_CHECKSUM, script.EXIT_DISK_FULL, script.EXIT_DENIED)  # argparse's
+    names = ("EXIT_OK", "EXIT_FAILED", "EXIT_CHECKSUM", "EXIT_DISK_FULL", "EXIT_DENIED", "EXIT_NO_SOURCE",
+             "EXIT_NOT_SERVED", "EXIT_CERTIFICATE")
+    codes = [getattr(qwen_download, name) for name in names]
+    assert codes == [getattr(model_downloads, name) for name in names]
+    assert len(set(codes)) == len(codes) and 2 not in codes                                   # 2: argparse's
+
+
+def test_a_file_the_server_does_not_have_is_said_after_one_request(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """install/models.py download_file: HTTP 404 (and 401, 403, 410) is no dropped connection, and no other try
+    changes it - NotServed at once, with the server's answer."""
+    import urllib.error
+
+    asked: list[str] = []
+
+    def urlopen(request: Any, timeout: float) -> Any:
+        asked.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)    # type: ignore[arg-type]
+
+    monkeypatch.setattr(models.certs, "urlopen", urlopen)
+    monkeypatch.setattr(models.time, "sleep", lambda s: pytest.fail("waited to try again"))
+    with pytest.raises(models.NotServed, match="HTTP 404") as e:
+        models.download_file("http://127.0.0.1:9/gone.bin", tmp_path / "gone.bin", 10, SHA, lambda line: None)
+    assert e.value.code == 404 and asked == ["http://127.0.0.1:9/gone.bin"]
 
 
 def test_the_hubs_children_get_the_artists_hf_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,7 +235,8 @@ def test_the_download_runs_once_and_ends_with_the_file(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("code, message", [
     (1, "most often because the internet connection dropped"), (3, "not the expected file"),
-    (4, "ran out of space"), (5, "access denied"), (9, "stopped unexpectedly (exit code 9)"),
+    (4, "ran out of space"), (5, "access denied"), (7, "the server answered that a file is not there"),
+    (8, "refused the security certificate"), (9, "stopped unexpectedly (exit code 9)"),
     (0, "its file is not there")])
 def test_a_failed_download_says_why_and_continues_when_started_again(tmp_path: Path, code: int, message: str) -> None:
     dl = Download(tmp_path, exit=code, part="some")
@@ -340,6 +361,10 @@ def test_the_script_retries_until_it_stops_getting_anywhere(tmp_path: Path, monk
             raise OSError(f"{dst.name}: the download stopped (10 of 210 bytes)") from OSError(28, "No space left")
         if outcome == "denied":
             raise OSError(f"{dst.name}: Access is denied (0 of 210 bytes)") from PermissionError(13, "Access is denied")
+        if outcome == "not there":
+            raise models.NotServed(f"{dst.name}: the server answered HTTP 404 for {url}", 404)
+        if outcome == "certificate":
+            raise certs.Refused("This computer refused the security certificate of huggingface.co")
         part.unlink(missing_ok=True)
         dst.write_bytes(CONTENT)
 
@@ -356,6 +381,10 @@ def test_the_script_retries_until_it_stops_getting_anywhere(tmp_path: Path, monk
     assert qwen_download.main(argv) == qwen_download.EXIT_DISK_FULL
     outcomes[:] = ["denied"]                                            # at once: no 10 tries 30 s apart
     assert qwen_download.main(argv) == qwen_download.EXIT_DENIED and not outcomes
+    outcomes[:] = ["not there", "done"]                                 # at once, too: no other try changes it
+    assert qwen_download.main(argv) == qwen_download.EXIT_NOT_SERVED and outcomes == ["done"]
+    outcomes[:] = ["certificate", "done"]
+    assert qwen_download.main(argv) == qwen_download.EXIT_CERTIFICATE and outcomes == ["done"]
     assert qwen_download.disk_full(OSError(28, "No space left on device"))
     assert not qwen_download.disk_full(OSError("timed out")) and not qwen_download.access_denied(OSError("timed out"))
     assert qwen_download.access_denied(PermissionError(13, "Access is denied"))

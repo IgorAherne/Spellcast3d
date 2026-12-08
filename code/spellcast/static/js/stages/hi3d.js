@@ -41,7 +41,7 @@ export function hi3dNote(status, without) {
   const size = sizeOf(hi3d);
   if (hi3d.downloading) {
     const f = hi3d.total_bytes ? hi3d.done_bytes / hi3d.total_bytes : null;
-    return { text: hi3d.waiting ? 'Hi3D’s AI models wait for the installer to finish…'
+    return { text: hi3d.waiting ? 'Hi3D’s AI models wait while Direct3D-V3’s download brings a file both use…'
       : `Downloading Hi3D’s AI models (${size})…${f == null ? '' : ` ${Math.round(f * 100)}%`}`,
     button: null, failed: false, fraction: f };
   }
