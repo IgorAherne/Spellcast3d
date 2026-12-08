@@ -83,6 +83,11 @@ def key(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def possessive(title: str) -> str:
+    """The title as the owner in a sentence: Pixal3D's, Instant Meshes'."""
+    return f"{title}'" if title.endswith("s") else f"{title}'s"
+
+
 def lock_file(venv_id: str) -> Path:
     return INSTALL_DIR / f"constraints-{venv_id}.txt"
 
@@ -125,8 +130,9 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
     """After an install: the venv holds its lock's versions (or `pinned_here`'s: {key: version} the installer pins on
     its own command lines), nothing else that a locked package requires, and every unmet requirement is one of
     UNMET's (or `unmet_here`'s). What is not is printed as a warning; nothing is printed when all is as tested."""
+    whose = possessive(title)
     if ctx.dry_run:
-        ctx.out.line(f"  > (the check of {title}'s packages: pip inspect, pip check)")
+        ctx.out.line(f"  > (the check of {whose} packages: pip inspect, pip check)")
         return
     try:
         installed, exact = _inspect(ctx, venv_id)
@@ -135,7 +141,7 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
         outside = [(name, version) for name, version in installed if key(name) not in allowed]
         required_by = _required_by(ctx, venv_id, [name for name, _ in outside])
     except (OSError, subprocess.SubprocessError, ValueError) as e:
-        ctx.out.line(f"Warning: {title}'s packages could not be checked ({e}).")
+        ctx.out.line(f"Warning: {whose} packages could not be checked ({e}).")
         return
     differ = [f"{name} {version}, tested: {allowed[key(name)]}" for name, version in installed
               if key(name) in allowed and allowed[key(name)] != version]
@@ -159,15 +165,15 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
     rotten = [e for e in on_purpose if e not in met]
     lock = paths.shown(lock_file(venv_id))
     if differ:
-        ctx.out.line(f"Warning: {title}'s packages are not the tested ones ({lock}):")
+        ctx.out.line(f"Warning: {whose} packages are not the tested ones ({lock}):")
         for text in differ:
             ctx.out.line(f"    {text}")
     if problems:
-        ctx.out.line(f"Warning: {title}'s packages do not all fit together (pip check):")
+        ctx.out.line(f"Warning: {whose} packages do not all fit together (pip check):")
         for text in problems:
             ctx.out.line(f"    {text}")
     if rotten:
-        ctx.out.line(f"Warning: Spellcast3D's list of the requirements {title}'s packages leave unmet on purpose "
+        ctx.out.line(f"Warning: Spellcast3D's list of the requirements {whose} packages leave unmet on purpose "
                      f"(install/venv_locks.py) is out of date. Met or gone now:")
         for e in rotten:
             ctx.out.line(f"    {e.package} -> {e.requirement}")
@@ -175,10 +181,10 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
         ctx.out.line(f"  {title} may not work as tested. Please report this, with "
                      f"{paths.shown(paths.log_file('install'))}.")
     if leftovers:
-        ctx.out.log_only(f"{title}'s venv also holds packages its lock does not name and none of its packages "
+        ctx.out.log_only(f"{whose} venv also holds packages its lock does not name and none of its packages "
                          f"requires (left by an older install, or added by hand): {', '.join(leftovers)}.")
     if not (differ or problems or rotten):
-        ctx.out.log_only(f"{title}'s {len(installed) - len(leftovers)} packages are the tested ones; "
+        ctx.out.log_only(f"{whose} {len(installed) - len(leftovers)} packages are the tested ones; "
                          f"{len(on_purpose)} requirements left unmet on purpose.")
 
 
