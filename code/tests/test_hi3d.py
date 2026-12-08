@@ -842,36 +842,52 @@ def test_the_release_check_compares_hi3ds_pins(monkeypatch: pytest.MonkeyPatch) 
     assert report.errors == 1
 
 
-def test_the_release_check_refuses_direct3ds_files_without_an_address(monkeypatch: pytest.MonkeyPatch) -> None:
-    """install/models.py DIRECT3D_FILES: a release is refused while a file has no address of our copy; with one, the
-    copy must answer with the pinned size (unreachable: a warning)."""
+def test_direct3ds_files_are_the_assets_of_one_release() -> None:
+    """install/models.py DIRECT3D_FILES: every file is an asset of the Direct3D-V3 fork's "weights" release (an address
+    of another release is a typo; the release check compares each with GitHub's answer)."""
+    releases = {url.rpartition("/")[0] for _size, _sha, url in models.DIRECT3D_FILES.values()}
+    assert releases == {"https://github.com/IgorAherne/Direct3D-V3/releases/download/weights"}
+
+
+def test_the_release_check_compares_direct3ds_files_with_githubs_assets(monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    """GitHub's API gives each release asset's size and SHA-256 (`digest`): a file of DIRECT3D_FILES whose asset is
+    missing, of another size or another SHA-256, or whose release is missing (HTTP 404), or without a release asset's
+    address, fails the release check; an asset without a digest is checked by size; no network is a warning."""
+    import urllib.error
+
     pr = _prepare_release()
-    assert all(url for _size, _sha, url in models.DIRECT3D_FILES.values())
-    hosted = {name: (size, sha, f"https://example.org/{name}")
-              for name, (size, sha, _url) in models.DIRECT3D_FILES.items()}
+    api = "https://api.github.com/repos/IgorAherne/Direct3D-V3/releases/tags/weights"
+    assets = [{"name": url.rpartition("/")[2], "size": size, "digest": f"sha256:{sha}"}
+              for size, sha, url in models.DIRECT3D_FILES.values()]
+    answer: dict[str, Any] = {"what": {"assets": assets}}
 
-    class Answer:
-        def __init__(self, size: int) -> None:
-            self.headers = {"Content-Length": str(size)}
+    def get_json(url: str) -> Any:
+        assert url == api
+        if isinstance(answer["what"], Exception):
+            raise answer["what"]
+        return answer["what"]
 
-        def __enter__(self) -> "Answer":
-            return self
+    monkeypatch.setattr(pr, "_get_json", get_json)
 
-        def __exit__(self, *_: Any) -> None:
-            return None
+    def check() -> tuple[int, int]:
+        report = pr.Report()
+        pr.check_direct3d_downloads(report)
+        return report.errors, report.warnings
 
-    sizes = {url: size for size, _sha, url in hosted.values()}
-    monkeypatch.setattr(pr.urllib.request, "urlopen", lambda request, timeout: Answer(sizes[request.full_url]))
-    first = next(iter(hosted))
-    monkeypatch.setattr(pr.tool_models, "DIRECT3D_FILES", {**hosted, first: (*hosted[first][:2], "")})
-    report = pr.Report()
-    pr.check_direct3d_downloads(report)
-    assert report.errors == 1
-    monkeypatch.setattr(pr.tool_models, "DIRECT3D_FILES", hosted)
-    report = pr.Report()
-    pr.check_direct3d_downloads(report)
-    assert (report.errors, report.warnings) == (0, 0)
-    sizes[next(iter(sizes))] += 1
-    report = pr.Report()
-    pr.check_direct3d_downloads(report)
-    assert report.errors == 1
+    assert check() == (0, 0)
+    assert f"{len(assets)} file(s) as pinned" in capsys.readouterr().out
+    for change in ({"size": assets[0]["size"] + 1}, {"digest": "sha256:" + "0" * 64}, {"name": "renamed"}):
+        answer["what"] = {"assets": [{**assets[0], **change}, *assets[1:]]}
+        assert check() == (1, 0), change
+    answer["what"] = {"assets": [{**a, "digest": None} for a in assets]}         # uploaded before GitHub kept digests
+    assert check() == (0, 0)
+    answer["what"] = urllib.error.HTTPError(api, 404, "Not Found", None, None)    # type: ignore[arg-type]
+    assert check() == (1, 0)
+    answer["what"] = urllib.error.URLError("offline")
+    assert check() == (0, 1)
+    answer["what"] = {"assets": assets}
+    first = next(iter(models.DIRECT3D_FILES))
+    for url in ("", "https://example.org/model_index.json"):
+        monkeypatch.setitem(pr.tool_models.DIRECT3D_FILES, first, (*models.DIRECT3D_FILES[first][:2], url))
+        assert check() == (1, 0), url

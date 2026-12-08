@@ -1647,29 +1647,55 @@ def check_hi3d_downloads(r: Report) -> None:
             r.ok(f"{repo}@{revision[:7]}: {len(files)} file(s) as pinned")
 
 
+_RELEASE_ASSET = re.compile(r"^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$")
+
+
 def check_direct3d_downloads(r: Report) -> None:
-    """Every file of Direct3D-V3's downloads (install/models.py DIRECT3D_FILES) has the address of our copy, and that
-    copy answers with the pinned size; the downloads check every SHA-256 anyway. No network: a warning."""
+    """Every file of Direct3D-V3's downloads (install/models.py DIRECT3D_FILES) is an asset of a GitHub release
+    exactly as pinned: GitHub's API gives each asset's size and SHA-256 (its `digest`; an asset uploaded before GitHub
+    kept one is checked by size). A release or an asset that is not there, or another size or SHA-256, fails: every
+    download of it would. No network: a warning (check again online before releasing)."""
     r.section("Direct3D-V3's downloads")
-    empty = [name for name, (_size, _sha, url) in tool_models.DIRECT3D_FILES.items() if not url]
-    for name in empty:
-        r.fail(f"{name} has no address to download it from: fill it in code/spellcast/install/models.py "
-               f"DIRECT3D_FILES")
-    bad = 0
-    for name, (size, _sha, url) in tool_models.DIRECT3D_FILES.items():
-        if not url:
+    where = "code/spellcast/install/models.py DIRECT3D_FILES"
+    releases: dict[tuple[str, str], dict[str, tuple[int, str]]] = {}   # (repo, tag) -> {asset: (size, sha256)}
+    for name, (size, sha, url) in tool_models.DIRECT3D_FILES.items():
+        m = _RELEASE_ASSET.match(url)
+        if m is None:
+            r.fail(f"{name}: {url or 'no address'} is no GitHub release asset's address: give its address in {where}")
             continue
+        releases.setdefault((m[1], m[2]), {})[urllib.parse.unquote(m[3])] = (size, sha)
+    for (repo, tag), pinned in releases.items():
+        release = f"{repo} {tag}"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as answer:
-                length = answer.headers.get("Content-Length")
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            r.warn(f"could not reach {url} ({e}); check again online")
+            assets = {a["name"]: a for a in
+                      _get_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}").get("assets", [])}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                r.fail(f"GitHub has no release {release}, where Direct3D-V3's files are downloaded from: publish it, "
+                       f"or correct {where}")
+            else:
+                r.warn(f"could not ask GitHub about {release} ({e}); check again online")
             continue
-        if length is not None and int(length) != size:
+        except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+            r.warn(f"could not ask GitHub about {release} ({e}); check again online")
+            continue
+        bad, by_digest = 0, 0
+        for asset_name, (size, sha) in pinned.items():
+            asset = assets.get(asset_name)
+            digest = (asset or {}).get("digest")
+            if asset is None:
+                r.fail(f"{release} has no {asset_name}: upload it there, or correct {where}")
+            elif asset.get("size") != size or digest not in (None, f"sha256:{sha}"):
+                r.fail(f"{asset_name} of {release} is not the pinned file (size {asset.get('size')}, not {size}; "
+                       f"{digest}, not sha256:{sha}): check it and {where}")
+            else:
+                by_digest += digest is not None
+                continue
             bad += 1
-            r.fail(f"{url} is {length} bytes, not the pinned {size}: check code/spellcast/install/models.py")
-    if not empty and not bad:
-        r.ok(f"{len(tool_models.DIRECT3D_FILES)} file(s) with their addresses")
+        if not bad:
+            by_size = f", {len(pinned) - by_digest} by size alone" if by_digest < len(pinned) else ""
+            r.ok(f"{release}: {len(pinned)} file(s) as pinned ({mb(sum(s for s, _sha in pinned.values()))}; "
+                 f"{by_digest} by SHA-256{by_size})")
 
 
 def cmd_check(_args: argparse.Namespace) -> int:
