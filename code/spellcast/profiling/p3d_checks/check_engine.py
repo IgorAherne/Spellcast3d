@@ -3620,6 +3620,9 @@ def a_prop_asked_for_without_its_texture_gets_the_shape_alone() -> None:
         started = world.starts()
         assert not [prop for part, prop in started if part == "tex"], started
         assert [prop for part, prop in started if part == "finish"], started
+        # a shape made from the picture reads its camera and DINOv3 features without its texture too
+        assert [prop for part, prop in started if part == "features"] == sorted(names, key="CMAH".index), started
+        assert [prop for part, prop in started if part == "camera"] == [names[0]], started
         loaded = {name for _, name, *_ in world.entries("load")}
         assert not {name for name in loaded if name.startswith("tex_flow") or name == "tex_dec"}, loaded
         assert world.checkpoints() == [], "nothing to resume a prop without its texture from"
@@ -3670,7 +3673,8 @@ def a_refining_request_runs_hi3ds_last_passes_on_the_mesh_it_was_given() -> None
         last = [part for index in range(total - len(grids), total)
                 for part in (hi3d.SAMPLE_PARTS[index], hi3d.DECODE_PARTS[index])]
         after = ["mesh_encode", "cond_hr", "tex", "finish"] if textured else ["finish"]
-        assert own == ["cutout", "camera", "features", "hi3d_cond", *last, *after], (grids, textured, own)
+        picture = ["camera", "features"] if textured else []        # (the camera and DINOv3: the texture's alone)
+        assert own == ["cutout", *picture, "hi3d_cond", *last, *after], (grids, textured, own)
         rungs = [hi3d.PASSES[grid] - 1 for grid in grids]
         first, _ = hi3d.voxelize(*given_mesh(asked), hi3d.STRUCTURES[rungs[0]], 0, "cpu")
         assert sampled[0] == (rungs[0], total, first.shape[0]), "the given mesh on the first pass's grid"
@@ -4402,7 +4406,8 @@ def direct3d_props_without_texture_end_with_their_mesh_and_textured_ones_resume_
     world = World()
     world.run([request("R", textured=False)], direct3d=True)
     assert world.states() == {"R": "done"}, world.results
-    assert d3d_own(world, "R") == ["cutout", "camera", "features", "d3d_cond", "d3d_s1536", "finish"]
+    assert d3d_own(world, "R") == ["cutout", "d3d_cond", "d3d_s1536", "finish"]
+    assert not {"moge", "dino"} & {name for _, name, *_ in world.entries("load")}, "the camera and DINOv3: the texture's"
     mesh, _ = world.finished["R"]
     assert mesh.attrs is None and mesh.closed
 
