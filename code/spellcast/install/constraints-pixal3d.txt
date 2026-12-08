@@ -1,15 +1,13 @@
 # The lock of Pixal3D's venv (code/venvs/pixal3d): the exact version of every package it may hold.
 # Read from a fresh install made by the installer.
 # Every pip install into the venv takes this file as constraints (-c); after an install the venv must hold these
-# versions and nothing else (install/venv_locks.py).
+# versions and nothing else that one of these packages requires (install/venv_locks.py).
 # Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
 # on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
 # A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
 # install made by the installer on Linux.
 absl-py==2.5.0
 accelerate==1.13.0
-# (Windows alone: no package there requires it or ffmpy; a Linux install holds neither)
-aiofiles==24.1.0 ; sys_platform == "win32"
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
@@ -26,7 +24,6 @@ diffusers==0.37.1
 easydict==1.13
 einops==0.8.2
 fastapi==0.141.1
-ffmpy==1.0.0 ; sys_platform == "win32"
 filelock==3.32.3
 fire==0.7.1
 flash-attn==2.8.3+cu128torch2.8 ; sys_platform == "win32"
