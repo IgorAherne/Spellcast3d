@@ -2314,35 +2314,75 @@ def test_the_fingerprint_of_a_request_changes_with_what_decides_the_latents(rig:
     assert batch.request_hash(a=1, b=[1.5, None]) == batch.request_hash(b=[1.5, None], a=1)
 
 
-def test_the_engine_is_made_again_when_the_multi_view_models_arrive(tmp_path: Path,
-                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+def lay_down(models: Path, download: str, but: int = 0) -> None:
+    """The files of one download as the launcher looks for them (pixal3d_server.models_on_disk): "hi3d",
+    "direct3d" or "bold"; `but`: that many of its first files still missing."""
+    files = {"hi3d": server.hi3d_needed(models), "direct3d": server.direct3d_needed(models, False),
+             "bold": server.direct3d_needed(models, True)}[download]
+    for file in files[but:]:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"{}")
+
+
+@pytest.fixture
+def code_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hi3D's and Direct3D-V3's checkouts in the test's folder, empty until lay_down."""
+    monkeypatch.setenv("SPELLCAST_HI3D_CODE", str(tmp_path / "code" / "hi3d"))
+    monkeypatch.setenv("SPELLCAST_DIRECT3D_CODE", str(tmp_path / "code" / "direct3d"))
+
+
+def test_the_engine_is_made_again_when_the_multi_view_models_arrive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                    code_folders: None) -> None:
     rig = Rig(tmp_path, monkeypatch, multiview=False)
     first = rig.engine
     several = rig.prop("p_views", views=(0, 90))
     rig.post([several, rig.prop("p_a")])
     assert rig.told()["items"]["p_views"]["error"]["kind"] == "mv_missing" and rig.engine is first
     fake_snapshot(rig.models)                                # downloaded while Pixal3D runs
-    rig.post([rig.prop("p_b")], "j2")
-    assert rig.engine is first                               # nothing that needs them: nothing changes
-    rig.post([several], "j3")
+    rig.post([several], "j2")
     assert rig.engine is not first and first.closed and rig.engine.multiview
     assert "sample_sparse_structure" in vars(rig.engine)     # the new one is guarded too
-    assert rig.told("j3")["items"]["p_views"]["result"]["mode"] == "multi"
+    assert rig.told("j2")["items"]["p_views"]["result"]["mode"] == "multi"
+    second = rig.engine
+    rig.post([rig.prop("p_b")], "j3")
+    assert rig.engine is second                              # nothing arrived since: nothing changes
 
 
-def test_the_engine_is_made_again_when_hi3ds_networks_arrive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An engine made before Hi3D's networks were installed (hi3d_scheduler None) finds them only when it is made
-    again: a batch with a prop set to Hi3D makes it again, as several views do for the multi-view models."""
+@pytest.mark.parametrize("before, arrives", [((), "hi3d"), (("direct3d",), "hi3d"), (("hi3d",), "direct3d"),
+                                             (("hi3d", "direct3d"), "bold")])
+def test_the_engine_is_made_again_when_a_download_of_its_networks_arrives(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_folders: None, before: tuple, arrives: str) -> None:
+    """An engine lists its networks when it is made: Hi3D's after a start without them or with Direct3D-V3's alone,
+    Direct3D-V3's after a start with Hi3D's alone, Bold's 512 stage after a start with Faithful's: the next batch,
+    whatever it asks for, makes it again; one that finds nothing new keeps it."""
+    models = tmp_path / "models"
+    for download in before:
+        lay_down(models, download)
     rig = Rig(tmp_path, monkeypatch)
     first = rig.engine
-    first.hi3d_scheduler = None                              # made without them
     rig.post([rig.prop("p_a")])
-    assert rig.ended()["state"] == "done" and rig.engine is first      # a prop of Pixal3D's own: nothing changes
-    rig.post([rig.prop("p_h", geometry="hi3d")], "j2")
+    assert rig.ended()["state"] == "done" and rig.engine is first      # nothing arrived: nothing changes
+    lay_down(models, arrives)                                          # downloaded while Pixal3D runs
+    rig.post([rig.prop("p_b")], "j2")
     assert rig.ended("j2")["state"] == "done"
-    assert rig.engine is not first and first.closed
-    assert [p.geometry for p in rig.engine.runs[-1]["props"]] == ["hi3d"]
-    assert "sample_sparse_structure" in vars(rig.engine)     # the new one is guarded too
+    assert rig.engine is not first and first.closed and "sample_sparse_structure" in vars(rig.engine)
+    assert rig.runner.on_disk == server.models_on_disk(models)
+
+
+def test_a_download_counts_once_its_last_file_is_there(tmp_path: Path, code_folders: None) -> None:
+    """models_on_disk: (multi-view, Hi3D, Direct3D-V3, Bold), each true only once every file of its download is
+    there - Direct3D-V3's code with its networks, Bold's 512 stage on its own."""
+    models = tmp_path / "models"
+    fake_snapshot(models, with_mv=False)
+    assert server.models_on_disk(models) == (False, False, False, False)
+    for download, flag in (("hi3d", 1), ("direct3d", 2), ("bold", 3)):
+        lay_down(models, download, but=1)
+        assert not server.models_on_disk(models)[flag], download
+        lay_down(models, download)
+        assert server.models_on_disk(models)[flag], download
+    fake_snapshot(models)
+    assert server.models_on_disk(models) == (True, True, True, True)
+    assert all(file.is_relative_to(models.resolve().parent / "direct3d") for file in server.direct3d_needed(models, True))
 
 
 def test_a_batch_says_whether_a_prop_may_spill_and_the_engine_is_made_with_that(rig: Rig) -> None:

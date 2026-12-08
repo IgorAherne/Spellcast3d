@@ -1578,18 +1578,27 @@ def spill_option(options_type: Any, spill: bool) -> dict[str, bool]:
     return {"spill": bool(spill)} if "spill" in {f.name for f in dataclasses.fields(options_type)} else {}
 
 
+def hi3d_code() -> Path:
+    """Hi3D's checkout: code/hi3d, or the one SPELLCAST_HI3D_CODE names."""
+    return Path(os.environ.get("SPELLCAST_HI3D_CODE") or Path(__file__).resolve().parents[2] / "hi3d")
+
+
+def hi3d_needed(models_root: Path) -> list[Path]:
+    """Every file Hi3D's props read: its code's landmark, and HI3D_NEEDED in models/hi3d beside Pixal3D's models."""
+    root = Path(models_root).resolve().parent / "hi3d"
+    return [hi3d_code() / "sparc3d" / "__init__.py", *[root / rel for rel in HI3D_NEEDED]]
+
+
 def hi3d_paths(models_root: Path) -> Any:
-    """Where Hi3D's code and networks lie, or None when any of them is missing: models/hi3d beside Pixal3D's models
-    folder, its code in code/hi3d (SPELLCAST_HI3D_CODE names a checkout elsewhere)."""
+    """Where Hi3D's code and networks lie, or None when any file of hi3d_needed is missing."""
     from pixal3d.staged import hi3d
 
+    if not all(path.is_file() for path in hi3d_needed(models_root)):
+        return None
     root = Path(models_root).resolve().parent / "hi3d"
-    code = Path(os.environ.get("SPELLCAST_HI3D_CODE") or Path(__file__).resolve().parents[2] / "hi3d")
-    paths = hi3d.Hi3DPaths(code=code, weights=root / "Hi3Dv1.0", dino=root / "dinov2-large",
-                           clip=root / "clip-vit-large-patch14",
-                           encoder=root / "trellis2-shape-encoder" / "ckpts" / "shape_enc_next_dc_f16c32_fp16")
-    needed = [code / "sparc3d" / "__init__.py", *[root / rel for rel in HI3D_NEEDED]]
-    return paths if all(path.is_file() for path in needed) else None
+    return hi3d.Hi3DPaths(code=hi3d_code(), weights=root / "Hi3Dv1.0", dino=root / "dinov2-large",
+                          clip=root / "clip-vit-large-patch14",
+                          encoder=root / "trellis2-shape-encoder" / "ckpts" / "shape_enc_next_dc_f16c32_fp16")
 
 
 # Every network file and config of Hi3D the installer pins (install/models.py HI3D_FILES, its licence texts aside;
@@ -1606,20 +1615,29 @@ HI3D_NEEDED = (
     "trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16.safetensors")
 
 
-def direct3d_paths(models_root: Path) -> Any:
-    """Where Direct3D-V3's code and networks lie (models/direct3d beside Pixal3D's models folder, the code in
-    code/direct3d or SPELLCAST_DIRECT3D_CODE), or None when any file every refinement by it reads is missing
-    (install/models.py direct3d_manifest; Bold's 512 stage may be: the engine refuses a request for it then)."""
-    from pixal3d.staged import direct3d
-
+def direct3d_needed(models_root: Path, bold: bool) -> list[Path]:
+    """The files of Direct3D-V3 (models/direct3d beside Pixal3D's models folder, the code in code/direct3d or
+    SPELLCAST_DIRECT3D_CODE) every refinement by it reads, or (`bold`) those of Bold's 512 stage alone
+    (install/models.py direct3d_manifest)."""
     from spellcast import paths
     from spellcast.install import models
 
     root = Path(models_root).resolve().parent / paths.MODELS_DIRECT3D.name
-    code = paths.direct3d_code()
-    needed = [code / paths.DIRECT3D_CODE_LANDMARK, *[root / rel for rel in models.direct3d_manifest(False)]]
-    if not all(path.is_file() for path in needed):
+    files = [root / rel for rel in models.direct3d_manifest(bold)]
+    return files if bold else [paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK, *files]
+
+
+def direct3d_paths(models_root: Path) -> Any:
+    """Where Direct3D-V3's code and networks lie, or None when any file of direct3d_needed is missing (Bold's 512
+    stage may be: the engine refuses a request for it then)."""
+    from pixal3d.staged import direct3d
+
+    from spellcast import paths
+
+    if not all(path.is_file() for path in direct3d_needed(models_root, False)):
         return None
+    root = Path(models_root).resolve().parent / paths.MODELS_DIRECT3D.name
+    code = paths.direct3d_code()
     return direct3d.Direct3DPaths(code=code, stages=root / paths.DIRECT3D_STAGES,
                                   encoder=root / paths.DIRECT3D_ENCODER,
                                   shape_encoder=(root / paths.DIRECT3D_SHAPE_ENCODER).resolve())
@@ -1633,6 +1651,14 @@ def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
         return None
     why = retreat.get("why") or f"Direct3D-V3's {retreat.get('from')} level needed more video memory than was free."
     return f"Refined at the {retreat.get('to')} grid: {why}"
+
+
+def models_on_disk(models_root: Path) -> tuple[bool, bool, bool, bool]:
+    """Which of the networks that come in downloads of their own an engine made now would find: Pixal3D's
+    multi-view models, Hi3D's, Direct3D-V3's and Bold's 512 stage. An engine lists its networks when it is made
+    (engine_options), so BatchRunner makes it again when this changes."""
+    return (pixal3d_mv.multiview_available(models_root), all(path.is_file() for path in hi3d_needed(models_root)),
+            *(all(path.is_file() for path in direct3d_needed(models_root, bold)) for bold in (False, True)))
 
 
 def engine_options(models_root: Path, spill: bool = False) -> Any:
@@ -2084,18 +2110,21 @@ class BatchRunner:
         self.unload = unload if unload is not None else lambda: None
         self.batches = pixal3d_batch.BatchRegistry()
         self.engine: Any = None
-        # What the engine was made with (EngineOptions.spill); a batch that asks otherwise makes it again.
+        # What the engine was made with (EngineOptions.spill, models_on_disk): a batch that asks otherwise, or that
+        # finds other downloads on disk, makes it again.
         self.spill = False
+        self.on_disk: tuple[bool, ...] = ()
 
     def build(self) -> None:
         """Make the engine and put the sparse-structure guard on it. Call on the GPU worker."""
+        on_disk = models_on_disk(self.models_root)
         engine = build_engine(engine_options(self.models_root, spill=self.spill), self.hooks)
         guard_sparse_structure(engine, self.notes)
         parts = tuple(getattr(staged_module(), "PARTS", pixal3d_batch.PART_KEYS))
         if parts not in (pixal3d_batch.PART_KEYS, pixal3d_batch.ALL_KEYS):
             print(f"[spellcast] Note: this Pixal3D works in the parts {', '.join(parts)}; the progress of a 3D "
                   f"model is laid out for {', '.join(pixal3d_batch.ALL_KEYS)}.", flush=True)
-        self.engine = engine
+        self.engine, self.on_disk = engine, on_disk
 
     def release(self) -> None:
         """Before the reference path runs: the engine drops its networks and its limit on PyTorch's memory."""
@@ -2240,13 +2269,7 @@ class BatchRunner:
              wave_size: int | None, resume: bool, spill: bool = False) -> dict[str, dict[str, Any]]:
         types = staged_module()
         self.unload()
-        needs_views = any(multi for _, _, multi in plans.values()) and not getattr(self.engine, "multiview", True)
-        # an engine made before Hi3D's networks were installed finds them only when it is made again
-        needs_hi3d = any(payload.geometry == "hi3d" for payload, _, _ in plans.values()) \
-            and getattr(self.engine, "hi3d_scheduler", True) is None
-        needs_direct3d = any(payload.geometry == "direct3d" for payload, _, _ in plans.values()) \
-            and getattr(self.engine, "direct3d_stages", True) is None
-        if spill != self.spill or needs_views or needs_hi3d or needs_direct3d:
+        if spill != self.spill or models_on_disk(self.models_root) != self.on_disk:
             self._rebuild(spill)
         tokens = self.px.CASCADE_MAX_NUM_TOKENS
         samplers = {"ss": sampler_params(self.defaults, "ss"), "shape": sampler_params(self.defaults, "shape_slat"),
@@ -2288,9 +2311,8 @@ class BatchRunner:
 
     def _rebuild(self, spill: bool) -> None:
         """Make the engine again (no weights are read): its options hold `spill`, which a batch may ask otherwise
-        than the last one did, and it lists its networks when it is made, so multi-view models (or Hi3D's networks)
-        that were downloaded since are found only by a new one. If that fails the old one stays, and says what is
-        missing."""
+        than the last one did, and it lists its networks when it is made, so the downloads that arrived since
+        (models_on_disk) are found only by a new one. If that fails the old one stays, and says what is missing."""
         old, before, had = self.engine, self.spill, getattr(self.engine, "multiview", True)
         self.spill = spill
         try:
