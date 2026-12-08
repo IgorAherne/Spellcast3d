@@ -1092,7 +1092,7 @@ def test_a_mesh_without_the_remesh_goes_through_to_glbs_branch_without_it(fakes:
                                                                          tmp_path: Path, to_glbs_webp: None) -> None:
     """remesh=False (a mesh Hi3D made) against to_glb(remesh=False): the same calls into the native code in the same
     order (the vertex normals read before xatlas, as with the remesh; the tree built again for the bake; skinny
-    triangles weighed SKINNY_WEIGHT in the simplification), the same mesh, UVs and texture in the file, the same bar
+    triangles weighed 1 in the simplification), the same mesh, UVs and texture in the file, the same bar
     and answer. The one difference in the file: its material stays one-sided (to_glb makes it two-sided without the
     remesh; the launcher's faces are wound alike either way)."""
     import trimesh
@@ -1112,8 +1112,11 @@ def test_a_mesh_without_the_remesh_goes_through_to_glbs_branch_without_it(fakes:
 
     steps = [entry for entry in moved if entry[0] == "mesh.simplify_step"]
     assert steps and all(entry[2] == 1e-3 for entry in steps)          # cumesh's own weight in to_glb
-    moved = [(*entry[:2], glbmod.SKINNY_WEIGHT, *entry[3:]) if entry[0] == "mesh.simplify_step" else entry
-             for entry in moved]
+    # ours weighs a skinny triangle as much as the collapse's error: with cumesh's 1e-3 the slivers along a detailed
+    # surface's creases each became a UV chart
+    ours = [entry for entry in got.log if entry[0] == "mesh.simplify_step"]
+    assert len(ours) == len(steps) and all(entry[2] == 1.0 for entry in ours), ours
+    moved = [(*entry[:2], 1.0, *entry[3:]) if entry[0] == "mesh.simplify_step" else entry for entry in moved]
     assert without_trees(got.log) == without_trees(moved)
     # to_glb keeps its tree for the bake; the steps, with no room on the card meanwhile, build it again there
     assert [entry[0] for entry in moved].count("cuBVH") == 1 and [entry[0] for entry in got.log].count("cuBVH") == 2
