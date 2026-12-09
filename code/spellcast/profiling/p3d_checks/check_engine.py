@@ -3902,6 +3902,17 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         vertices, faces = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert closed(faces) and front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
+        # where the kept surface is wholly the given one, it is the given's own vertices (most: at this coarse grid the
+        # turn-over rule holds some back), closed, nothing turned
+        grid = unseen.Grid.around((smooth,), resolution)
+        surfaces = (unseen.Surface(smooth, smooth_faces, grid, "cpu"),) * 2
+        weight = torch.zeros(*(size // unseen.WEIGHT_CELL for size in grid.size))
+        made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
+        vertices, faces = unseen.own_vertices(surfaces, weight, grid, *made)
+        own = (np.abs(vertices[:, None, :] - smooth[None]).max(-1) < 1e-12).any(1)
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        assert closed(faces) and own.mean() > 0.5 and len(made[1]) > 2 * len(faces), (own.mean(), len(faces))
+        assert ((np.cross(b - a, c - a) * (a + b + c)).sum(1) > 0).all(), "a triangle turned inwards"
         # the card's BVH gives a triangle of no area no corner weights (0 / 0): its nearest point is found all the same
         flat = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=torch.float64)
         nearest = unseen.on_faces(torch.tensor([[1.5, 1.0, 0.0]], dtype=torch.float64), flat, torch.tensor([[0, 1, 2]]),
