@@ -489,6 +489,26 @@ def test_the_refiner_and_its_stages_are_the_hubs() -> None:
         in direct3d_js
 
 
+def test_what_a_refinement_did_with_the_unseen_side_is_the_hubs() -> None:
+    """rules.js REFINE_UNSEEN / refinedUnseen == projects.REFINE_UNSEEN / refined_unseen: records without the choice,
+    with it for some passes or all, with a value that is none, and with one that is no list."""
+    from spellcast.projects import REFINE_UNSEEN, refined_unseen
+
+    meshes = [{"refined": refined} for refined in (None, {"passes": [1536]}, {"passes": [1024, 1536]},
+                                                   {"passes": [1536, 1536], "unseen": ["keep"]},
+                                                   {"passes": [1536, 1536], "unseen": ["redraw", "keep"]},
+                                                   {"passes": [1536], "unseen": ["guess"]},
+                                                   {"passes": [1536], "unseen": "keep"})]
+    script = (f"import {{ REFINE_UNSEEN, refinedUnseen }} from {json.dumps(RULES.as_uri())};\n"
+              f"console.log(JSON.stringify([REFINE_UNSEEN, {json.dumps(meshes)}.map((mesh) => refinedUnseen({{ mesh }}))]));")
+    run = _node("--input-type=module", "-e", script)
+    assert run.returncode == 0, run.stderr
+    known, page = json.loads(run.stdout)
+    assert tuple(known) == REFINE_UNSEEN
+    assert page == [refined_unseen(mesh) for mesh in meshes]
+    assert page[3] == ["redraw", "keep"], "a pass from before the choice redrew it"
+
+
 def test_whether_a_refinement_makes_the_texture_again_is_the_hubs() -> None:
     """rules.js refineTextured == projects.refine_textured: a model made here, with or without its texture (always:
     its pictures paint it); the artist's own with or without a base colour map, as imported - also when it is the

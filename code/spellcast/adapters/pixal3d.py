@@ -45,10 +45,10 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES, REFINERS, UNREFINED,
-                        VIEW_NAMES, VIEW_ORDER, ProjectError, direct3d_stages, effective_views, front_given, mesh_fresh,
-                        mesh_geometry, mesh_source, parked, refine_passes, refine_side, refine_textured, refined_after,
-                        refinements, tileable_prop)
+from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES,
+                        REFINE_UNSEEN, REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, direct3d_stages,
+                        effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, parked, refine_passes,
+                        refine_side, refine_textured, refined_after, refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -186,6 +186,10 @@ class Pixal3DAdapter(ToolAdapter):
         if settings.get("refine_way") is not None and (refiner != "direct3d"
                                                        or settings["refine_way"] not in DIRECT3D_WAYS):
             raise StageError("Direct3D-V3 refines a model Faithful or Bold. Reload the page and pick again.")
+        if settings.get("refine_unseen") is not None and (settings.get("refine") is not True
+                                                          or settings["refine_unseen"] not in REFINE_UNSEEN):
+            raise StageError("A refinement keeps or redraws what its picture does not show. Reload the page and pick "
+                             "again.")
 
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
@@ -344,7 +348,9 @@ class Pixal3DAdapter(ToolAdapter):
         same refinement gives the same model again). The picture Hi3D reads the shape by (shape_picture): where this
         refinement's turn is the back's (projects.refine_side), the prop's picture of its back (back_picture;
         shape_back: Hi3D gets the model turned to face it); else the Front picture the artist gave, or none named - the
-        prop's own. The artist's own model is its texture picture's source too: Pixal3D draws it (refine_imported) -
+        prop's own. What that picture does not show is kept as the model has it, or redrawn, as the job's
+        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The artist's own model is its texture
+        picture's source too: Pixal3D draws it (refine_imported) -
         from the four sides where the prop's settings say so (refine_all_round). StageError where there is no model, or
         the artist's own has no Front picture."""
         made = prop.get("mesh") or {}
@@ -374,7 +380,8 @@ class Pixal3DAdapter(ToolAdapter):
             shape = {}
         return {"resolution": passes[-1], **how,
                 "textured": refine_textured(made) and params.get("textured") is not False,
-                "refine_from": str(model.resolve()), **own, **shape,
+                "refine_from": str(model.resolve()),
+                "refine_keep_unseen": params.get("refine_unseen", DEFAULT_REFINE_UNSEEN) == "keep", **own, **shape,
                 **({"seed": seed} if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0 else {})}
 
     def _result(self, prop: dict[str, Any], request: _Request, result: dict[str, Any]) -> dict[str, Any]:
@@ -407,13 +414,14 @@ class Pixal3DAdapter(ToolAdapter):
             # (projects.refined_after; ProjectStore.use_refinement makes another of them the prop's own).
             was = prop.get("mesh") or {}
             side = "back" if request.body.get("shape_back") else "front"
+            unseen = "keep" if request.body.get("refine_keep_unseen") else "redraw"
             # (Direct3D-V3's refinement is one pass, at the grid of its last stage: the stages the engine ran)
             ran = result.get("refine_stages") if isinstance(result.get("refine_stages"), list) else []
             passes = request.body["refine_passes"] if request.body["geometry"] == "hi3d" \
                 else [_count(ran[-1] if ran else None, request.body["resolution"])]
             patch.update(geometry=was.get("geometry"), source=was.get("source"), imported=was.get("imported"),
                          unrefined=f"mesh/{UNREFINED}",
-                         refined=refined_after(was, passes, side, request.body["geometry"]))
+                         refined=refined_after(was, passes, side, request.body["geometry"], unseen))
         return patch
 
     async def _start(self, ctx: BatchContext, requests: dict[str, _Request]) -> None:

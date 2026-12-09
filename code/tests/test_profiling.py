@@ -880,17 +880,20 @@ def test_membench_batch_body_passes_the_launchers_validation(tmp_path: Path, mon
     # (and never refines a model that exists: only a 3D job with the parameter "refine" does, _refining)
     assert set(server.BatchItem.model_fields) == hub_keys | {"refine_from", "refine_passes", "refine_stages",
                                                              "refine_imported", "refine_all_round", "shape_picture",
-                                                             "shape_rect", "shape_back"}
-    # ... unless its props file says so: a model refined by the picture of its back, a part of a sheet
+                                                             "shape_rect", "shape_back", "refine_keep_unseen"}
+    # ... unless its props file says so: a model refined by the picture of its back, a part of a sheet, what that
+    # picture does not show kept
     (pictures / "model.glb").write_bytes(b"x")
     (pictures / "refine.json").write_text(json.dumps([{
         "id": "turned", "resolution": 1536, "picture": "a.png", "refine_from": "model.glb", "refine_passes": [1536],
-        "shape_picture": "b.png", "shape_rect": [32, 0, 32, 32], "shape_back": True}]), encoding="utf-8")
+        "shape_picture": "b.png", "shape_rect": [32, 0, 32, 32], "shape_back": True, "refine_keep_unseen": True}]),
+        encoding="utf-8")
     refining = bench.batch_body(bench.stage_inputs(bench.parse_props([str(pictures / "refine.json")], pictures=pictures),
                                                    work), work, "b2", wave_size=1, faces=300_000, texture=2048)
     [turned] = server.BatchRequest.model_validate(json.loads(json.dumps(refining))).items
     assert server.validate(turned) is None and (turned.shape_rect, turned.shape_back) == ([32, 0, 32, 32], True)
     assert Path(turned.shape_picture).name == "b.png" and server.refining(turned)["refine_from_back"] is True
+    assert server.refining(turned)["refine_keep_unseen"] is True
     # ... or refined by Direct3D-V3, in the stages named
     (pictures / "direct3d.json").write_text(json.dumps([
         {"id": "staged", "resolution": 1536, "picture": "a.png", "refine_from": "model.glb", "geometry": "direct3d",

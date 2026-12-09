@@ -171,6 +171,21 @@ export function refinedBy(box) {
   const by = Array.isArray(refined?.refiners) ? refined.refiners.filter((r) => REFINERS.includes(r)) : [];
   return [...Array(Math.max(0, passes.length - by.length)).fill('hi3d'), ...by];
 }
+/**
+ * What a refinement does with the side its picture does not show (the project's refine.unseen; projects.REFINE_UNSEEN):
+ * keeps it as the model has it, or redraws it.
+ */
+export const REFINE_UNSEEN = ['keep', 'redraw'];
+/**
+ * Whether each pass of the model's refinements kept or redrew what its picture did not show (mesh.refined.unseen, one
+ * a pass; a pass noted before there was a choice redrew it) (projects.refined_unseen).
+ */
+export function refinedUnseen(box) {
+  const refined = box?.mesh?.refined;
+  const passes = Array.isArray(refined?.passes) ? refined.passes : [];
+  const done = Array.isArray(refined?.unseen) ? refined.unseen.filter((u) => REFINE_UNSEEN.includes(u)) : [];
+  return [...Array(Math.max(0, passes.length - done.length)).fill('redraw'), ...done];
+}
 
 // ---- views: the sides of the object a prop's pictures show ------------------------------------------
 

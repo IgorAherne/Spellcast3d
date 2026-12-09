@@ -226,6 +226,9 @@ class GenerateRequest(BaseModel):
     shape_picture: str | None = None
     shape_rect: list[int] | None = None
     shape_back: bool = False
+    # A model refined: what its picture does not show stays as the model has it, the side it shows alone refined (the
+    # engine's refine_keep_unseen); False: the refiner makes the whole surface anew
+    refine_keep_unseen: bool = False
 
 
 class BatchItem(GenerateRequest):
@@ -1306,6 +1309,8 @@ def validate(req: GenerateRequest, projects_root: Path | None = None, work_dir: 
                 f"3D-Refine and retry.")
     if req.shape_picture is None and (req.shape_back or req.shape_rect is not None):
         return "A refined shape is read from its back, or by a part of a picture, only with that picture named."
+    if req.refine_keep_unseen and req.refine_from is None:
+        return "Only a model that is refined keeps what its picture does not show."
     if req.decimation_target < 1000:
         return f"Detail must be at least 1000 faces (got {req.decimation_target})."
     if not 256 <= req.texture_size <= 8192:
@@ -2336,7 +2341,8 @@ def fingerprint(payload: BatchItem, seed: int, multi: bool, samplers: dict[str, 
     several views, the sampler settings, the token limit, and each picture it is made from - its size and
     change time on disk, its rectangle and its direction. Detail and texture size are not part of it: they
     only shape the mesh clean-up, which a resumed prop goes through again. A request that refines a model: that
-    model's file too, its passes, and the picture its shape is read by where the request names one (from which side)."""
+    model's file too, what the engine is told of it (refining: its passes, whether it keeps the unseen side), and the
+    picture its shape is read by where the request names one (from which side)."""
     def on_disk(path: str) -> dict[str, int | None]:
         try:
             stat = os.stat(path)
@@ -2362,14 +2368,16 @@ def fingerprint(payload: BatchItem, seed: int, multi: bool, samplers: dict[str, 
 
 def refining(payload: Any) -> dict[str, Any]:
     """What the engine is told of a request that refines a model that exists, else {}: {"refine_passes": the grids}
-    (PropRequest.refine_passes), and "refine_from_back" where the shape's picture shows its back (shape_back) - only
-    then, so an engine that cannot turn the model refuses the request rather than read its back as its front."""
+    (PropRequest.refine_passes), "refine_from_back" where the shape's picture shows its back (shape_back), and
+    "refine_keep_unseen" where what that picture does not show is kept - each only then, so an engine that cannot do
+    it refuses the request rather than read its back as its front, or redraw what the artist asked to keep."""
     if not getattr(payload, "refine_from", None):
         return {}
-    back = {"refine_from_back": True} if getattr(payload, "shape_back", False) else {}
+    told = {**({"refine_from_back": True} if getattr(payload, "shape_back", False) else {}),
+            **({"refine_keep_unseen": True} if getattr(payload, "refine_keep_unseen", False) else {})}
     if payload.geometry == "direct3d":
-        return {"refine_stages": tuple(payload.refine_stages), **back}
-    return {"refine_passes": tuple(payload.refine_passes), **back}
+        return {"refine_stages": tuple(payload.refine_stages), **told}
+    return {"refine_passes": tuple(payload.refine_passes), **told}
 
 
 def mesh_to_refine(path: str) -> tuple[Any, Any]:

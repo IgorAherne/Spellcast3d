@@ -327,10 +327,11 @@ UNREFINED_UNSCULPTED = "unrefined-unsculpted.glb"
 REFINED_KEPT = "refined-{}.glb".format
 _REFINED_KEPT = re.compile(r"mesh/refined-\d+\.glb")
 # mesh.refined: {"passes": the grids of its passes so far, "sides": the side each read its shape by (refined_sides),
-# "kept": what is kept of each pass's model, oldest first - {"glb": its parked file, and what the record said of it:
-# REFINED_BEFORE}, or None for the prop's own model and for one not kept -, "current": which model is the prop's own
-# (0: the original, n: the n-th pass's), "before": the original's record}. mesh.unrefined: the original's parked file,
-# while it is not the prop's own. Read through refinements().
+# "refiners": who refined in each (refined_by), "unseen": whether each kept or redrew its picture's unseen side
+# (refined_unseen), "kept": what is kept of each pass's model, oldest first - {"glb": its parked file, and what the
+# record said of it: REFINED_BEFORE}, or None for the prop's own model and for one not kept -, "current": which model is
+# the prop's own (0: the original, n: the n-th pass's), "before": the original's record}. mesh.unrefined: the
+# original's parked file, while it is not the prop's own. Read through refinements().
 REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted")
 # The passes a refinement request may name, each by the grid it ends at: one, or two with the second at 1536 (Hi3D's
 # finest pass, after its 1024 pass or twice). The launcher (pixal3d_server.py REFINE_PASSES), the engine and the page
@@ -343,13 +344,19 @@ REFINERS: tuple[str, ...] = ("hi3d", "direct3d")
 DEFAULT_REFINER = "hi3d"
 DIRECT3D_STAGES: tuple[tuple[int, ...], ...] = ((512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
 # Direct3D-V3's ways (a job's "refine_way"): "faithful" runs the stage of the tile's grid alone - it stays on the model
-# -, "bold" the stages from 512 up to that grid - it redraws the shape, crisper on the front, and may change what the
-# front picture does not show (direct3d_stages).
+# -, "bold" the stages from 512 up to that grid - it redraws the shape the picture shows, crisper (direct3d_stages).
 DIRECT3D_WAYS: tuple[str, ...] = ("faithful", "bold")
 DEFAULT_DIRECT3D_WAY = "faithful"
+# What a refinement does with the side its picture does not show (a job's "refine_unseen"), whoever refines: "keep"
+# leaves it as the model has it - only the side the picture shows is refined -, "redraw" has the refiner make the
+# whole surface anew, the unseen side by guesswork (it comes out smoother). The launcher tells the engine
+# refine_keep_unseen.
+REFINE_UNSEEN: tuple[str, ...] = ("keep", "redraw")
+DEFAULT_REFINE_UNSEEN = "keep"
 # project.json "refine": what holds for the whole 3D-Refine stage of a project (refine_settings), sent with each of its
 # refine jobs. A project starts with Hi3D.
-DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY}
+DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY,
+                                  "unseen": DEFAULT_REFINE_UNSEEN}
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
 # as they are while a 3D job has the prop (server.py check_shape_pictures_stay).
 REFINE_SIDES = ("front", "back")
@@ -741,9 +748,10 @@ def refined_models(mesh: Mapping[str, Any]) -> list[str | None]:
     return [mesh["glb"] if index == current else entry and entry["glb"] for index, entry in enumerate(entries, 1)]
 
 
-def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str, refiner: str) -> dict[str, Any]:
+def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str, refiner: str,
+                  unseen: str) -> dict[str, Any]:
     """mesh.refined once the prop's own model has been refined by `refiner` - in `passes`, its shape read by the
-    picture of `side`:
+    picture of `side`, what that picture does not show kept or redrawn (`unseen`):
     the model refined is parked, with what the record says of it (the caller keeps its file under
     parked(refinements(mesh)[1])), and the last pass's model is the prop's own."""
     entries, current = refinements(mesh)
@@ -754,6 +762,7 @@ def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str, ref
     done = earlier.get("passes") if isinstance(earlier.get("passes"), list) else []
     return {"passes": [*done, *passes], "sides": [*refined_sides(mesh), *[side] * len(passes)],
             "refiners": [*refined_by(mesh), *[refiner] * len(passes)],
+            "unseen": [*refined_unseen(mesh), *[unseen] * len(passes)],
             "kept": [*entries, *[None] * len(passes)], "current": len(entries) + len(passes),
             "before": earlier.get("before") or facts if current else facts}
 
@@ -766,11 +775,12 @@ def direct3d_stages(way: Any, grid: int) -> tuple[int, ...]:
 
 
 def refine_settings(value: Any) -> dict[str, str]:
-    """A project's "refine" as it is read or sent, repaired: a refiner of REFINERS and a way of DIRECT3D_WAYS, the
-    defaults (DEFAULT_REFINE) for what names none."""
+    """A project's "refine" as it is read or sent, repaired: a refiner of REFINERS, a way of DIRECT3D_WAYS and what is
+    done with the unseen side (REFINE_UNSEEN), the defaults (DEFAULT_REFINE) for what names none."""
     value = value if isinstance(value, dict) else {}
     return {"refiner": value.get("refiner") if value.get("refiner") in REFINERS else DEFAULT_REFINER,
-            "way": value.get("way") if value.get("way") in DIRECT3D_WAYS else DEFAULT_DIRECT3D_WAY}
+            "way": value.get("way") if value.get("way") in DIRECT3D_WAYS else DEFAULT_DIRECT3D_WAY,
+            "unseen": value.get("unseen") if value.get("unseen") in REFINE_UNSEEN else DEFAULT_REFINE_UNSEEN}
 
 
 def refined_by(mesh: Mapping[str, Any]) -> list[str]:
@@ -781,6 +791,17 @@ def refined_by(mesh: Mapping[str, Any]) -> list[str]:
     by = [refiner for refiner in refined.get("refiners") or [] if refiner in REFINERS] \
         if isinstance(refined.get("refiners"), list) else []
     return [*[DEFAULT_REFINER] * (len(passes) - len(by)), *by]
+
+
+def refined_unseen(mesh: Mapping[str, Any]) -> list[str]:
+    """Whether each pass of the model's refinements kept or redrew what its picture did not show (mesh.refined.unseen,
+    one a pass of mesh.refined.passes; a pass noted before there was a choice redrew it). rules.js refinedUnseen gives
+    the same."""
+    refined = mesh.get("refined") if isinstance(mesh.get("refined"), dict) else {}
+    passes = refined.get("passes") if isinstance(refined.get("passes"), list) else []
+    done = [unseen for unseen in refined.get("unseen") or [] if unseen in REFINE_UNSEEN] \
+        if isinstance(refined.get("unseen"), list) else []
+    return [*["redraw"] * (len(passes) - len(done)), *done]
 
 
 def refine_side(mesh: Mapping[str, Any], back: bool) -> str:
@@ -1863,16 +1884,16 @@ class ProjectStore:
         return d
 
     def patch_project(self, project: str, changes: dict[str, Any]) -> dict[str, Any]:
-        """PATCH /api/projects/{project}: {"ui": {...}} (nested dicts are merged) and {"refine": {"refiner", "way"}}
-        (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
+        """PATCH /api/projects/{project}: {"ui": {...}} (nested dicts are merged) and {"refine": {"refiner", "way",
+        "unseen"}} (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
         if not isinstance(changes, dict) or set(changes) - {"ui", "refine"} \
                 or not all(isinstance(changes[key], dict) for key in changes):
             raise ProjectError('Only the project\'s "ui" state and 3D-Refine settings can be changed here.')
         refine = changes.get("refine") or {}
-        valid = {"refiner": REFINERS, "way": DIRECT3D_WAYS}
+        valid = {"refiner": REFINERS, "way": DIRECT3D_WAYS, "unseen": REFINE_UNSEEN}
         if any(key not in valid or value not in valid[key] for key, value in refine.items()):
-            raise ProjectError("3D-Refine is done by Hi3D or Direct3D-V3, Faithful or Bold. Reload the page and pick "
-                               "again.")
+            raise ProjectError("3D-Refine is done by Hi3D or Direct3D-V3, Faithful or Bold, keeping or redrawing the "
+                               "unseen side. Reload the page and pick again.")
         with self._editing(project) as data:
             data["refine"] = {**data["refine"], **refine}
             ui = data["ui"]
