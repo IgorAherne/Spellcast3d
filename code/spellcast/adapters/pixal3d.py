@@ -414,7 +414,9 @@ class Pixal3DAdapter(ToolAdapter):
             # (projects.refined_after; ProjectStore.use_refinement makes another of them the prop's own).
             was = prop.get("mesh") or {}
             side = "back" if request.body.get("shape_back") else "front"
-            unseen = "keep" if request.body.get("refine_keep_unseen") else "redraw"
+            # (kept where asked, unless Pixal3D says it could not keep it and redrew it)
+            unseen = "keep" if request.body.get("refine_keep_unseen") and result.get("unseen") != "redraw" \
+                else "redraw"
             # (Direct3D-V3's refinement is one pass, at the grid of its last stage: the stages the engine ran)
             ran = result.get("refine_stages") if isinstance(result.get("refine_stages"), list) else []
             passes = request.body["refine_passes"] if request.body["geometry"] == "hi3d" \

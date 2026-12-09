@@ -1658,6 +1658,17 @@ def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
     return f"Refined at the {retreat.get('to')} grid: {why}"
 
 
+def keep_unseen_words(note: Any) -> str | None:
+    """What the artist is told when a refinement asked to keep what its picture does not show could not (the
+    engine's notes "keep_unseen": kept False) and the refiner's surface was handed over everywhere, else None."""
+    if not isinstance(note, dict) or note.get("kept") is not False:
+        return None
+    if note.get("by") == "card":
+        return ("What the picture does not show could not be kept with the video memory free on this PC, so it was "
+                "redrawn: close other programs and refine again to keep it.")
+    return "What the picture does not show could not be kept this time, so it was redrawn."
+
+
 def models_on_disk(models_root: Path) -> tuple[bool, bool, bool, bool]:
     """Which of the networks that come in downloads of their own an engine made now would find: Pixal3D's
     multi-view models, Hi3D's, Direct3D-V3's and Bold's 512 stage. An engine lists its networks when it is made
@@ -1996,18 +2007,22 @@ class BatchHooks:
         lower = lower_detail_words(cap) if isinstance(cap, dict) and cap.get("resolution") != cap.get("without") \
             else None
         staged = notes.get("direct3d") if isinstance(notes.get("direct3d"), dict) else None
-        if lower or staged:
+        redrawn = keep_unseen_words(notes.get("keep_unseen"))
+        if lower or staged or redrawn:
             # The engine made the prop at less detail than the token cap allows, to fit the card or the RAM
-            # (parts.resolution_fits), or Direct3D-V3 gave up a stage for the card's memory: the artist is told with
-            # the model, as for a streaked one. A Direct3D-V3 refinement says which stages made it.
+            # (parts.resolution_fits), Direct3D-V3 gave up a stage for the card's memory, or a refinement could not
+            # keep what its picture does not show: the artist is told with the model, as for a streaked one. A
+            # Direct3D-V3 refinement says which stages made it, and one that redrew the unseen side says so.
             inner = steps.result
-            words = [lower, direct3d_retreat_words(staged)]
+            words = [lower, direct3d_retreat_words(staged), redrawn]
 
             def result(state: dict[str, Any]) -> dict[str, Any]:
                 made = dict(inner(state))
                 made["warning"] = " ".join(text for text in (made.get("warning"), *words) if text) or None
                 if staged:
                     made["refine_stages"] = list(staged.get("stages") or [])
+                if redrawn:
+                    made["unseen"] = "redraw"
                 return made
 
             steps.result = result

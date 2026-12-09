@@ -3164,3 +3164,36 @@ def test_a_direct3d_refinement_says_its_stages_and_a_closed_surface_is_not_remes
                                "was free.")
     hooks.finish(req, Staged.DecodedMesh(None, None, None, None, 1536, {}, False), {})
     assert asked == [False, False, False, True], "Pixal3D's own decoded surface is remeshed"
+
+
+def test_a_refinement_that_could_not_keep_its_unseen_side_says_so_and_that_it_redrew_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's "keep_unseen" note: kept, the result is as any; not kept (the card's memory, or an error: the
+    refiner's surface was handed over everywhere), the artist is warned in words and the result says "redraw", which
+    the hub's record of the pass takes."""
+    px = hooks_px(tmp_path)
+    monkeypatch.setattr(server, "staged_module", lambda: Staged)
+    monkeypatch.setattr(server, "glb_steps", lambda *args, **kwargs: Staged.FinishSteps(
+        [], {}, lambda state: {"mode": "single", "views": 1, "warning": None, "ss_retries": 0, "resolution": 1536}))
+    hooks = server.BatchHooks(px, server.RunNotes())
+    out = tmp_path / "props" / "p_a" / "mesh" / "mesh.partial.glb"
+    out.parent.parent.mkdir(parents=True)
+    payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
+                               texture_size=1024, geometry="hi3d", refine_from=str(out), refine_passes=[1536],
+                               refine_keep_unseen=True)
+    req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
+    closed = Staged.DecodedMesh(None, None, None, None, 1536, {}, True)
+
+    def made(note: Any) -> dict:
+        steps = hooks.finish(req, closed, {"keep_unseen": note})
+        return steps.result(steps.state)
+
+    kept = made({"kept": True, "made": "beside", "seconds": 13.4})
+    assert kept["warning"] is None and "unseen" not in kept
+    short = made({"kept": False, "by": "card", "error": "OutOfMemoryError: out of memory", "seconds": 40.2})
+    assert short["unseen"] == "redraw" and short["warning"] == server.keep_unseen_words({"kept": False, "by": "card"})
+    assert "video memory" in short["warning"] and "redrawn" in short["warning"]
+    broken = made({"kept": False, "by": "error", "error": "RuntimeError: open", "seconds": 1.0})
+    assert broken["unseen"] == "redraw" and broken["warning"] == "What the picture does not show could not be kept " \
+        "this time, so it was redrawn."
+    assert made(None)["warning"] is None

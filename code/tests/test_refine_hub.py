@@ -166,10 +166,11 @@ class Batch:
 
 
 def refined_once(store: ProjectStore, pid: str, folder: Path, passes: list[int] | None = None, textured: bool = True,
-                 saved: bool = True, monkeypatch: pytest.MonkeyPatch | None = None) -> dict[str, Any]:
+                 saved: bool = True, monkeypatch: pytest.MonkeyPatch | None = None,
+                 said: dict[str, Any] | None = None) -> dict[str, Any]:
     """Pixal3D has saved a refined model: the adapter's own _complete puts it in the model's place -> the prop.
     passes: the prop's pick (None: its model's own grid). saved False: the model's file cannot be replaced just then
-    (another program holds it)."""
+    (another program holds it). said: what Pixal3D's result says beside its usual keys."""
     adapter, batch = Pixal3DAdapter(), Batch(store)
     prop = store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": passes}}})
     request = adapter._request(prop, {"refine": True, "textured": textured}, folder)
@@ -183,7 +184,7 @@ def refined_once(store: ProjectStore, pid: str, folder: Path, passes: list[int] 
         monkeypatch.setattr(pixal3d.os, "replace", held)
     item = types.SimpleNamespace(prop=prop, prop_id=pid, prop_dir=folder)
     result = {"seconds": 500.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": textured,
-              "resolution": request.body["resolution"]}
+              "resolution": request.body["resolution"], **(said or {})}
     asyncio.run(adapter._complete(batch, item, request, result))
     if not saved:
         monkeypatch.undo()
@@ -1222,6 +1223,15 @@ def test_a_refinement_keeps_what_its_picture_does_not_show_unless_the_job_says_r
     assert refined_unseen({**mesh, "refined": {"passes": [1536, 1536]}}) == ["redraw", "redraw"]
     assert refined_unseen({**mesh, "refined": {"passes": [1536, 1536], "unseen": ["keep", "guess"]}}) == \
         ["redraw", "keep"]
+
+
+def test_a_pass_that_could_not_keep_its_unseen_side_is_recorded_as_redrawn(tmp_path: Path) -> None:
+    """A Keep refinement whose engine could not keep the unseen side (Pixal3D's result says "unseen": "redraw", with
+    a warning) is recorded as having redrawn it: the record says what the model is, not what was asked."""
+    store, pid, folder = a_prop(tmp_path)
+    assert refined_once(store, pid, folder)["mesh"]["refined"]["unseen"] == ["keep"]
+    mesh = refined_once(store, pid, folder, passes=[1536], said={"unseen": "redraw"})["mesh"]
+    assert mesh["refined"]["unseen"] == refined_unseen(mesh) == ["keep", "redraw"]
 
 
 def test_the_launcher_tells_the_engine_to_keep_the_unseen_side_only_when_asked(tmp_path: Path) -> None:
