@@ -3820,6 +3820,153 @@ def a_refined_mesh_past_the_cube_is_handed_over_fitted_with_the_scale_that_takes
         refine.into_cube = fit
 
 
+def lumpy_ball(radius: float, lumps: float, rings: int = 24) -> tuple:
+    """A closed ball of `rings` rings (poles closed by fans), its radius radius + lumps x a pattern of bumps; and the
+    radius it has in each direction [N, 3] -> [N]."""
+    import numpy as np
+
+    def radius_at(directions: Any) -> Any:
+        polar = np.arccos(np.clip(directions[:, 2], -1, 1))
+        return radius + lumps * np.sin(5 * np.arctan2(directions[:, 1], directions[:, 0])) * np.sin(4 * polar)
+
+    segments = 2 * rings
+    polar = np.linspace(0, np.pi, rings + 1)[1:-1]
+    around = np.linspace(0, 2 * np.pi, segments, endpoint=False)
+    p, a = np.meshgrid(polar, around, indexing="ij")
+    directions = np.stack([np.sin(p) * np.cos(a), np.sin(p) * np.sin(a), np.cos(p)], -1).reshape(-1, 3)
+    directions = np.concatenate([[[0, 0, 1]], directions, [[0, 0, -1]]])
+    vertices = directions * radius_at(directions)[:, None]
+    ring = lambda i, j: 1 + i * segments + j % segments          # noqa: E731
+    faces = [(0, ring(0, j), ring(0, j + 1)) for j in range(segments)]
+    for i in range(rings - 2):
+        for j in range(segments):
+            faces += [(ring(i, j), ring(i + 1, j), ring(i + 1, j + 1)), (ring(i, j), ring(i + 1, j + 1), ring(i, j + 1))]
+    last = len(vertices) - 1
+    faces += [(last, ring(rings - 2, j + 1), ring(rings - 2, j)) for j in range(segments)]
+    return vertices, np.array(faces, dtype=np.int64), radius_at
+
+
+def closed(faces: Any) -> bool:
+    """Every edge of the mesh has exactly two faces."""
+    import numpy as np
+
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
+    _, uses = np.unique(edges[:, 0] * (int(faces.max()) + 1) + edges[:, 1], return_counts=True)
+    return bool((uses == 2).all())
+
+
+@test
+def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the_given_one_elsewhere() -> None:
+    """unseen.kept on the CPU: a lumpy ball refined from a smooth one, seen from +Z, comes back as one closed surface
+    lumpy on the front and smooth on the back; read from the back (both turned half round, as hand_over hands them),
+    the halves swap; the given shape refined into itself comes back on it."""
+    import numpy as np
+    from pixal3d.staged import refine, unseen
+
+    resolution, voxel = 32, 1.0 / 32
+    smooth, smooth_faces, _ = lumpy_ball(0.36, 0.0, 12)
+    lumpy, lumpy_faces, lumpy_radius = lumpy_ball(0.36, 0.06, 24)
+    soft = unseen.SOFT_VOXELS
+    unseen.SOFT_VOXELS = 2.0                         # a change narrow against a ball 23 cells across
+    try:
+        def off(vertices: Any) -> tuple:
+            """How far the points lie from the lumpy and from the smooth ball, in grid cells, on the front and the
+            back (away from the sides)."""
+            length = np.linalg.norm(vertices, axis=1)
+            directions = vertices / length[:, None]
+            front, back = directions[:, 2] > 0.6, directions[:, 2] < -0.6
+            return tuple(float(np.abs(length[side] - want[side]).mean()) / voxel for side in (front, back)
+                         for want in (lumpy_radius(directions), np.full(len(length), 0.36)))
+
+        vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+        assert closed(faces) and vertices.dtype == np.float64 and faces.dtype == np.int64
+        front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
+        assert front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
+        vertices, faces = unseen.kept((refine.half_turn(smooth), smooth_faces),
+                                      (refine.half_turn(lumpy), lumpy_faces), resolution, "cpu")
+        front_lumpy, front_smooth, back_lumpy, back_smooth = off(refine.half_turn(vertices))
+        assert closed(faces) and front_smooth < 0.3 < front_lumpy and back_lumpy < 0.3 < back_smooth
+        vertices, faces = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
+        assert closed(faces) and abs(np.linalg.norm(vertices, axis=1) - 0.36).max() < 0.25 * voxel
+    finally:
+        unseen.SOFT_VOXELS = soft
+
+
+@test
+def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_surface_and_only_then() -> None:
+    """PropRequest.refine_keep_unseen, for Hi3D and Direct3D-V3, read from the front and from the back: hand_over
+    hands unseen.kept the given shape and the refiner's mesh in the picture's frame (both turned half round where it
+    shows the back) at the request's resolution, and hands on what it makes, turned back and fitted into the cube with
+    the scale that takes it back out. Without the switch it is never called and the mesh is the refiner's, as an
+    unchanged kept surface makes it too. Where it cannot be made - out of the card's memory twice (the second time
+    without the refiner's network), or any other error - the refiner's mesh goes on and the notes say why."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import refine, unseen
+
+    turn = np.array([-1.0, 1.0, -1.0])
+    points = np.random.default_rng(9).uniform((0.05, -0.3, 0.1), (0.4, 0.3, 0.35), size=(36, 3)).astype(np.float32)
+    faces = np.arange(36, dtype=np.int32).reshape(-1, 3)
+    calls: list = []
+    real = unseen.kept
+    try:
+        for name, build, extra, network in (("H", {"hi3d": True}, {"refine_passes": (1536,)}, "hi3d_vae"),
+                                            ("R", {"direct3d": True}, {}, "d3d_t1536")):
+            payload = {**REQUESTS[name]["payload"], "mesh": (points, faces)}
+            for back in (False, True):
+                def run(keep: bool, kept: Any) -> tuple:
+                    unseen.kept = kept
+                    calls.clear()
+                    world = World()
+                    world.run([request(name, payload=payload, refine_from_back=back, refine_keep_unseen=keep,
+                                       **extra)], **build)
+                    assert world.states() == {name: "done"}, world.results
+                    return world, world.finished[name][0], world.finished[name][1]
+
+                def same(given: Any, refined: Any, resolution: int, device: str, parents: int = 0) -> tuple:
+                    calls.append((given, refined, resolution, parents))
+                    return refined
+
+                _, plain, notes = run(False, same)
+                assert not calls and "keep_unseen" not in notes, (name, back)
+                _, unchanged, notes = run(True, same)
+                assert len(calls) == 1 and notes["keep_unseen"]["kept"], (name, back, notes)
+                (given, given_faces), refined, resolution, _ = calls[0]
+                assert np.allclose(given, points * (turn if back else 1)) and np.array_equal(given_faces, faces)
+                assert resolution == REQUESTS[name]["resolution"]
+                assert torch.equal(unchanged.vertices, plain.vertices) and torch.equal(unchanged.faces, plain.faces)
+                assert np.allclose(refine.half_turn(refined[0]) if back else refined[0],
+                                   plain.vertices.double().numpy() / plain.cube_scale, atol=1e-6)
+
+                big = np.array([[0.7, 0.1, 0.2], [-0.2, 0.3, 0.1], [0.1, -0.4, 0.3], [0.2, 0.2, -0.3]])
+                tetra = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])
+                _, mesh, _ = run(True, lambda *args, **kwargs: (big, tetra))
+                own = big * (turn if back else 1)
+                assert abs(mesh.cube_scale - refine.CUBE_FIT / 0.7) < 1e-6, mesh.cube_scale
+                assert np.allclose(mesh.vertices.double().numpy() / mesh.cube_scale, own, atol=1e-6)
+                assert np.array_equal(mesh.faces.numpy(), tetra)
+
+                def short(*args: Any, **kwargs: Any) -> tuple:
+                    calls.append(args)
+                    raise torch.OutOfMemoryError("out of memory (injected into the kept surface)")
+
+                world, mesh, notes = run(True, short)
+                dropped = [entry[1] for entry in world.entries("drop")]
+                assert len(calls) == 2 and network in dropped, (name, dropped)
+                assert notes["keep_unseen"]["kept"] is False and notes["keep_unseen"]["by"] == "card"
+                assert torch.equal(mesh.vertices, plain.vertices) and torch.equal(mesh.faces, plain.faces)
+
+                def broken(*args: Any, **kwargs: Any) -> tuple:
+                    calls.append(args)
+                    raise ValueError("no surface")
+
+                _, mesh, notes = run(True, broken)
+                assert len(calls) == 1 and notes["keep_unseen"]["by"] == "error", notes
+                assert torch.equal(mesh.vertices, plain.vertices)
+    finally:
+        unseen.kept = real
+
+
 def torch_float32() -> Any:
     import torch
 
