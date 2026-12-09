@@ -3902,6 +3902,11 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         vertices, faces = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert closed(faces) and front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
+        # the card's BVH gives a triangle of no area no corner weights (0 / 0): its nearest point is found all the same
+        flat = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=torch.float64)
+        nearest = unseen.on_faces(torch.tensor([[1.5, 1.0, 0.0]], dtype=torch.float64), flat, torch.tensor([[0, 1, 2]]),
+                                  torch.tensor([0]), torch.full((1, 3), float("nan")))
+        assert torch.allclose(nearest, torch.tensor([[1.5, 0.0, 0.0]], dtype=torch.float64)), nearest
     finally:
         unseen.SOFT_VOXELS = soft
 
