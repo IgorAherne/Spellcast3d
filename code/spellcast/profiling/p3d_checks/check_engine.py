@@ -3917,8 +3917,9 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
     hands unseen.kept the given shape and the refiner's mesh in the picture's frame (both turned half round where it
     shows the back) at the request's resolution, and hands on what it makes, turned back and fitted into the cube with
     the scale that takes it back out. Without the switch it is never called and the mesh is the refiner's, as an
-    unchanged kept surface makes it too. Where it cannot be made - out of the card's memory twice (the second time
-    without the refiner's network), or any other error - the refiner's mesh goes on and the notes say why."""
+    unchanged kept surface makes it too. Where it cannot be made - out of the card's memory three times (beside the
+    refiner's network, without it, and from the refiner's mesh reduced first in smaller parts), or any other error -
+    the refiner's mesh goes on and the notes say why."""
     import numpy as np
     import torch
     from pixal3d.staged import refine, unseen
@@ -3971,7 +3972,8 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
 
                 world, mesh, notes = run(True, short)
                 dropped = [entry[1] for entry in world.entries("drop")]
-                assert len(calls) == 2 and network in dropped, (name, dropped)
+                assert len(calls) == 3 and network in dropped, (name, dropped)
+                assert calls[-1][4] == unseen.PARENTS // 4 and calls[0][4] == unseen.PARENTS, [c[4] for c in calls]
                 assert notes["keep_unseen"]["kept"] is False and notes["keep_unseen"]["by"] == "card"
                 assert torch.equal(mesh.vertices, plain.vertices) and torch.equal(mesh.faces, plain.faces)
 
