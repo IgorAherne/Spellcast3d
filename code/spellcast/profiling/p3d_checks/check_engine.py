@@ -3888,6 +3888,15 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         assert closed(faces) and front_smooth < 0.3 < front_lumpy and back_lumpy < 0.3 < back_smooth
         vertices, faces = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
         assert closed(faces) and abs(np.linalg.norm(vertices, axis=1) - 0.36).max() < 0.25 * voxel
+        # a given shape with a hole in its back (the hub's models have them) and a refined mesh with some triangles
+        # facing inwards: still one closed surface, on each where it should be
+        middles = smooth[smooth_faces].mean(1)
+        holed = smooth_faces[~((middles[:, 2] < -0.2) & (np.abs(middles[:, 0]) < 0.1))]
+        flipped = lumpy_faces.copy()
+        flipped[::7] = flipped[::7, ::-1]
+        vertices, faces = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
+        front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
+        assert closed(faces) and front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
     finally:
         unseen.SOFT_VOXELS = soft
 
