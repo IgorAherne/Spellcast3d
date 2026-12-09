@@ -3861,6 +3861,7 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
     lumpy on the front and smooth on the back; read from the back (both turned half round, as hand_over hands them),
     the halves swap; the given shape refined into itself comes back on it."""
     import numpy as np
+    import torch
     from pixal3d.staged import refine, unseen
 
     resolution, voxel = 32, 1.0 / 32
@@ -3888,6 +3889,10 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         assert closed(faces) and front_smooth < 0.3 < front_lumpy and back_lumpy < 0.3 < back_smooth
         vertices, faces = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
         assert closed(faces) and abs(np.linalg.norm(vertices, axis=1) - 0.36).max() < 0.25 * voxel
+        # (its vertices on the given surface itself, where it crosses the grid's edges, not near it)
+        distance = unseen.signed_distances(torch.from_numpy(smooth), torch.from_numpy(smooth_faces))(
+            torch.from_numpy(vertices))[0]
+        assert float(distance.abs().max()) < 1e-6 * voxel, float(distance.abs().max()) / voxel
         # a given shape with a hole in its back (the hub's models have them) and a refined mesh with some triangles
         # facing inwards: still one closed surface, on each where it should be
         middles = smooth[smooth_faces].mean(1)
