@@ -3944,7 +3944,7 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
                 _, plain, notes = run(False, same)
                 assert not calls and "keep_unseen" not in notes, (name, back)
                 _, unchanged, notes = run(True, same)
-                assert len(calls) == 1 and notes["keep_unseen"]["kept"], (name, back, notes)
+                assert len(calls) == 1 and notes["keep_unseen"]["kept"] and notes["keep_unseen"]["made"] == "beside", notes
                 (given, given_faces), refined, resolution, _ = calls[0]
                 assert np.allclose(given, points * (turn if back else 1)) and np.array_equal(given_faces, faces)
                 assert resolution == REQUESTS[name]["resolution"]
