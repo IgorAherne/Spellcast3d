@@ -155,6 +155,17 @@ def test_as_many_of_the_dits_blocks_stay_on_the_card_as_it_has_room_for() -> Non
     assert dw.resident_blocks(2.0) == dw.RESIDENT_LEAST
 
 
+def test_the_blocks_are_sized_by_what_the_driver_says_the_card_has_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The room the driver's count leaves (vram.room_mb: other programs' use in it, less the margin), not CUDA's
+    figure, which under Windows stays where it was while another program takes gigabytes; CUDA's only where the
+    driver cannot tell."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (11 * 2 ** 30, 12 * 2 ** 30))
+    monkeypatch.setattr(dw.vram, "room_mb", lambda margin_mb=dw.vram.MARGIN_MB: 7 * 1024)
+    assert dw.card_room_gb() == 7.0 and dw.resident_blocks(dw.card_room_gb()) == 18
+    monkeypatch.setattr(dw.vram, "room_mb", lambda margin_mb=dw.vram.MARGIN_MB: None)
+    assert dw.card_room_gb() == 11.0
+
+
 def test_seedvr2s_files_are_read_ahead_in_the_order_the_runner_reads_them(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """"load" starts reading the VAE's file, then the DiT's, once and in large pieces (read_ahead), before the
@@ -178,7 +189,7 @@ def test_seedvr2s_files_are_read_ahead_in_the_order_the_runner_reads_them(
 
     monkeypatch.setattr(dw.Detailed, "_runner", staticmethod(lambda models: tmp_path))
     monkeypatch.setattr(dw.threading, "Thread", Thread)
-    monkeypatch.setattr(dw.torch.cuda, "mem_get_info", stop)        # (no runner here: what follows is not wanted)
+    monkeypatch.setattr(dw, "card_room_gb", stop)                   # (no runner here: what follows is not wanted)
     with pytest.raises(Stop):
         dw.Detailed(tmp_path)
     assert started == [(dw.read_ahead, [tmp_path / dw.SEEDVR2_VAE, tmp_path / dw.SEEDVR2_DIT])]

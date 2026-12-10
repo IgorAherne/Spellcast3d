@@ -50,6 +50,12 @@ import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from PIL import Image  # noqa: E402
 
+# code/ goes at the END of sys.path: the venv's own packages win.
+_CODE = str(Path(__file__).resolve().parents[2])
+if _CODE not in sys.path:
+    sys.path.append(_CODE)
+from spellcast import vram  # noqa: E402
+
 UPSCALED, DETAILED, SCALE = "upscaled", "detailed", 2
 UPSCALER, NET_SCALE = "4xNomos2_hq_mosr.safetensors", 4     # (the network's own enlargement: made SCALE by area)
 # A picture goes through the network in tiles (the card's memory stays under 1 GB whatever the picture's size), each
@@ -231,6 +237,13 @@ def resident_blocks(free_gb: float) -> int:
     return max(RESIDENT_LEAST, min(BLOCKS - 1, int((free_gb - SEEDVR2_ROOM) / BLOCK_GB)))
 
 
+def card_room_gb() -> float:
+    """GB of the card this process may plan for: the driver's count, other programs' use in it, less vram's margin;
+    CUDA's figure where the driver cannot tell (under Windows it does not see other programs)."""
+    room = vram.room_mb()
+    return room / 1024 if room is not None else torch.cuda.mem_get_info()[0] / 2 ** 30
+
+
 class Detailed:
     """The "detailed" kind: SeedVR2, one figure of the sheet at a time, its models loaded once and kept."""
     half = False
@@ -263,7 +276,8 @@ class Detailed:
         root = self._runner(models)
         threading.Thread(target=read_ahead, args=([root / SEEDVR2_VAE, root / SEEDVR2_DIT],),
                          name="seedvr2-read-ahead", daemon=True).start()
-        swapped = BLOCKS - resident_blocks(torch.cuda.mem_get_info()[0] / 2 ** 30)
+        room = card_room_gb()
+        swapped = BLOCKS - resident_blocks(room)
         asked = sys.argv
         sys.argv = [asked[0], "picture.png", "--model_dir", str(root), "--dit_model", SEEDVR2_DIT, "--batch_size",
                     "1", "--vae_encode_tiled", "--vae_decode_tiled", "--vae_encode_tile_size", str(VAE_TILE),
@@ -285,7 +299,8 @@ class Detailed:
         inference_cli.debug.enabled = False
         self.cli = inference_cli
         self.cache: dict[str, Any] = {}                      # the runner's models, loaded at the first figure
-        print(f"SeedVR2: {BLOCKS - swapped} of its {BLOCKS} blocks stay on the card", file=sys.stderr)
+        print(f"SeedVR2: {BLOCKS - swapped} of its {BLOCKS} blocks stay on the card ({room:.1f} GB of it to plan for)",
+              file=sys.stderr)
 
     def larger(self, small: torch.Tensor, given: np.ndarray, depth: Path | None,
                boldness: float = 0.0) -> torch.Tensor:
