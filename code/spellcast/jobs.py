@@ -91,6 +91,8 @@ MAX_STOPS = 3
 GIVEN_UP = ("{name} {what} " + str(MAX_STOPS) + " times in a row, so it was not started again for this prop. The "
             "common causes are " + CAUSES + ". Check them, then make it again.")
 NOT_REACHED = "{name} stopped before this prop's turn. Check its log, then run this prop again."
+NOT_RESTARTED = ("{name} {what} while making this prop, and it could not be started again. The common causes are "
+                 + CAUSES + ". Check them, then make it again.")
 FAULT_WORD_WAIT = 2.0       # seconds the process manager's word on a dropped connection is waited for
 
 
@@ -649,7 +651,9 @@ class JobQueue:
                         tp, restart = started, False
                 if given_up is not None:
                     waiting.popleft()
-                    job.errors[prop_id], job.ended[prop_id] = given_up, base.PROP_FAILED
+                    job.errors[prop_id] = (fault_words(NOT_RESTARTED, adapter, tried[prop_id])
+                                           if prop_id in tried and stops < MAX_STOPS else given_up)
+                    job.ended[prop_id] = base.PROP_FAILED
                     job.done += 1
                     continue
                 waiting.popleft()
@@ -858,7 +862,8 @@ class JobQueue:
             words = (fault_words(GIVEN_UP, adapter, fault) if stops >= MAX_STOPS and fault is not None
                      else NOT_REACHED.format(name=name))
             for item in left:
-                self._prop_failed(job, item.prop_id, words)
+                self._prop_failed(job, item.prop_id, fault_words(NOT_RESTARTED, adapter, retry)
+                                  if item.prop_id == stop.blame and retry is not None and stops < MAX_STOPS else words)
             return None, []
         return fresh, left
 

@@ -635,6 +635,12 @@ def test_a_qwen_that_dies_with_a_fatal_error_is_started_again_and_the_picture_ma
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL")
     assert job["status"] == "error" and job["errors"][pid] == jobs.TWICE.format(**words)
 
+    # Started again, it cannot start: the prop says so, with the same causes to check.
+    assert _run(client, pid, prompt="a lamp")["status"] == "done"
+    app.state.hub.adapters[QWEN].args.append("--exit-now")      # (for its next start)
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL")
+    assert job["status"] == "error" and job["errors"][pid] == jobs.NOT_RESTARTED.format(**words)
+
 
 @pytest.mark.skipif(not toolwatch.SUPPORTED, reason="the silence watch runs on Windows only")
 def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_the_second_try(
