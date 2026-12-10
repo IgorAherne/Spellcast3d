@@ -723,9 +723,10 @@ def gib(mb: int) -> str:
 
 # Before each request the budget is fitted to the card again (QwenEngine.fit_card). sd.cpp takes a budget only in a
 # new context, so a change frees the loaded one and makes it again (3-8 s on an RTX 3060, and the weights go to the card
-# again at the next picture): down only when the card's room has fallen this much below the budget, up only when it
-# has grown this much above it, so that a browser's share moving by a few hundred MB changes nothing.
-SHRINK_SLACK_MB = 256
+# again at the next picture): down only when the card's room has fallen this much below the budget (less is what
+# the margin's share for the desktop's growth is for), up only when it has grown this much above it, so that a
+# browser's share moving by a few hundred MB changes nothing.
+SHRINK_SLACK_MB = 512
 GROW_SLACK_MB = 1536
 LEAST_BUDGET_MB = 1024
 
