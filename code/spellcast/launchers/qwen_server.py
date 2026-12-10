@@ -76,8 +76,9 @@ Everything else only makes it faster without changing the recipe:
   encoded once for all of them; the conditioning cache (CONDITIONING_CACHE entries) also skips the text encoder when
   the same prompt comes again with another seed;
 - weight placement (choose_placement, PLACEMENTS): the weights live in RAM as the model files' mapping, within a
-  budget of the free memory at start minus ~1 GiB (sd.cpp's documented "biggest model my card can host":
-  params_backend *=cpu, max_vram -1, plus mmap). sd.cpp copies each model's weights to the card for the phase that
+  budget of what the card has free for this process less spellcast/vram.py's MARGIN_MB, the driver's count, handed to
+  sd.cpp as a number (params_backend *=cpu, max_vram in GiB, plus mmap), and fitted to the card again before each
+  request (QwenEngine.fit_card: other programs come and go while this runs). sd.cpp copies each model's weights to the card for the phase that
   uses it and frees them after it (seen in its log: "staged compute params" / "released compute params"): the text
   encoder for the prompt (skipped when the conditioning cache has it), the diffusion model once per request (1-2 s
   from the mapping), the VAE for the decode. The model files are read ahead in the background while the engine
@@ -130,6 +131,7 @@ module level: the hub's tests import this file without Pillow or the DLL.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import collections
 import concurrent.futures
 import ctypes
@@ -167,6 +169,7 @@ if _CODE not in sys.path:
     sys.path.append(_CODE)
 from spellcast import config  # noqa: E402
 from spellcast.ram import free_mb as free_ram_mb, total_mb as total_ram_mb  # noqa: E402
+from spellcast import vram  # noqa: E402
 from spellcast.install import models as manifest  # noqa: E402
 from spellcast.install import sdcpp as engine_pin  # noqa: E402
 
@@ -692,8 +695,9 @@ def choose_placement(free_mb: int, weights_mb: int, asked: str = "auto", max_vra
                      prefix_cache: str = PREFIX_CACHE, prefix_keep: str = PREFIX_KEEP) -> dict[str, Any]:
     """Where the weights live and the memory settings (see PLACEMENTS; "auto" is offload) ->
     {"name": "gpu"|"offload", "params_backend", "max_vram", "prefix_cache", "prefix_keep", "budget_mb"}. free_mb:
-    the card's free memory at start; budget_mb: the video memory sd.cpp has for everything but weights kept on the
-    card (the prefix cache, the VAE decode, the working memory, the offloaded weights' copies). prefix_cache: the
+    what the card has free for this process (vram.room_mb with no margin); budget_mb: the video memory sd.cpp has for
+    everything but weights kept on the card (the prefix cache, the VAE decode, the working memory, the offloaded
+    weights' copies), handed to it as max_vram in GiB unless max_vram says another. prefix_cache: the
     cache's type, the same on every card (PREFIX_CACHE unless --prefix-cache says another); prefix_keep: whether the
     engine keeps it between pictures (PREFIX_KEEP unless --prefix-keep says another); the reports name both."""
     name = "gpu" if asked == "gpu" else "offload"
@@ -702,12 +706,37 @@ def choose_placement(free_mb: int, weights_mb: int, asked: str = "auto", max_vra
         placement = {"name": "gpu", "params_backend": None, "max_vram": max_vram,
                      "budget_mb": budget_mb(free_mb, max_vram, 512) - weights_mb}
     else:
-        # sd.cpp's "biggest model my card can host": weights in RAM, a budget of the free memory at start minus 1 GiB
-        placement = {"name": "offload", "params_backend": "*=cpu", "max_vram": max_vram or "-1",
-                     "budget_mb": budget_mb(free_mb, max_vram or "-1", 512)}
+        # weights in RAM, the budget a number: sd.cpp's own "-1" would measure the free memory with CUDA's count, which
+        # under Windows does not see other programs (spellcast/vram.py)
+        budget = budget_mb(free_mb, max_vram, vram.MARGIN_MB)
+        placement = {"name": "offload", "params_backend": "*=cpu", "max_vram": max_vram or gib(budget),
+                     "budget_mb": budget}
     placement["prefix_cache"] = prefix_cache
     placement["prefix_keep"] = prefix_keep
     return placement
+
+
+def gib(mb: int) -> str:
+    """A budget as sd.cpp's max_vram takes it."""
+    return f"{mb / 1024:.3f}"
+
+
+# Before each request the budget is fitted to the card again (QwenEngine.fit_card). sd.cpp takes a budget only in a
+# new context, so a change frees the loaded one and makes it again (3-8 s on an RTX 3060, and the weights go to the card
+# again at the next picture): down only when the card's room has fallen this much below the budget, up only when it
+# has grown this much above it, so that a browser's share moving by a few hundred MB changes nothing.
+SHRINK_SLACK_MB = 256
+GROW_SLACK_MB = 1536
+LEAST_BUDGET_MB = 1024
+
+
+def refit_budget(budget: int, room: int | None) -> int | None:
+    """The budget for a card with `room` MB for this process (vram.room_mb), or None to keep `budget` (or when the
+    room cannot be told)."""
+    if room is None or budget - SHRINK_SLACK_MB <= room <= budget + GROW_SLACK_MB:
+        return None
+    fitted = max(LEAST_BUDGET_MB, room)
+    return fitted if fitted != budget else None
 
 
 def budget_mb(free_mb: int, max_vram: str | None, margin_mb: int) -> int:
@@ -1675,6 +1704,36 @@ class QwenEngine:
             ctx = self.ctx
             if ctx:
                 self.lib.sd_cancel_generation(ctx, sdcpp.SD_CANCEL_ALL)
+
+    # -- the budget on a card other programs share
+    def planned_budget(self) -> int:
+        """The budget the next request runs with: the one in force, or the one fit_card would give it now."""
+        budget = self.placement["budget_mb"]
+        if not self.placement.get("refit"):
+            return budget
+        return refit_budget(budget, vram.room_mb()) or budget
+
+    def fit_card(self) -> None:
+        """Before a request (GPU thread): when the card has become too tight for the budget in force (other programs
+        took memory since it was set) or much roomier again (refit_budget), the context is made again with a budget
+        that fits, and the direct decode's choice is made again for it. The weights kept between pictures stay as the
+        start decided (the engine reads that once)."""
+        if not self.placement.get("refit") or not self.ctx:
+            return
+        room = vram.room_mb()
+        budget = refit_budget(self.placement["budget_mb"], room)
+        if budget is None or room is None:
+            return
+        before = self.placement["budget_mb"]
+        print(f"[spellcast] The graphics card has {room + vram.MARGIN_MB:,} MB for Qwen-Image now: other programs "
+              f"{'took memory' if budget < before else 'gave memory back'} since its video memory budget was set. "
+              f"The budget goes from {before:,} to {budget:,} MB ({vram.MARGIN_MB:,} MB kept free), and the model is "
+              f"loaded again for it.", flush=True)
+        self.free()
+        self.placement.update(budget_mb=budget, max_vram=gib(budget),
+                              vae_direct=vae_direct(budget, capability=self.placement.get("capability", (8, 6)),
+                                                    kept_mb=self.placement.get("kept_mb", 0)))
+        self.load(words="Making room on the graphics card")
 
     # -- one request
     def generate(self, req: GenerateRequest, seed: int, references: list[Any], init: Any = None,
@@ -3013,6 +3072,8 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             answer["model"] = engine.model
             answer["models"] = {name: bool(engine.can_draw(name)) for name in MODELS}
             answer["flux3_engine"] = bool(getattr(engine, "flux3_engine", False))
+        if hasattr(engine, "planned_budget"):       # the sheets the next request's budget holds
+            answer["sheet_side"] = sheet_side(await asyncio.to_thread(engine.planned_budget))
         return answer
 
     @app.get("/spellcast/progress")
@@ -3093,6 +3154,8 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             paths: list[Path] = []
             extra: dict[str, Any] = {}
             try:
+                if hasattr(engine, "fit_card"):      # a budget the card has room for now
+                    engine.fit_card()
                 # the other model first, when it is the one loaded (its loading words are the progress meanwhile)
                 switched = use_model(req.model) if use_model is not None else None
                 progress.start(req.batch_count, steps, len(refs), (req.width, req.height))
@@ -3440,7 +3503,9 @@ def main() -> int:
     if len(devices) > 1:
         cuda.release_others(device["index"], devices)
     card_mb = int(args.card_gb * 1024) if args.card_gb else device["total_mb"]
-    free_mb = min(device["free_mb"], card_mb)
+    # what the card has free for this process by the driver's count (CUDA's where the driver cannot tell)
+    room = None if args.card_gb else vram.room_mb(margin_mb=0)
+    free_mb = min(device["free_mb"] if room is None else room, card_mb)
     max_vram = args.max_vram
     if args.card_gb and max_vram is None:
         max_vram = f"{max(args.card_gb - 2.0, 1.0):g}"     # what such a card has free, less sd.cpp's own reserve
@@ -3470,9 +3535,18 @@ def main() -> int:
                                            engine_pin.ENGINE_PREFIX_PASS or not sdcpp.is_pinned(lib)), flush=True)
     placement["prefix_pass"] = os.environ.get(PASS_ENV)            # as the engine sees it
     placement["keep_params"] = os.environ.get(KEEP_ENV) == "1"      # as the engine sees it
+    placement["kept_mb"] = diffusion_mb if placement["keep_params"] else 0
     placement["vae_direct"] = vae_direct(placement["budget_mb"], capability=device["capability"],
-                                         kept_mb=diffusion_mb if placement["keep_params"] else 0)
+                                         kept_mb=placement["kept_mb"])
     placement["capability"] = tuple(device["capability"])     # first_block_cache_on's default per card
+    # fitted to the card before each request (QwenEngine.fit_card), unless the budget was given
+    placement["refit"] = room is not None and max_vram is None and placement["name"] == "offload"
+    print(f"[spellcast] Video memory budget {placement['budget_mb']:,} MB: "
+          + (f"set by --max-vram / --card-gb ({max_vram} GiB)." if max_vram is not None else
+             f"the {free_mb:,} MB the graphics card has free for Qwen-Image "
+             + ("by CUDA's count (the driver's cannot be read here), " if room is None else "by the driver's count, ")
+             + f"less {vram.MARGIN_MB:,} MB kept free for the desktop and other programs"
+             + ("; fitted to the card again before each request." if placement["refit"] else ".")), flush=True)
     ram = free_ram_mb()
     print(f"[spellcast] Starting Qwen-Image 2.1 ({quality}) on {args.host}:{args.port}: {device['name']} (sm_"
           f"{device['capability'][0]}{device['capability'][1]}, {device['total_mb']:,} MB, {device['free_mb']:,} MB "
