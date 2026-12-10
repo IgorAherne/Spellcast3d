@@ -1039,14 +1039,14 @@ class ProcessManager:
             log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
             self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT, tp.last_words()),
                         f"{tp.name} stopped answering: it did no work on the processor or the graphics card for "
-                        f"{silent:.0f} s while Spellcast3D waited for it, so it was stopped. {RESTART_HOW}")
+                        f"{silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
 
     def _crashed(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
         """The tool printed toolwatch.FATAL: it is dead, whatever its process still does. (Its last four meaningful
         lines: a CUDA error in the image engine is said in three before the fatal one.)"""
         words = tp.last_words(4)
         self._fault(tp, proc, toolwatch.Fault(toolwatch.CRASHED, words),
-                    f"{tp.name} stopped with an error" + (f" ({words})" if words else "") + f". {RESTART_HOW}")
+                    f"{tp.name} stopped with an error" + (f" ({words})" if words else "") + f"; {RESTART_HOW}")
 
     def _fault(self, tp: ToolProcess, proc: subprocess.Popen[bytes], fault: toolwatch.Fault, message: str) -> None:
         """The process ended without being asked to, or must be taken as ended: the error state with `message`,
