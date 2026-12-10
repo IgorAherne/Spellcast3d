@@ -565,7 +565,7 @@ class Pixal3DAdapter(ToolAdapter):
                     await self._complete(ctx, props[made_id], request, result)
                     open_ids.discard(made_id)
             current = note.get("current") if isinstance(note.get("current"), str) else None
-        return ToolNeedsRestart(why, blame=current if current in open_ids else None)
+        return ToolNeedsRestart(why, blame=current if current in open_ids else None, crash=fresh)
 
     @staticmethod
     def _drop_deleted(ctx: BatchContext, props: dict[str, BatchItem], open_ids: set[str]) -> None:

@@ -1162,12 +1162,14 @@ def test_job_when_the_tool_dies_mid_batch(tmp_path: Path) -> None:
             queue.start()
             final = await _wait_job(queue, (await queue.submit("images", "Demo", ids, {"mode": "slow"}))["id"])
             assert final["status"] == "error" and final["progress"]["done"] == 3
-            assert "stopped while working on this prop" in final["errors"][ids[0]]
-            # started again once for the next prop (here it dies again), then not again in this job
-            assert "stopped while working on this prop" in final["errors"][ids[1]]
-            assert "stopped before this prop's turn" in final["errors"][ids[2]]
-            assert len(forge.calls) == 2 and _states(final) == ["failed"] * 3
-            assert pm.status("forge")["state"] == "error"
+            # It died for want of memory: no card fault, so no prop is tried again, and each says what happened the
+            # moment the process manager saw the exit (not when the prop's own request would have failed).
+            for prop_id in ids:
+                assert final["errors"][prop_id].startswith("Fake forge stopped unexpectedly (exit code 3). Last log "
+                                                           "lines: crashing now: CUDA out of memory.")
+            # started again for each next prop (it made nothing in between: MAX_STOPS stops end its use in the job)
+            assert len(forge.calls) == 3 and _states(final) == ["failed"] * 3
+            assert pm.status("forge")["state"] == "stopped"
             await queue.close()
 
     asyncio.run(main())

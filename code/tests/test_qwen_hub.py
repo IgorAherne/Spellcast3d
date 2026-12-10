@@ -24,7 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from spellcast import config, gpu, paths
+from spellcast import config, gpu, jobs, paths, toolwatch
 from spellcast.adapters import IMAGE_ADAPTERS, ForgeAdapter, QwenAdapter, build_adapters, qwen
 from spellcast.adapters.base import LaunchSpec, StageContext, StageError, ToolNeedsRestart
 from spellcast.adapters.images_common import reference_files
@@ -553,15 +553,18 @@ def test_qwen_errors_cancel_and_restart(api: Any) -> None:
     assert job["status"] == "error" and job["errors"][pid] == qwen.OUT_OF_MEMORY
     job = _run(client, pid, prompt="a lamp FAKE_ERROR:The prompt is too long")
     assert job["errors"][pid] == "The prompt is too long"
-    # The graphics card broke: the tool is started afresh before the next prop (here: stopped after the job).
+    # The graphics card broke (the launcher says so): a card fault, so the prop is tried once more by a fresh
+    # Qwen-Image; when that one breaks as well, the prop fails with the common causes (and the tool is stopped after
+    # the job).
+    twice = jobs.TWICE.format(name="Qwen-Image 2.1", what=jobs.FAULTED["crashed"])
     job = _run(client, pid, prompt="a lamp FAKE_RESTART")
-    assert job["status"] == "error" and "starts again" in job["errors"][pid]
+    assert job["status"] == "error" and job["errors"][pid] == twice and job["warnings"] == {}
     _poll(client, "/api/status", lambda s: s["tools"][QWEN]["state"], {"stopped"})
 
     # A CUDA error inside ggml ends the process at once (exit code 3): the connection drops without an answer. The
-    # prop says so, and the tool is started afresh (here: stopped after the job, started by the next one).
+    # same: tried once more, then the prop says what to check, and the tool is started afresh by the next job.
     job = _run(client, pid, prompt="a lamp FAKE_CRASH")
-    assert job["status"] == "error" and job["errors"][pid] == qwen.CRASHED
+    assert job["status"] == "error" and job["errors"][pid] == twice
     _poll(client, "/api/status", lambda s: s["tools"][QWEN]["state"], {"stopped"})
 
     # stable-diffusion.cpp draws every picture first and decodes them all at the end: a cancel while drawing keeps
@@ -594,6 +597,61 @@ def test_qwen_errors_cancel_and_restart(api: Any) -> None:
     assert 1 <= kept < 4
     # the launcher's "Stopped after N of M pictures." reaches the page (job.warnings): the job's last words are its own
     assert job["warnings"] == {pid: f"Stopped after {kept} of 4 pictures."}
+
+
+def _run_seen(client: TestClient, pid: str, timeout: float = 60.0, **settings: Any) -> tuple[dict[str, Any], set[str]]:
+    """_run, keeping every message the job said on the way -> (the finished job, those messages)."""
+    assert client.patch(f"/api/projects/Demo/props/{pid}", json={"images": {"settings": settings}}).status_code == 200
+    job = client.post("/api/jobs", json={"stage": "images", "project": "Demo", "prop_ids": [pid]}).json()
+    said: set[str] = set()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/jobs/{job['id']}").json()
+        said.add(job["progress"]["message"])
+        if job["status"] in ("done", "error", "cancelled"):
+            return job, said
+        time.sleep(0.05)
+    raise AssertionError(f"the job did not end: {job}")
+
+
+def test_a_qwen_that_dies_with_a_fatal_error_is_started_again_and_the_picture_made_on_the_second_try(api: Any) -> None:
+    """faulthandler's line while the process would stay half a minute (a driver tearing down a faulted context):
+    the hub takes it as dead at once, starts Qwen-Image again and draws the picture once more; the job says so while
+    it happens and warns of it afterwards. Twice: the prop fails with the common causes."""
+    app, client, _ = api
+    pid = _prop(client)
+    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["crashed"]}
+    began = time.monotonic()
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL_ONCE")
+    assert job["status"] == "done", job
+    assert time.monotonic() - began < 25                # not the 30 s the dying process would have taken
+    assert jobs.RETRYING.format(**words) in said
+    assert job["warnings"] == {pid: jobs.RETRIED.format(**words)}
+    assert _images(client, pid)["candidates"] == ["images/0001.png"]
+    lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
+    assert "Fatal Python error: Aborted" in lines
+    assert "Qwen-Image 2.1 stopped with an error ([sd.cpp ERROR] ggml - CUDA error: an illegal memory access" in lines
+
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL")
+    assert job["status"] == "error" and job["errors"][pid] == jobs.TWICE.format(**words)
+
+
+@pytest.mark.skipif(not toolwatch.SUPPORTED, reason="the silence watch runs on Windows only")
+def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_the_second_try(
+        api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its GPU thread waits for good, its progress still answers: no sign of life for the silence limit (here a few
+    seconds) while the picture is owed, so it is stopped and started again, and the picture is drawn once more."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 3.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    app, client, _ = api
+    pid = _prop(client)
+    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["silent"]}
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_FREEZE_ONCE")
+    assert job["status"] == "done", job
+    assert jobs.RETRYING.format(**words) in said
+    assert job["warnings"] == {pid: jobs.RETRIED.format(**words)}
+    lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
+    assert "Qwen-Image 2.1 stopped answering: it did no work on the processor or the graphics card for " in lines
 
 
 def test_what_qwen_says_about_its_pictures_reaches_the_page(api: Any) -> None:

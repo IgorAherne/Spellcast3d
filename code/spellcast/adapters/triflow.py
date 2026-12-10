@@ -262,7 +262,8 @@ class TriflowAdapter(ToolAdapter):
             # "restart": the graphics card stopped answering TriFlow after an error (the process exits); "busy": it
             # still works on a mesh the hub gave up on. Either way the next prop needs a fresh TriFlow.
             raise ToolNeedsRestart(detail if isinstance(detail, str) and detail else
-                                   "TriFlow has to start again after an error. Make this clean mesh again.")
+                                   "TriFlow has to start again after an error. Make this clean mesh again.",
+                                   crash=data.get("kind") == "restart")
         if isinstance(detail, str) and detail:
             raise StageError(detail)
         raise StageError(f"TriFlow failed (HTTP {response.status_code}). Check the TriFlow log (Settings > "
