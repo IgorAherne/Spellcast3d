@@ -37,7 +37,7 @@ from .jobs import JobError, JobQueue
 from .procman import INSTALLING, NOT_INSTALLED, READY, UNSUPPORTED, ProcessManager, ToolError, ToolProcess
 from .projects import (MAX_IMAGE_UPLOADS, MAX_IMPORT_FILES, MAX_MODEL_UPLOAD_BYTES, MAX_PAINT_BYTES, MAX_PAINT_SIZE,
                        MAX_REFERENCES, MAX_SHAPE_VERTICES, MAX_THUMB_BYTES, MAX_UPLOAD_BYTES, MAX_VIEWPORT_BYTES,
-                       REFINE_SIDES, ProjectError,
+                       REFINE_SIDES, RETOPO_MAX_SIZES, ProjectError,
                        ProjectStore, box_name_from_file, save_model_files, omnitexture_fresh, omnitexture_own,
                        retopo_size_of, too_many_references)
 from .settings import SettingsError, SettingsStore
@@ -1662,8 +1662,14 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         size = retopo_size_of(stats.get("vertices"))
         patch: dict[str, Any] = {"variants": [{"size": size, "obj": "retopo/retopo.obj", "stats": stats}],
                                  "picked": size, "method": paths.IMESH, "source": source, "saved_from": "viewer"}
-        if result.get("settings"):
-            patch["settings"] = {**prop["retopo"]["settings"], **result["settings"]}
+        settings = {**prop["retopo"]["settings"], **(result.get("settings") or {})}
+        # The size shaped in the viewer becomes one of the prop's sizes, so its box stays in the UI and a later
+        # settings save cannot make the accepted variant disappear.
+        sizes = list(settings.get("sizes") or [])
+        if size not in sizes and len(sizes) < RETOPO_MAX_SIZES:
+            sizes = sorted(sizes + [size])
+        settings["sizes"] = sizes
+        patch["settings"] = settings
         return await asyncio.to_thread(hub.store.apply_stage_patch, project, prop_id, "retopo", patch)
 
     @app.post("/api/projects/{project}/props/{prop_id}/retopo/pick")

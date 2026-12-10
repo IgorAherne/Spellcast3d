@@ -1011,6 +1011,11 @@ def _use_the_only_size(prop: dict[str, Any]) -> None:
     and a project from before there were picks). In place; a bake made from another clean mesh is out of date, and the
     thumbnail of another one goes."""
     block = prop["retopo"]
+    # An accepted pick (the Instant Meshes viewer's size, say) is not overruled by the prop's size boxes: loading
+    # the project (a page refresh) or saving the boxes must not switch the clean mesh back to the only box.
+    if block.get("accepted") is True and retopo_fresh(prop) \
+            and any(v.get("obj") == block.get("obj") for v in block.get("variants") or []):
+        return
     sizes = retopo_sizes(block.get("settings"))
     variant = next((v for v in block.get("variants") or [] if v["size"] == sizes[0]), None) \
         if len(sizes) == 1 and retopo_fresh(prop) else None
