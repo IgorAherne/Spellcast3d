@@ -16,6 +16,11 @@ While the background installer (installer_bg.py) installs a tool, the tool's sta
 it cannot be started; a start waits until the installer has said what it installs, and an early start (start_early)
 until the installer is through with the tool: waiting for the installer is no error.
 
+A tool that dies, or goes silent, while the hub waits for it is noticed by the watch (toolwatch.py): a fatal error in
+its console, an exit nobody asked for, or no sign of life for toolwatch.SILENCE_LIMIT seconds while it owes an answer.
+It is then a fault (ToolProcess.fault): its process tree is killed at once, whatever it still does, and whoever waits
+on it hears of it (ToolProcess.faulted; the job runner starts it again and tries its work once more).
+
 GPU exclusivity concerns the uses_gpu tools only: Instant Meshes (CPU) starts and runs beside any of them, which
 is how it unwraps the UVs of LATO.2's and TriFlow's clean meshes while they hold the graphics card.
 
@@ -49,11 +54,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Collection, Mapping
+from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Callable, Collection, Mapping
 
 import httpx
 
-from . import lifeline, paths
+from . import lifeline, paths, toolwatch
 from .adapters.base import StageError, ToolAdapter
 from .install import progress as install_progress
 from .install import state as install_state
@@ -81,6 +86,10 @@ EXIT_POLL_INTERVAL = 0.5
 ON_STOP_TIMEOUT = 3.0
 BREAK_WAIT = 5.0            # after CTRL_BREAK_EVENT, before killing the tree
 KILL_WAIT = 5.0
+# A tool killed after a fault may take this long to end: the driver tears down its faulted graphics-card context first
+# (a process that aborted on a CUDA error stayed for 64 s on an artist's PC). Waited for, so that the tool's next start
+# finds the card's memory free; after it, the next start goes ahead all the same.
+FAULT_EXIT_WAIT = 120.0
 MAX_LOG_BYTES = 10 * 1024 * 1024
 PORT_SEARCH_SPAN = 100
 # Why no GPU tool starts while the installer measures the card for Pixal3D (install_wait, start).
@@ -359,13 +368,15 @@ class _OutputPump(threading.Thread):
 
     Like a terminal, a line ended by a bare \\r (tqdm progress bars) is overwritten by the next
     one, so progress does not flood the buffer; only finished lines go to the log file.
+
+    A finished line that says the tool is dying (toolwatch.FATAL) calls `on_fatal`, once, after it is in the log.
     """
 
     _SPLIT = re.compile(r"(\r\n|\n|\r)")
 
-    def __init__(self, tp: ToolProcess, stream: IO[bytes], log_file: IO[str]):
+    def __init__(self, tp: ToolProcess, stream: IO[bytes], log_file: IO[str], on_fatal: Callable[[], None] | None):
         super().__init__(name=f"{tp.tool_id}-output", daemon=True)
-        self.tp, self.stream, self.log_file = tp, stream, log_file
+        self.tp, self.stream, self.log_file, self.on_fatal = tp, stream, log_file, on_fatal
 
     def run(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -389,6 +400,9 @@ class _OutputPump(threading.Thread):
                     read_at = time.strftime("%H:%M:%S")
                     self.log_file.write("".join(f"{read_at} {line}\n" for line in finished))
                     self.log_file.flush()
+                    if self.on_fatal is not None and any(line.startswith(toolwatch.FATAL) for line in finished):
+                        self.on_fatal()
+                        self.on_fatal = None
             if pending:
                 self.tp.add_line(pending)
                 self.log_file.write(f"{time.strftime('%H:%M:%S')} {pending}\n")
@@ -423,6 +437,11 @@ class ToolProcess:
         self.early_task: asyncio.Task[None] | None = None   # an early start waiting for the installer (start_early)
         # A job has taken the graphics card for this process (ProcessManager.claim_gpu); a new process starts without.
         self.gpu_claimed = False
+        # How the process ended without being asked to (the module doc), and the event set then; a new process gets
+        # fresh ones, so whoever took `faulted` for a process hears of that process alone.
+        self.fault: toolwatch.Fault | None = None
+        self.faulted = asyncio.Event()
+        self.kill_task: asyncio.Task[None] | None = None    # the faulted process's tree being killed
 
     @property
     def name(self) -> str:
@@ -940,15 +959,24 @@ class ProcessManager:
         log_file.write(f"\n{header}\n{subprocess.list2cmdline(spec.argv)}\n")
         log_file.flush()
         tp.add_line(header)
+        # A Python tool that dies prints toolwatch.FATAL first, with every thread's stack
+        env = {**spec.env, "PYTHONFAULTHANDLER": "1"}
         try:
-            proc = spawn_in_job(spec.argv, spec.cwd, spec.env, spawn_flags(self.console))
+            proc = spawn_in_job(spec.argv, spec.cwd, env, spawn_flags(self.console))
         except OSError as e:
             log_file.close()
             raise ToolError(f"{tp.name} could not be started ({e}). Close Spellcast3D and run "
                             f"{paths.LAUNCHER} again to repair the installation.", 503) from e
         assert proc.stdout is not None
         tp.proc, tp.port, tp.gpu_claimed = proc, port, False
-        _OutputPump(tp, proc.stdout, log_file).start()
+        tp.fault, tp.faulted = None, asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def dying() -> None:                    # (the pump's thread)
+            with contextlib.suppress(RuntimeError):         # the hub's loop has closed
+                loop.call_soon_threadsafe(self._crashed, tp, proc)
+
+        _OutputPump(tp, proc.stdout, log_file, dying).start()
         tp.monitor_task = asyncio.create_task(self._monitor(tp, proc), name=f"monitor-{tp.tool_id}")
         log.info("Started %s (pid %s) on port %s", tp.name, proc.pid, port)
         return float(spec.ready_timeout)
@@ -976,20 +1004,62 @@ class ProcessManager:
             await asyncio.sleep(HEALTH_INTERVAL)
 
     async def _monitor(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
-        """Turn an unexpected exit into the error state, with the last log lines."""
+        """Turn an unexpected exit into the error state, with the last log lines, and watch the process for silence
+        while it owes the hub an answer (toolwatch.py)."""
+        silence = toolwatch.Silence()
+        next_look = time.monotonic()
         while tp.proc is proc:
             code = proc.poll()
             if code is not None:
-                if tp.state in (STOPPING, STOPPED):
+                if tp.state in (STOPPING, STOPPED) or tp.fault is not None:
                     return
                 await asyncio.sleep(0.3)   # let the output pump catch the final lines
+                if tp.proc is not proc or tp.state in (STOPPING, STOPPED) or tp.fault is not None:
+                    return
                 words = tp.last_words()
                 when = "while starting" if tp.state == STARTING else "unexpectedly"
-                self._fail(tp, f"{tp.name} stopped {when} (exit code {_exit_code_text(code)})."
-                               + (f" Last log lines: {words}." if words else "")
-                               + f" Open its log for details, then try again: {RESTART_HOW}")
+                self._fault(tp, proc, toolwatch.Fault(toolwatch.CRASHED, words),
+                            f"{tp.name} stopped {when} (exit code {_exit_code_text(code)})."
+                            + (f" Last log lines: {words}." if words else "")
+                            + f" Open its log for details, then try again: {RESTART_HOW}")
                 return
+            if toolwatch.SUPPORTED and time.monotonic() >= next_look:
+                next_look = time.monotonic() + toolwatch.SAMPLE_INTERVAL
+                await self._look(tp, proc, silence)
             await asyncio.sleep(EXIT_POLL_INTERVAL)
+
+    async def _look(self, tp: ToolProcess, proc: subprocess.Popen[bytes], silence: toolwatch.Silence) -> None:
+        """One look of the watch: a tool that has owed an answer for SILENCE_LIMIT seconds without a sign of life
+        is a fault."""
+        owed = tp.state in (STARTING, READY) and toolwatch.ASKED.owed(tp.port)
+        found = await asyncio.to_thread(lambda: toolwatch.signs([proc.pid, *descendants(proc.pid)])) if owed else None
+        silent = silence.look(owed, found, time.monotonic())
+        toolwatch.trace(tp.tool_id, silent, silence)
+        if silent >= toolwatch.SILENCE_LIMIT and tp.proc is proc:
+            log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
+            self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT, tp.last_words()),
+                        f"{tp.name} stopped answering: it did no work on the processor or the graphics card for "
+                        f"{silent:.0f} s while Spellcast3D waited for it, so it was stopped. {RESTART_HOW}")
+
+    def _crashed(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
+        """The tool printed toolwatch.FATAL: it is dead, whatever its process still does. (Its last four meaningful
+        lines: a CUDA error in the image engine is said in three before the fatal one.)"""
+        words = tp.last_words(4)
+        self._fault(tp, proc, toolwatch.Fault(toolwatch.CRASHED, words),
+                    f"{tp.name} stopped with an error" + (f" ({words})" if words else "") + f". {RESTART_HOW}")
+
+    def _fault(self, tp: ToolProcess, proc: subprocess.Popen[bytes], fault: toolwatch.Fault, message: str) -> None:
+        """The process ended without being asked to, or must be taken as ended: the error state with `message`,
+        whoever waits on it told (ToolProcess.faulted), and its process tree killed at once. Once per process; a
+        process that is being stopped or replaced is left as it is."""
+        if tp.proc is not proc or tp.fault is not None or tp.state in (STOPPING, STOPPED):
+            return
+        tp.fault = fault
+        self._fail(tp, message)
+        tp.faulted.set()
+        if proc.poll() is None:
+            log.info("Killing the process tree of %s (pid %s)", tp.name, proc.pid)
+            tp.kill_task = asyncio.create_task(asyncio.to_thread(kill_tree, proc.pid), name=f"kill-{tp.tool_id}")
 
     def _fail(self, tp: ToolProcess, message: str) -> None:
         tp.state, tp.message = ERROR, message
@@ -1039,19 +1109,24 @@ class ProcessManager:
                 await asyncio.wait_for(tp.adapter.on_stop(self.client, tp.base_url), ON_STOP_TIMEOUT)
             except Exception as e:
                 log.debug("%s on_stop failed: %s", tp.tool_id, e)
-        if proc.poll() is None and ask_to_stop(proc, self.console):
+        faulted = tp.fault is not None          # (its tree is being killed already: nothing to ask it)
+        if not faulted and proc.poll() is None and ask_to_stop(proc, self.console):
             await _wait_exit(proc, BREAK_WAIT)
         if proc.poll() is None:
             log.info("%s did not exit by itself; killing its process tree", tp.name)
             await asyncio.to_thread(kill_tree, proc.pid)
-            await _wait_exit(proc, KILL_WAIT)
+            await _wait_exit(proc, FAULT_EXIT_WAIT if faulted else KILL_WAIT)
         if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
                 pass
             await _wait_exit(proc, KILL_WAIT)
-        if proc.poll() is None:
+        if proc.poll() is None and faulted:
+            # Killed, and still ending in the driver: the next start goes ahead, the job object ends it at the latest
+            log.warning("%s (pid %s) has not ended %.0f s after it was killed; it is left to end by itself",
+                        tp.name, proc.pid, FAULT_EXIT_WAIT + KILL_WAIT)
+        elif proc.poll() is None:
             self._fail(tp, f"{tp.name} could not be stopped. Close Spellcast3D (this ends every tool) "
                            f"and start it again.")
             return

@@ -28,7 +28,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__, config, dialogs, exports, gpu, model_downloads, multiview, paths, promptlib, propfiles
+from . import (__version__, config, dialogs, exports, gpu, model_downloads, multiview, paths, promptlib, propfiles,
+               toolwatch)
 from .adapters.base import StageError, ToolAdapter
 from .adapters.qwen import FLUX3_NEEDS_ENGINE
 from .install import sdcpp as engine_pin
@@ -671,8 +672,10 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         hub.export_lock = asyncio.Lock()
         if hub.install is not None:
             hub.install.start()
-        # trust_env=False: every call goes to 127.0.0.1, a system proxy must never see it.
-        hub.client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0), trust_env=False)
+        # trust_env=False: every call goes to 127.0.0.1, a system proxy must never see it. The transport notes what
+        # the tools owe the hub, for the watch of their processes (toolwatch.py).
+        hub.client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0), trust_env=False,
+                                       transport=toolwatch.AskedTransport())
         hub.procman = ProcessManager(hub.adapters, hub.settings, hub.client, hub_port=hub_port, logs_dir=logs_dir,
                                      install=hub.install)
         await hub.procman.startup()

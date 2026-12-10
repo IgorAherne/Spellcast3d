@@ -54,12 +54,17 @@ message, "FAKE_OOM" with the kind "oom", "FAKE_RESTART" with the kind "restart",
 Like stable-diffusion.cpp it draws every picture first and decodes them all at the end: "FAKE_SLOW" takes a second
 per picture to draw, and POST /spellcast/cancel meanwhile keeps none (the kind "cancelled"); "FAKE_LONG_DECODE" takes
 1.5 seconds per picture to decode, and a cancel then keeps the pictures decoded so far (with the warning "Stopped after
-N of M pictures."). GET /spellcast/progress follows it; GET /fake/qwen lists those requests.
+N of M pictures."). GET /spellcast/progress follows it; GET /fake/qwen lists those requests. "FAKE_FATAL" prints a
+CUDA error and faulthandler's "Fatal Python error: Aborted", then leaves the request unanswered while the process stays
+--linger seconds (a driver tearing down a faulted context); "FAKE_FREEZE" leaves it unanswered for good while the
+process idles and its progress still answers (a GPU thread waiting on a card that stopped answering); "FAKE_FATAL_ONCE"
+and "FAKE_FREEZE_ONCE" do so only the first time for a prop.
 """
 
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import signal
@@ -86,6 +91,18 @@ def tiny_png(rgba: bool, shade: int) -> bytes:
     rows = b"".join(b"\0" + first + pixel for first in (clear, pixel))
     header = struct.pack(">IIBBBBB", 2, 2, 8, 6 if rgba else 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def faults_now(mark: str, prompt: str, out_dir: Path) -> bool:
+    """Whether a picture request with `mark` in its prompt faults: always, or with "<mark>_ONCE" only the first time for
+    its prop (a file in the prop's folder remembers it, across the tool's restarts)."""
+    if f"{mark}_ONCE" in prompt:
+        done = out_dir.parent.parent / f".{mark.lower()}-done"
+        if done.exists():
+            return False
+        done.write_text("", encoding="utf-8")
+        return True
+    return mark in prompt
 
 
 def fake_error(path: Path) -> str | None:
@@ -465,6 +482,7 @@ def main() -> None:
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--delay", type=float, default=0.0, help="seconds before the server listens")
     p.add_argument("--crash-after", type=float, default=None, help="exit with code 3 this long after listening")
+    p.add_argument("--linger", type=float, default=30.0, help="FAKE_FATAL: seconds the process stays after the line")
     p.add_argument("--exit-now", action="store_true", help="exit with code 2 before listening")
     p.add_argument("--never-healthy", action="store_true", help="/health always answers 503")
     p.add_argument("--ignore-break", action="store_true", help="ignore CTRL_BREAK_EVENT")
@@ -550,6 +568,20 @@ def main() -> None:
         if "FAKE_CRASH" in prompt:
             print("ggml abort: CUDA error (fake)", flush=True)
             os._exit(3)         # as a CUDA error inside ggml ends the real one: no answer, the connection drops
+        if faults_now("FAKE_FATAL", prompt, out_dir):
+            # A CUDA error with faulthandler on: the fatal line, then the process stays while the driver tears its
+            # context down (--linger), the request unanswered
+            print("[sd.cpp ERROR] ggml - CUDA error: an illegal memory access was encountered", flush=True)
+            print("Fatal Python error: Aborted", flush=True)
+            print("", flush=True)
+            print("Thread 0x00001234 (most recent call first):", flush=True)
+            threading.Timer(args.linger, lambda: os._exit(3)).start()
+            threading.Event().wait()
+        if faults_now("FAKE_FREEZE", prompt, out_dir):
+            # The GPU thread waits for good on a card that stopped answering: no work, no answer; progress answers
+            qwen_state["progress"] = {"phase": "drawing", "step": 1, "steps": 8, "fraction": 0.2,
+                                      "message": "Drawing · step 2 of 8", "eta": 20}
+            threading.Event().wait()
         count, seed = int(body.get("batch_count") or 1), int(body.get("seed", -1))
         first = seed if seed >= 0 else 777
         cancel = qwen_state["cancel"]
@@ -709,7 +741,7 @@ def main() -> None:
             elif self.path == "/fake/qwen":
                 self.answer(200, qwen_jobs)
             elif self.path.startswith("/echo"):
-                self.answer(200, {"path": self.path, "pid": os.getpid()})
+                self.answer(200, {"path": self.path, "pid": os.getpid(), "faulthandler": faulthandler.is_enabled()})
             elif self.path == "/fake/bakes":
                 self.answer(200, bakes.listing())
             elif self.path == "/fake/imports":

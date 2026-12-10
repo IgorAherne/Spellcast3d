@@ -124,7 +124,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Mapping
 
-from .. import paths, procman, projects
+from .. import paths, procman, projects, toolwatch
 from ..ram import free_mb as free_ram_mb
 from .base import StageContext, StageError, ToolNeedsRestart
 
@@ -311,7 +311,8 @@ class Worker:
     def __init__(self) -> None:
         argv = [str(paths.venv_python(self.venv)), str(paths.LAUNCHERS / self.script)]
         try:
-            self.proc = procman.spawn_in_job(argv, paths.LAUNCHERS, paths.clean_env(self.venv),
+            env = {**paths.clean_env(self.venv), "PYTHONFAULTHANDLER": "1"}     # (a fatal line: _call)
+            self.proc = procman.spawn_in_job(argv, paths.LAUNCHERS, env,
                                              getattr(subprocess, "CREATE_NO_WINDOW", 0), stdin=subprocess.PIPE)
         except OSError as e:
             raise StageError(f"Spellcast3D could not start the program that {self.does} ({e}). Run "
@@ -323,14 +324,25 @@ class Worker:
             return self._call(request)
 
     def _call(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The command's answer. The worker is stopped when it takes longer than CALL_TIMEOUT, dies (its fatal line),
+        or shows no sign of life while the answer is owed (toolwatch.guard): StageError then."""
         assert self.proc.stdin is not None and self.proc.stdout is not None
         timer = threading.Timer(CALL_TIMEOUT, self.stop)
         timer.start()
+        answered, silent = threading.Event(), []
+        pid = self.proc.pid
+        threading.Thread(target=toolwatch.guard, name=f"{self.script}-watch", daemon=True,
+                         args=(lambda: [pid, *procman.descendants(pid)], answered,
+                               lambda seconds: (silent.append(seconds), self.stop()), self.script)).start()
         try:
             self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
             for raw in self.proc.stdout:                 # its answer, and its log (stderr) before it
                 line = raw.decode("utf-8", "replace").strip()
+                if line.startswith(toolwatch.FATAL):    # dead, whatever its process still does
+                    log.error("%s: %s", self.script, line)
+                    self.stop()
+                    break
                 try:
                     answer = json.loads(line) if line.startswith("{") else None
                 except ValueError:
@@ -348,6 +360,10 @@ class Worker:
             pass
         finally:
             timer.cancel()
+            answered.set()
+        if silent:
+            raise StageError(f"The program that {self.does} stopped answering (it did no work for {silent[0]:.0f} s), "
+                             "so it was stopped. Try again; the details are in code/logs/hub.log.")
         raise StageError(f"The program that {self.does} stopped unexpectedly. Try again; the details are in "
                          "code/logs/hub.log.")
 
