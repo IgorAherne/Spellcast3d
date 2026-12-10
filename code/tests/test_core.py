@@ -1555,7 +1555,7 @@ def test_api_imesh_sessions(api: Any) -> None:
     # Accept: the viewer's mesh is one of the prop's clean meshes, of the size its vertex count stands for (the one
     # vertex the fake tool makes: the smallest size), picked, with the viewer's settings (the body's are ignored). The
     # clean meshes of the prop's other sizes stay.
-    store.patch_prop("Demo", pid, {"retopo": {"settings": {"sizes": [0.1, 3]}}})
+    store.patch_prop("Demo", pid, {"retopo": {"settings": {"sizes": [3]}}})   # 0.1 joins it on Accept
     made = store.prop_dir("Demo", pid) / "retopo" / "3k" / "retopo.obj"
     made.parent.mkdir(parents=True)
     made.write_text("v 0 0 0\n", encoding="utf-8")
@@ -1577,6 +1577,31 @@ def test_api_imesh_sessions(api: Any) -> None:
     # The next session starts from them.
     client.post("/api/imesh/session", json={"project": "Demo", "prop_id": pid})
     assert imesh.sessions[-1]["settings"]["target_vertices"] == 3390
+
+
+def test_retopo_pick_survives_an_unchanged_sizes_save(api: Any) -> None:
+    """The page autosaves the size boxes (on a refresh, say). Saving the same sizes again must not switch the
+    accepted clean mesh: the Instant Meshes viewer's size is picked and may not be one of the boxes."""
+    app, client, adapters = api
+    client.post("/api/projects", json={"name": "Picks"})
+    pid = client.post("/api/projects/Picks/props", json={"name": "Jacket"}).json()["id"]
+    store = app.state.hub.store
+    glb = store.prop_dir("Picks", pid) / "mesh" / "mesh.glb"
+    glb.parent.mkdir(parents=True)
+    glb.write_bytes(b"glTF")
+    store.apply_stage_patch("Picks", pid, "mesh", {"glb": "mesh/mesh.glb"})
+    store.patch_prop("Picks", pid, {"retopo": {"settings": {"method": "imesh", "sizes": [2]}}})
+    for rel, size, vertices in (("retopo/2k/retopo.obj", 2, 2000), ("retopo/retopo.obj", 7.2, 7191)):
+        f = store.prop_dir("Picks", pid) / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("v 0 0 0\n", encoding="utf-8")
+        store.apply_stage_patch("Picks", pid, "retopo", {
+            "variants": [{"size": size, "obj": rel, "stats": {"vertices": vertices}}],
+            "method": "imesh", "source": "mesh/mesh.glb", "saved_from": "auto"})
+    picked = store.pick_retopo("Picks", pid, 7.2)
+    assert (picked["retopo"]["accepted"], picked["retopo"]["obj"]) == (True, "retopo/retopo.obj")
+    same = store.patch_prop("Picks", pid, {"retopo": {"settings": {"sizes": [2]}}})
+    assert (same["retopo"]["accepted"], same["retopo"]["obj"]) == (True, "retopo/retopo.obj")
 
 
 def test_api_settings_and_open_folder(api: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
