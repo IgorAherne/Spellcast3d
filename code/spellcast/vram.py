@@ -98,42 +98,56 @@ def card(which: str | None = None) -> CardMemory | None:
 
 
 _INSTANCE = re.compile(r"pid_(\d+)_")
+# Windows' per-process GPU counters, by their English names (the same on any Windows language), each instance named
+# "pid_<pid>_luid_..." (an adapter, or one of its engines): their raw values, which count up (Running Time, in 100 ns)
+# or stand for an amount (Dedicated Usage, in bytes).
+GPU_MEMORY = r"\GPU Process Memory(*)\Dedicated Usage"
+GPU_RUNNING = r"\GPU Engine(*)\Running Time"
 
 
-def _windows_dedicated() -> dict[int, int] | None:
-    """{pid: MiB of dedicated video memory} of every process on any adapter (Windows' GPU Process Memory counters)."""
+class _RawCounter(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_ulong), ("time", ctypes.c_ulonglong), ("first", ctypes.c_longlong),
+                ("second", ctypes.c_longlong), ("multi", ctypes.c_ulong)]
+
+
+class _RawItem(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_wchar_p), ("raw", _RawCounter)]
+
+
+def windows_gpu_counter(path: str) -> dict[int, int] | None:
+    """{pid: the sum of the counter's raw values over the process's instances} of every process that has one (Windows'
+    GPU counters: GPU_MEMORY, GPU_RUNNING); None where they cannot be read."""
     pdh = ctypes.WinDLL("pdh")
     query, counter = ctypes.c_void_p(), ctypes.c_void_p()
     if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
         return None
     try:
-        if (pdh.PdhAddEnglishCounterW(query, r"\GPU Process Memory(*)\Dedicated Usage", 0, ctypes.byref(counter)) != 0
+        if (pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)) != 0
                 or pdh.PdhCollectQueryData(query) != 0):
             return None
-
-        class Value(ctypes.Structure):
-            _fields_ = [("status", ctypes.c_ulong), ("large", ctypes.c_longlong)]
-
-        class Item(ctypes.Structure):
-            _fields_ = [("name", ctypes.c_wchar_p), ("value", Value)]
-
-        size, count, large = ctypes.c_ulong(0), ctypes.c_ulong(0), 0x400
-        pdh.PdhGetFormattedCounterArrayW(counter, large, ctypes.byref(size), ctypes.byref(count), None)
+        size, count = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        pdh.PdhGetRawCounterArrayW(counter, ctypes.byref(size), ctypes.byref(count), None)
         if not size.value:
             return {}
         buffer = (ctypes.c_byte * size.value)()
-        if pdh.PdhGetFormattedCounterArrayW(counter, large, ctypes.byref(size), ctypes.byref(count), buffer) != 0:
+        if pdh.PdhGetRawCounterArrayW(counter, ctypes.byref(size), ctypes.byref(count), buffer) != 0:
             return None
-        items = ctypes.cast(buffer, ctypes.POINTER(Item))
-        held: dict[int, int] = {}
+        items = ctypes.cast(buffer, ctypes.POINTER(_RawItem))
+        values: dict[int, int] = {}
         for i in range(count.value):
             found = _INSTANCE.match(items[i].name or "")
             if found:
                 pid = int(found.group(1))
-                held[pid] = held.get(pid, 0) + items[i].value.large // MIB
-        return held
+                values[pid] = values.get(pid, 0) + items[i].raw.first
+        return values
     finally:
         pdh.PdhCloseQuery(query)
+
+
+def _windows_dedicated() -> dict[int, int] | None:
+    """{pid: MiB of dedicated video memory} of every process on any adapter."""
+    held = windows_gpu_counter(GPU_MEMORY)
+    return None if held is None else {pid: used // MIB for pid, used in held.items()}
 
 
 def _nvml_processes(which: str) -> dict[int, int] | None:
