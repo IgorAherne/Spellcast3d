@@ -160,6 +160,19 @@ if os.name == "nt":
     _k32.GetConsoleProcessList.restype = wintypes.DWORD
     _k32.SetErrorMode.argtypes = [wintypes.UINT]
     _k32.SetErrorMode.restype = wintypes.UINT
+
+    class _ProcessEntry(ctypes.Structure):
+        """PROCESSENTRY32W."""
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
     _ntdll = ctypes.WinDLL("ntdll")
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = ctypes.c_long
@@ -241,9 +254,23 @@ def hub_has_console() -> bool:
     return _k32.GetConsoleProcessList((wintypes.DWORD * 1)(), 1) > 0
 
 
-def descendants(pid: int) -> list[int]:
-    """Every process under pid, from /proc (Linux): its children, theirs, and so on."""
+def _children() -> dict[int, list[int]]:
+    """{parent pid: its children's pids} of every process: /proc on Linux, a process snapshot on Windows."""
     children: dict[int, list[int]] = {}
+    if os.name == "nt":
+        snapshot = _k32.CreateToolhelp32Snapshot(0x2, 0)        # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return children
+        try:
+            entry = _ProcessEntry(dwSize=ctypes.sizeof(_ProcessEntry))
+            more = _k32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                if entry.th32ProcessID != entry.th32ParentProcessID:
+                    children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+                more = _k32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            _k32.CloseHandle(snapshot)
+        return children
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
             continue
@@ -253,11 +280,18 @@ def descendants(pid: int) -> list[int]:
         except (OSError, ValueError, IndexError):
             continue            # gone meanwhile
         children.setdefault(parent, []).append(int(entry.name))
+    return children
+
+
+def descendants(pid: int) -> list[int]:
+    """Every process under pid: its children, theirs, and so on."""
+    children = _children()
     found, queue = [], [pid]
     while queue:
         for child in children.get(queue.pop(), []):
-            found.append(child)
-            queue.append(child)
+            if child != pid and child not in found:     # (Windows reuses the numbers of ended parents)
+                found.append(child)
+                queue.append(child)
     return found
 
 

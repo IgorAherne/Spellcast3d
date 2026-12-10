@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,15 +54,29 @@ from typing import Any, Callable
 
 import httpx
 
-from . import paths
+from . import gpu, paths, vram
 from .adapters import base
 from .adapters.base import (AfterContext, BatchContext, BatchItem, StageContext, StageError, ToolAdapter,
                             ToolNeedsRestart)
-from .procman import READY, ProcessManager, ToolError, ToolProcess
+from .procman import READY, ProcessManager, ToolError, ToolProcess, descendants
 from .projects import ProjectError, ProjectStore, check_retopo_settings, chosen_tool, now_iso
 from .settings import SettingsStore
 
 log = logging.getLogger(__name__)
+
+# A GPU job's warning when other programs hold more than vram.SHARED_WARN_MB of the card as it starts.
+SHARED_CARD = ("Other programs use {others:.1f} GB of the graphics card's {total:.0f} GB, so this may run slower. "
+               "Closing the ones that use it (games, browsers with 3D tabs, other AI tools) gives Spellcast3D the "
+               "whole card.")
+
+
+def card_shared_words() -> str | None:
+    """SHARED_CARD for the tools' card as it is now, or None: other programs hold less, or it cannot be told."""
+    which = gpu.nvml_card()
+    found = vram.others_mb([os.getpid(), *descendants(os.getpid())], which) if which is not None else None
+    if found is None or found[0] <= vram.SHARED_WARN_MB:
+        return None
+    return SHARED_CARD.format(others=found[0] / 1024, total=found[1] / 1024)
 
 JOB_HISTORY = 50
 IDLE_POLL = 1.0     # seconds between looks at the queued jobs while some wait for an installation
@@ -153,6 +168,10 @@ class Job:
     part: dict[str, Any] | None = None
     loading: str | None = None
     work: str | None = None
+
+    def warn(self, prop_id: str, text: str) -> None:
+        """What the artist should know about the prop's result, after what was said of it already."""
+        self.warnings[prop_id] = " ".join(words for words in (self.warnings.get(prop_id), str(text)) if words)
 
     def made(self) -> float:
         """How much of the job's props' bars their making has filled once they ended (making)."""
@@ -516,6 +535,10 @@ class JobQueue:
             return
         batch = job.stage in adapter.batch_stages
         job.status = RUNNING
+        if adapter.uses_gpu:
+            shared = await asyncio.to_thread(card_shared_words)
+            for prop_id in job.prop_ids if shared else ():
+                job.warn(prop_id, shared)
         after = False
         over = None if batch else await self._ahead(job, adapter)
         self.procman.set_busy(tool_id, True)
@@ -684,11 +707,8 @@ class JobQueue:
             job.current_prop = current if current in job.props else None
             self._tally(job)
 
-        def warn(prop_id: str, text: str) -> None:      # (after what its own stage said, if anything)
-            job.warnings[prop_id] = " ".join(words for words in (job.warnings.get(prop_id), str(text)) if words)
-
         return AfterContext(project=job.project, stage=job.stage, settings=self.settings.get(),
-                            cancelled=lambda: job.cancel_requested, update=update, finish=finish, warn=warn,
+                            cancelled=lambda: job.cancel_requested, update=update, finish=finish, warn=job.warn,
                             set_part=set_part, lend_card=self.procman.lend_card)
 
     # ---- a job whose tool takes all the props at once -------------------------------------------
@@ -976,7 +996,7 @@ class JobQueue:
             ctx = StageContext(project=job.project, prop_id=prop_id, prop_dir=prop_dir, base_url=tp.base_url,
                                client=self.client, settings=self.settings.get(), report=report,
                                cancelled=lambda: job.cancel_requested, stage=job.stage, unwrapper=unwrapper,
-                               warn=lambda text: job.warnings.__setitem__(prop_id, str(text)), preview=preview,
+                               warn=lambda text: job.warn(prop_id, text), preview=preview,
                                release=release, upcoming=upcoming)
             job.message = f"Working on {prop.get('name') or prop_id}…"
             patch = await adapter.run_stage(ctx, prop, params)

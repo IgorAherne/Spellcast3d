@@ -26,6 +26,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from spellcast import jobs as jobs_mod
 from spellcast import paths
 from spellcast import procman as procman_mod
 from spellcast.adapters.base import LaunchSpec, StageContext, StageError, ToolAdapter, ToolNeedsRestart
@@ -145,6 +146,8 @@ class FakeAdapter(ToolAdapter):
             raise StageError(f"Pick an image for {prop['name']} first.")
         if mode == "crash":
             raise RuntimeError("boom")
+        if mode == "warns":
+            ctx.warn("Its own words.")
         if mode == "restart_once" and len(self.calls) == 1:
             raise ToolNeedsRestart(f"{self.display_name} has to start again after an error.")
         if mode == "finish_after_cancel":      # like TriFlow: can't stop in the middle of a prop, saves it
@@ -1019,6 +1022,50 @@ def test_a_job_that_runs_prop_by_prop_says_where_each_prop_is() -> None:
     assert job(status="running", loading="texture model").to_dict()["loading"] == "texture model"
     assert job(status="running", cancel_requested=True).to_dict()["stopping"] is True
     assert job(status="cancelled", cancel_requested=True).to_dict()["stopping"] is False
+
+
+CARD_SHARED_WORDS = jobs_mod.card_shared_words      # (tests put their own in its place: conftest)
+
+
+def test_a_gpu_job_on_a_card_other_programs_fill_says_so_for_each_prop(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Other programs holding much of the card as a GPU job starts: every prop of the job carries that, before
+    what its own stage says of it; a tool without the card says nothing of it."""
+    store, ids = _project_with_props(tmp_path, 2)
+    store.patch_prop("Demo", ids[1], {"images": {"settings": {"mode": "warns"}}})
+    monkeypatch.setattr(jobs_mod, "card_shared_words", lambda: "The card is shared.")
+
+    async def run(uses_gpu: bool) -> dict[str, Any]:
+        forge = FakeAdapter("forge", "images", uses_gpu, tmp_path)
+        async with manager(tmp_path, {"forge": forge}) as pm:
+            queue = JobQueue(pm, store, pm.settings, {"forge": forge}, pm.client)
+            queue.start()
+            return await _wait_job(queue, (await queue.submit("images", "Demo", ids))["id"])
+
+    done = asyncio.run(run(True))
+    assert done["status"] == "done" and done["warnings"] == {ids[0]: "The card is shared.",
+                                                              ids[1]: "The card is shared. Its own words."}
+    assert asyncio.run(run(False))["warnings"] == {ids[1]: "Its own words."}
+
+
+def test_the_card_shared_words_say_how_much_other_programs_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Said once other programs hold more than vram.SHARED_WARN_MB of the tools' card; the hub and the tools it
+    started count as Spellcast3D's own."""
+    from spellcast import gpu, vram
+
+    asked: list[tuple[list[int], str]] = []
+    held = [vram.SHARED_WARN_MB + 512]
+    monkeypatch.setattr(gpu, "nvml_card", lambda: "GPU-1234")
+    monkeypatch.setattr(vram, "others_mb", lambda ours, which: asked.append((list(ours), which)) or (held[0], 12_288))
+    words = CARD_SHARED_WORDS()
+    assert words == jobs_mod.SHARED_CARD.format(others=held[0] / 1024, total=12) and "3.0 GB" in words
+    assert asked[0][1] == "GPU-1234" and asked[0][0][0] == os.getpid(), "the hub's own tree is Spellcast3D's"
+    held[0] = vram.SHARED_WARN_MB
+    assert CARD_SHARED_WORDS() is None
+    monkeypatch.setattr(vram, "others_mb", lambda ours, which: None)
+    assert CARD_SHARED_WORDS() is None, "a card that cannot be read says nothing"
+    monkeypatch.setattr(gpu, "nvml_card", lambda: None)
+    assert CARD_SHARED_WORDS() is None
 
 
 def test_job_flow_errors_and_busy(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -78,3 +78,12 @@ def _own_card_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     from spellcast import gpu
 
     monkeypatch.setattr(gpu, "_decided", None)
+
+
+@pytest.fixture(autouse=True)
+def _card_not_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GPU job's warning about other programs on the card (jobs.card_shared_words) never reads the PC's own card
+    in a test: tests of it put their own in its place."""
+    from spellcast import jobs
+
+    monkeypatch.setattr(jobs, "card_shared_words", lambda: None)
