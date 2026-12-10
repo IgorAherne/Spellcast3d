@@ -7,8 +7,11 @@ leaves its GPU thread waiting for good while its HTTP thread still answers the h
   every fatal exit; the hub turns faulthandler on for every tool it starts): the tool is dead at once, whatever its
   process still does (a faulted CUDA context can keep a process alive for a minute while the driver tears it down).
 - No sign of life for SILENCE_LIMIT seconds while it owes the hub an answer: its process tree used no time on the
-  graphics card, did no file reads or writes, and used the processor less than CPU_FLOOR of one core (what answering
-  the hub's polls costs; socket traffic counts as neither read nor write). A tool owes an answer while a request of
+  graphics card, did no file reads or writes, took fewer than FAULT_FLOOR page faults a second (a file read through
+  memory mapping, as the image engine reads its weights, or a PC that swaps, shows only there) and used the processor
+  less than CPU_FLOOR of one core (what answering the hub's polls costs; socket traffic counts as neither read nor
+  write). A tool's console writes count as file writes, so no tool may print a line per request (Instant Meshes'
+  launcher keeps its server's access log quiet for that). A tool owes an answer while a request of
   the hub's to it is open, and for ASKED_WINDOW seconds after one ended (the hub polls a working tool every second
   or so: Pixal3D's batch, the bake), which also covers a start (the hub asks for its health every second). A worker
   the hub gives commands on its stdin (adapters/omnitexture.py Worker: Omni-Texture's, the detail pass) owes one
@@ -44,6 +47,8 @@ SILENCE_LIMIT = 90.0        # seconds without a sign of life while an answer is 
 SAMPLE_INTERVAL = 5.0       # seconds between two looks at a tool that owes an answer
 ASKED_WINDOW = 15.0         # seconds after a request ended in which the tool still owes the next one
 CPU_FLOOR = 0.02            # share of one core that counts as work (a polled HTTP thread: < 0.01 measured)
+FAULT_FLOOR = 5.0           # page faults a second that count as work (a polled HTTP thread: < 0.5 measured; a file
+                            # read through mapping at 1 MB/s: ~250, one per 4 KB page)
 
 # How a tool ended without being asked to: it crashed (a fatal error, or it exited), or went silent.
 CRASHED, SILENT = "crashed", "silent"
@@ -134,11 +139,12 @@ class AskedTransport(httpx.AsyncHTTPTransport):
 
 @dataclass(frozen=True)
 class Signs:
-    """What one process has done so far (each counts up): processor seconds, file reads and writes, and 100 ns units
-    of time on any engine of the graphics card."""
+    """What one process has done so far (each counts up): processor seconds, file reads and writes, page faults, and
+    100 ns units of time on any engine of the graphics card."""
     cpu: float
     io: int
     gpu: int
+    faults: int = 0
 
 
 if SUPPORTED:
@@ -155,21 +161,32 @@ if SUPPORTED:
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
     _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     _k32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(_IoCounters)]
-    _QUERY_LIMITED_INFORMATION = 0x1000
+
+    class _MemoryCounters(ctypes.Structure):
+        """PROCESS_MEMORY_COUNTERS."""
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(name, ctypes.c_size_t) for name in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+            "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+    _k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MemoryCounters), wintypes.DWORD]
+    _QUERY_LIMITED_INFORMATION, _VM_READ = 0x1000, 0x0010
 
 
 def _process_signs(pid: int, gpu: int) -> Signs | None:
-    handle = _k32.OpenProcess(_QUERY_LIMITED_INFORMATION, False, pid)
+    handle = _k32.OpenProcess(_QUERY_LIMITED_INFORMATION | _VM_READ, False, pid)
     if not handle:
         return None                 # gone meanwhile
     try:
         times = [wintypes.FILETIME() for _ in range(4)]
         io = _IoCounters()
+        memory = _MemoryCounters(cb=ctypes.sizeof(_MemoryCounters))
         if (not _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
-                or not _k32.GetProcessIoCounters(handle, ctypes.byref(io))):
+                or not _k32.GetProcessIoCounters(handle, ctypes.byref(io))
+                or not _k32.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb)):
             return None
         kernel, user = ((t.dwHighDateTime << 32 | t.dwLowDateTime) for t in times[2:])
-        return Signs(cpu=(kernel + user) / 1e7, io=io.ReadOperationCount + io.WriteOperationCount, gpu=gpu)
+        return Signs(cpu=(kernel + user) / 1e7, io=io.ReadOperationCount + io.WriteOperationCount, gpu=gpu,
+                     faults=memory.PageFaultCount)
     finally:
         _k32.CloseHandle(handle)
 
@@ -191,7 +208,8 @@ def work(before: Mapping[int, Signs], after: Mapping[int, Signs]) -> Signs:
     common = [pid for pid in after if pid in before]
     return Signs(cpu=sum(after[pid].cpu - before[pid].cpu for pid in common),
                  io=sum(after[pid].io - before[pid].io for pid in common),
-                 gpu=sum(after[pid].gpu - before[pid].gpu for pid in common))
+                 gpu=sum(after[pid].gpu - before[pid].gpu for pid in common),
+                 faults=sum(after[pid].faults - before[pid].faults for pid in common))
 
 
 def lively(before: Mapping[int, Signs], after: Mapping[int, Signs], seconds: float) -> bool:
@@ -199,7 +217,8 @@ def lively(before: Mapping[int, Signs], after: Mapping[int, Signs], seconds: flo
     if any(pid not in before for pid in after):
         return True
     done = work(before, after)
-    return done.gpu > 0 or done.io > 0 or done.cpu > CPU_FLOOR * seconds
+    return (done.gpu > 0 or done.io > 0 or done.cpu > CPU_FLOOR * seconds
+            or done.faults > FAULT_FLOOR * seconds)
 
 
 class Silence:
@@ -229,7 +248,8 @@ def trace(name: str, seconds: float, clock: Silence) -> None:
     """The watch's look at `name` in the log (at DEBUG: the measurements of what healthy work shows)."""
     if clock.done is not None:
         log.debug("watch %s: %.0f s without a sign of life (since the last look: processor %.3f s, %d file reads and "
-                  "writes, graphics card %.1f ms)", name, seconds, clock.done.cpu, clock.done.io, clock.done.gpu / 1e4)
+                  "writes, %d page faults, graphics card %.1f ms)", name, seconds, clock.done.cpu, clock.done.io,
+                  clock.done.faults, clock.done.gpu / 1e4)
 
 
 def guard(tree: Callable[[], Collection[int]], done: threading.Event, silent: Callable[[float], None],

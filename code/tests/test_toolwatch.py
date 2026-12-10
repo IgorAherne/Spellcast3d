@@ -38,6 +38,9 @@ def test_what_counts_as_a_sign_of_life() -> None:
     polls = 0.5 * toolwatch.CPU_FLOOR * 5.0
     assert not lively(before, {**still, 1: Signs(cpu=10.0 + polls, io=100, gpu=5000)}, 5.0)
     assert lively(before, {**still, 1: Signs(cpu=10.0 + 3 * polls, io=100, gpu=5000)}, 5.0)
+    # page faults: a file read through memory mapping, a PC that swaps; a polled HTTP thread's few do not count
+    assert lively(before, {**still, 2: Signs(cpu=1.0, io=0, gpu=0, faults=int(2 * toolwatch.FAULT_FLOOR * 5))}, 5.0)
+    assert not lively(before, {**still, 2: Signs(cpu=1.0, io=0, gpu=0, faults=2)}, 5.0)
     assert lively(before, {**still, 3: Signs(cpu=0.0, io=0, gpu=0)}, 5.0)                    # a new child
     assert not lively(before, {1: before[1]}, 5.0)                                            # one ended
 
@@ -117,15 +120,60 @@ def test_the_signs_of_a_real_process() -> None:
     assert toolwatch.signs([2 ** 31 - 3]) == {}         # a process that is not there
 
 
+SLOW_MAPPED_READ = """
+import mmap, sys, time
+with open(sys.argv[1], "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+    print("mapped", flush=True)
+    for page in range(0, len(m), 4096):     # one byte a page, ~2 MB/s: as a slow disk feeds a mapped model file
+        m[page]
+        if page % (64 * 4096) == 0:
+            time.sleep(0.125)
+"""
+
+
+@windows_only
+def test_a_slow_read_through_memory_mapping_is_a_sign_of_life(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool reading its weights through a mapped file from a slow disk: no file reads, no graphics card, the
+    processor near idle; its page faults say it works, so a silence limit shorter than the read never fires."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    weights = tmp_path / "weights.bin"
+    with open(weights, "wb") as f:
+        f.truncate(16 * 2 ** 20)                # 16 MB: ~8 s at ~2 MB/s
+    reader = subprocess.Popen([sys.executable, "-c", SLOW_MAPPED_READ, str(weights)], stdout=subprocess.PIPE)
+    try:
+        assert reader.stdout.readline().strip() == b"mapped"
+        pids = lambda: [reader.pid, *descendants(reader.pid)]      # noqa: E731
+        first = toolwatch.signs(pids())
+        done, said = threading.Event(), []
+        watch = threading.Thread(target=toolwatch.guard, args=(pids, done, said.append, "reader"))
+        watch.start()
+        time.sleep(5.0)
+        last = toolwatch.signs(pids())
+        done.set()
+        watch.join(5)
+        assert said == [], "a slow mapped read was taken for silence"
+        did = toolwatch.work(first, last)
+        assert did.io == 0 and did.gpu == 0 and did.cpu < toolwatch.CPU_FLOOR * 5.0, did   # faults alone tell it
+        assert did.faults > toolwatch.FAULT_FLOOR * 5.0, did
+    finally:
+        reader.kill()
+        for pid in descendants(reader.pid):
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+
+
 @windows_only
 def test_a_worker_that_owes_an_answer_and_does_nothing_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """guard (Omni-Texture's workers): a process that sleeps through its command is reported silent, once; one whose
     answer came (done) is not."""
     monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
     monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.3)
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(60)"],
+                               stdout=subprocess.PIPE)
     try:
-        time.sleep(1.0)                                 # (its start is work)
+        assert sleeper.stdout.readline().strip() == b"up"     # (its start is work)
+        time.sleep(0.5)
         done, said = threading.Event(), []
         watch = threading.Thread(target=toolwatch.guard, args=(
             lambda: [sleeper.pid, *descendants(sleeper.pid)], done, said.append, "sleeper"))
@@ -218,8 +266,8 @@ def test_a_tool_that_owes_an_answer_and_does_nothing_is_stopped(tmp_path: Path,
             noticed = time.monotonic() - began
             assert 3.0 <= noticed < 8.0, noticed
             assert tp.fault.kind == toolwatch.SILENT and tp.state == ERROR
-            assert tp.message.startswith("Fake qwen stopped answering: it did no work on the processor or the "
-                                         "graphics card for ")
+            assert tp.message.startswith("Fake qwen stopped answering: it showed no sign of work (processor, "
+                                         "graphics card, disk or memory) for ")
             with pytest.raises(httpx.HTTPError):
                 await request
             while proc.poll() is None:

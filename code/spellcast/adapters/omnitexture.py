@@ -362,8 +362,8 @@ class Worker:
             timer.cancel()
             answered.set()
         if silent:
-            raise StageError(f"The program that {self.does} stopped answering (it did no work for {silent[0]:.0f} s), "
-                             "so it was stopped. Try again; the details are in code/logs/hub.log.")
+            raise StageError(f"The program that {self.does} stopped answering (it showed no sign of work for "
+                             f"{silent[0]:.0f} s), so it was stopped. Try again; the details are in code/logs/hub.log.")
         raise StageError(f"The program that {self.does} stopped unexpectedly. Try again; the details are in "
                          "code/logs/hub.log.")
 

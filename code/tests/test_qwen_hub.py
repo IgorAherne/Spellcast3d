@@ -649,6 +649,9 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     seconds) while the picture is owed, so it is stopped and started again, and the picture is drawn once more."""
     monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 3.0)
     monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    # The fake answers each poll on a thread of its own (~7 page faults a poll, the real launchers' servers < 1 a
+    # second): its polled progress must not count as work here
+    monkeypatch.setattr(toolwatch, "FAULT_FLOOR", 50.0)
     app, client, _ = api
     pid = _prop(client)
     words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["silent"]}
@@ -657,7 +660,8 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     assert jobs.RETRYING.format(**words) in said
     assert job["warnings"] == {pid: jobs.RETRIED.format(**words)}
     lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
-    assert "Qwen-Image 2.1 stopped answering: it did no work on the processor or the graphics card for " in lines
+    assert ("Qwen-Image 2.1 stopped answering: it showed no sign of work (processor, graphics card, disk or memory) "
+            "for ") in lines
 
 
 def test_what_qwen_says_about_its_pictures_reaches_the_page(api: Any) -> None:

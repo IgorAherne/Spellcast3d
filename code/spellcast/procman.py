@@ -1038,8 +1038,8 @@ class ProcessManager:
         if silent >= toolwatch.SILENCE_LIMIT and tp.proc is proc:
             log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
             self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT, tp.last_words()),
-                        f"{tp.name} stopped answering: it did no work on the processor or the graphics card for "
-                        f"{silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
+                        f"{tp.name} stopped answering: it showed no sign of work (processor, graphics card, disk or "
+                        f"memory) for {silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
 
     def _crashed(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
         """The tool printed toolwatch.FATAL: it is dead, whatever its process still does. (Its last four meaningful
