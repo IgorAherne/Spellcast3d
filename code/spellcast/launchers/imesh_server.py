@@ -951,6 +951,10 @@ def main(argv: list[str] | None = None) -> int:
     PROJECTS_ROOT = Path(args.projects_root).resolve() if args.projects_root else None
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: [%(name)s] %(message)s")
+    # No line per request: the hub's watch reads a tool's console writes as work (spellcast/toolwatch.py), and a
+    # server that wrote one for every poll would never look silent. (A filter on the logger: uvicorn sets its
+    # handlers and level when it starts, and keeps the filters.)
+    logging.getLogger("uvicorn.access").addFilter(lambda record: False)
     imb.set_thread_count(args.threads)
 
     set_web_types()     # the viewer's scripts as scripts, whatever this PC's registry says of .js
