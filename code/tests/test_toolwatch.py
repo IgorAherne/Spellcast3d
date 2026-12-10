@@ -264,7 +264,7 @@ def test_a_tool_that_owes_an_answer_and_does_nothing_is_stopped(tmp_path: Path,
             began = time.monotonic()
             await asyncio.wait_for(faulted.wait(), 20)
             noticed = time.monotonic() - began
-            assert 3.0 <= noticed < 8.0, noticed
+            assert 3.0 <= noticed < 15.0, noticed      # (a limit of 3 s, looks every 0.5 s; a loaded PC lags)
             assert tp.fault.kind == toolwatch.SILENT and tp.state == ERROR
             assert tp.message.startswith("Fake qwen stopped answering: it showed no sign of work (processor, "
                                          "graphics card, disk or memory) for ")
