@@ -534,11 +534,11 @@ class JobQueue:
             self._finish(job, CANCELLED, "Cancelled.")
             return
         batch = job.stage in adapter.batch_stages
-        job.status = RUNNING
-        if adapter.uses_gpu:
+        if adapter.uses_gpu:        # (read while the job still starts: once it runs, its props are at work)
             shared = await asyncio.to_thread(card_shared_words)
             for prop_id in job.prop_ids if shared else ():
                 job.warn(prop_id, shared)
+        job.status = RUNNING
         after = False
         over = None if batch else await self._ahead(job, adapter)
         self.procman.set_busy(tool_id, True)
