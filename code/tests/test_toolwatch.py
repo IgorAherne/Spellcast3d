@@ -247,7 +247,7 @@ def test_a_slow_read_through_memory_mapping_is_a_sign_of_life(tmp_path: Path,
 # its memory manager's warnings, then five lines (the cause, the function, the call, the file, the fatal line) and
 # faulthandler's stacks. The folders are a build machine's and an artist's.
 ENGINE_ABORT = [
-    "==== 2026-12-09 01:00:00 starting Qwen-Image 2.1 on port 7776 ====",
+    "==== 2026-01-01 10:00:00 starting Qwen-Image 2.1 on port 7776 ====",
     "[sd.cpp ERROR] ggml_cuda - cudaMalloc failed: out of memory",
     "[sd.cpp INFO] sampling step 3/8",
     "[sd.cpp WARNING] model_manager.cpp:2204 - model manager cannot make enough memory available on CUDA0: need "
