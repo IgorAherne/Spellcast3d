@@ -45,6 +45,38 @@ def test_what_counts_as_a_sign_of_life() -> None:
     assert not lively(before, {1: before[1]}, 5.0)                                            # one ended
 
 
+def card_counter_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake tools use no graphics card: the watch of a tool "on the card" is told its counter was seen to move
+    (else it never counts for them: Silence.needs_card)."""
+    real = toolwatch.Silence
+
+    def seen(needs_card: bool = False) -> toolwatch.Silence:
+        clock = real(needs_card)
+        clock.card_seen = True
+        return clock
+
+    monkeypatch.setattr(toolwatch, "Silence", seen)
+
+
+def test_a_tool_on_the_card_is_watched_only_once_its_work_there_was_seen() -> None:
+    """Where the counter of the card's work never moves for a tool (blind to it), its silence never counts; once it
+    moved, the clock runs as for any tool, for the life of the clock."""
+    idle = {7: Signs(cpu=1.0, io=0, gpu=0)}
+    blind = Silence(needs_card=True)
+    for now in range(0, 300, 5):
+        assert blind.look(True, idle, float(now)) == 0.0
+    seen = Silence(needs_card=True)
+    seen.look(True, idle, 0.0)
+    assert seen.look(True, {7: Signs(cpu=1.0, io=0, gpu=10)}, 5.0) == 0.0 and seen.card_seen
+    assert seen.look(True, {7: Signs(cpu=1.0, io=0, gpu=10)}, 100.0) == 95.0
+    assert seen.look(False, None, 105.0) == 0.0 and seen.card_seen          # kept when nothing is owed
+    seen.look(True, idle, 110.0)
+    assert seen.look(True, idle, 210.0) == 100.0
+    plain = Silence()                                   # a tool off the card needs no such proof
+    plain.look(True, idle, 0.0)
+    assert plain.look(True, idle, 100.0) == 100.0
+
+
 def test_the_silence_clock_runs_only_while_an_answer_is_owed() -> None:
     signs = {7: Signs(cpu=1.0, io=0, gpu=0)}
     clock = Silence()
@@ -147,7 +179,7 @@ def test_a_slow_read_through_memory_mapping_is_a_sign_of_life(tmp_path: Path,
         pids = lambda: [reader.pid, *descendants(reader.pid)]      # noqa: E731
         first = toolwatch.signs(pids())
         done, said = threading.Event(), []
-        watch = threading.Thread(target=toolwatch.guard, args=(pids, done, said.append, "reader"))
+        watch = threading.Thread(target=toolwatch.guard, args=(pids, done, said.append, toolwatch.Silence(), "reader"))
         watch.start()
         time.sleep(5.0)
         last = toolwatch.signs(pids())
@@ -176,12 +208,13 @@ def test_a_worker_that_owes_an_answer_and_does_nothing_is_reported_once(monkeypa
         time.sleep(0.5)
         done, said = threading.Event(), []
         watch = threading.Thread(target=toolwatch.guard, args=(
-            lambda: [sleeper.pid, *descendants(sleeper.pid)], done, said.append, "sleeper"))
+            lambda: [sleeper.pid, *descendants(sleeper.pid)], done, said.append, toolwatch.Silence(), "sleeper"))
         watch.start()
         watch.join(15)
         assert not watch.is_alive() and len(said) == 1 and said[0] >= 2.0
         done.set()
-        quiet = threading.Thread(target=toolwatch.guard, args=(lambda: [sleeper.pid], done, said.append, "sleeper"))
+        quiet = threading.Thread(target=toolwatch.guard,
+                                 args=(lambda: [sleeper.pid], done, said.append, toolwatch.Silence(), "sleeper"))
         quiet.start()
         quiet.join(5)
         assert not quiet.is_alive() and len(said) == 1
@@ -255,6 +288,7 @@ def test_a_tool_that_owes_an_answer_and_does_nothing_is_stopped(tmp_path: Path,
     """The picture request stays unanswered while the process idles (its HTTP thread would answer): after the
     silence limit the tool is a fault, killed. One that is merely idle - nothing asked - is left alone."""
     monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 3.0)
+    card_counter_seen(monkeypatch)
     monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
     monkeypatch.setattr(toolwatch, "ASKED_WINDOW", 1.0)
 

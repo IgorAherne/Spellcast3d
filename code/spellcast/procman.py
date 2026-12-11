@@ -1009,7 +1009,7 @@ class ProcessManager:
     async def _monitor(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
         """Turn an unexpected exit into the error state, with the last log lines, and watch the process for silence
         while it owes the hub an answer (toolwatch.py)."""
-        silence = toolwatch.Silence()
+        silence = toolwatch.Silence(needs_card=tp.adapter.uses_gpu)
         next_look = time.monotonic()
         while tp.proc is proc:
             code = proc.poll()
@@ -1040,7 +1040,7 @@ class ProcessManager:
         toolwatch.trace(tp.tool_id, silent, silence)
         if silent >= toolwatch.SILENCE_LIMIT and tp.proc is proc:
             log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
-            self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT, tp.last_words()),
+            self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT),
                         f"{tp.name} stopped answering: it showed no sign of work (processor, graphics card, disk or "
                         f"memory) for {silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
 

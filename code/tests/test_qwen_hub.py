@@ -34,6 +34,7 @@ from spellcast.projects import (DEFAULT_STAGE_SETTINGS, IMAGES_NUMBERS, MAX_REFE
                                 _is_empty)
 from spellcast.server import config_changed, create_app
 from test_core import FAKE_TOOL, JPG, PNG, WEBP, FakeAdapter, _poll, make_settings
+from test_toolwatch import card_counter_seen
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Spellcast3D is Windows-only")
 
@@ -652,6 +653,7 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     # The fake answers each poll on a thread of its own (~7 page faults a poll, the real launchers' servers < 1 a
     # second): its polled progress must not count as work here
     monkeypatch.setattr(toolwatch, "FAULT_FLOOR", 50.0)
+    card_counter_seen(monkeypatch)
     app, client, _ = api
     pid = _prop(client)
     words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["silent"]}
@@ -662,6 +664,23 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
     assert ("Qwen-Image 2.1 stopped answering: it showed no sign of work (processor, graphics card, disk or memory) "
             "for ") in lines
+
+    # A refusal it recovered from ("out of memory" in its log), then silence: tried once more all the same
+    pid = _prop(client, name="Crate")
+    job, said = _run_seen(client, pid, prompt="a crate FAKE_REFUSAL FAKE_FREEZE_ONCE")
+    assert job["status"] == "done" and job["warnings"] == {pid: jobs.RETRIED.format(**words)}, job
+
+
+def test_an_old_out_of_memory_line_does_not_stop_the_second_try(api: Any) -> None:
+    """The engine's log holds "out of memory" lines of a refusal it recovered from; then it dies with its fatal line.
+    A fault is tried once more whatever the log says; only the words after a second one follow it."""
+    app, client, _ = api
+    pid = _prop(client)
+    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["crashed"]}
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_REFUSAL FAKE_FATAL_ONCE")
+    assert job["status"] == "done" and job["warnings"] == {pid: jobs.RETRIED.format(**words)}, job
+    job, said = _run_seen(client, pid, prompt="a lamp FAKE_REFUSAL FAKE_FATAL")
+    assert job["status"] == "error" and job["errors"][pid] == jobs.TWICE_MEMORY.format(**words), job
 
 
 def test_what_qwen_says_about_its_pictures_reaches_the_page(api: Any) -> None:

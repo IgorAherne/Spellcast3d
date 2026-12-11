@@ -58,7 +58,8 @@ N of M pictures."). GET /spellcast/progress follows it; GET /fake/qwen lists tho
 CUDA error and faulthandler's "Fatal Python error: Aborted", then leaves the request unanswered while the process stays
 --linger seconds (a driver tearing down a faulted context); "FAKE_FREEZE" leaves it unanswered for good while the
 process idles and its progress still answers (a GPU thread waiting on a card that stopped answering); "FAKE_FATAL_ONCE"
-and "FAKE_FREEZE_ONCE" do so only the first time for a prop.
+and "FAKE_FREEZE_ONCE" do so only the first time for a prop. "FAKE_REFUSAL" first prints the engine's "out of memory"
+error lines of a refusal it recovers from, and goes on.
 """
 
 from __future__ import annotations
@@ -568,6 +569,9 @@ def main() -> None:
         if "FAKE_CRASH" in prompt:
             print("ggml abort: CUDA error (fake)", flush=True)
             os._exit(3)         # as a CUDA error inside ggml ends the real one: no answer, the connection drops
+        if "FAKE_REFUSAL" in prompt:       # a refusal the engine recovers from, as under a strict memory policy
+            print("[sd.cpp ERROR] ggml_cuda - cudaMalloc failed: out of memory", flush=True)
+            print("[sd.cpp ERROR] ggml_cuda - failed during workspace capacity check", flush=True)
         if faults_now("FAKE_FATAL", prompt, out_dir):
             # A CUDA error with faulthandler on: the fatal line, then the process stays while the driver tears its
             # context down (--linger), the request unanswered

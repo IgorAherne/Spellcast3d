@@ -118,6 +118,7 @@ class DetailWorker(omnitexture.Worker):
     venv = paths.PIXAL3D
     script = "detail_worker.py"
     does = "makes the painted views larger"
+    uses_gpu = True
 
 
 class _Ahead:

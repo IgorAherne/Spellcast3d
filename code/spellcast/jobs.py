@@ -85,6 +85,9 @@ RETRIED = ("{name} {what} while making this prop, so it was started again and th
            "this happens often, the common causes are " + CAUSES + ".")
 TWICE = ("{name} {what} twice while making this prop. The common causes are " + CAUSES
          + ". Check them, then make it again.")
+TWICE_MEMORY = ("{name} {what} twice while making this prop, its last words saying it ran out of memory. Close other "
+                "programs that use the graphics card or the computer's memory, or ask for less (a smaller size, fewer "
+                "variations), then make it again.")
 # A tool that stopped this many times in a job without making anything in between is not started again in it: a prop
 # that faults it twice still lets the props after it have a fresh start, a card that faults at every prop ends the job.
 MAX_STOPS = 3
@@ -842,7 +845,7 @@ class JobQueue:
         if stop.blame in job.props and fault is not None and stop.blame not in tried:
             retry = tried[stop.blame] = fault
         elif stop.blame in job.props:
-            self._prop_failed(job, stop.blame, fault_words(TWICE, adapter, fault) if fault is not None else
+            self._prop_failed(job, stop.blame, self._twice(adapter, fault) if fault is not None else
                               f"{name} stopped while working on this prop. Check its log (Settings > Debugging), "
                               f"then make this prop again.")
         left = [item for item in items if job.props[item.prop_id]["state"] not in ENDED]
@@ -1099,7 +1102,7 @@ class JobQueue:
                             adapter.display_name, prop_id, fault.kind)
                 return fault                # not ended: the job runner sends it again
             if not job.cancel_requested:
-                job.errors[prop_id] = (fault_words(TWICE, adapter, fault) if fault is not None else
+                job.errors[prop_id] = (self._twice(adapter, fault) if fault is not None else
                                        str(e) if isinstance(e, (StageError, ProjectError)) else
                                        self._friendly(adapter, tp, e))
         finally:
@@ -1141,9 +1144,10 @@ class JobQueue:
     async def _fault_of(self, job: Job, tp: ToolProcess, proc: Any, error: Exception,
                         released: asyncio.Event | None) -> toolwatch.Fault | None:
         """The fault of the prop's process (`proc`) that `error` came from, or None: the job was cancelled, the prop
-        had let go of the tool, the process lives on and nothing says it crashed (a timeout, an error answer), or it
-        died for want of memory (no card fault: its words stand, and the prop is not tried again). A connection that
-        dropped comes a moment before the process manager's word: it is waited for a little."""
+        had let go of the tool, or the process lives on and nothing says it crashed (a timeout, an error answer). Every
+        fault is tried once more, whatever the tool's log says: a run's log holds lines it recovered from, long before
+        anything went wrong, and only the words after a second failure follow it (_twice). A connection that dropped
+        comes a moment before the process manager's word: it is waited for a little."""
         if job.cancel_requested or proc is None or (released is not None and released.is_set()):
             return None
         crash = isinstance(error, ToolNeedsRestart) and error.crash
@@ -1152,8 +1156,12 @@ class JobQueue:
         deadline = asyncio.get_running_loop().time() + FAULT_WORD_WAIT
         while tp.proc is proc and tp.fault is None and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.1)
-        fault = tp.fault if tp.proc is proc and tp.fault is not None else toolwatch.Fault(toolwatch.CRASHED)
-        return None if fault.out_of_memory() else fault
+        return tp.fault if tp.proc is proc and tp.fault is not None else toolwatch.Fault(toolwatch.CRASHED)
+
+    @staticmethod
+    def _twice(adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
+        """A prop's words after its second fault: the common causes, or memory where the crash's last words say so."""
+        return fault_words(TWICE_MEMORY if fault.out_of_memory() else TWICE, adapter, fault)
 
     async def _unwrap(self, job: Job, src: Path, dst: Path, uv_leniency: float,
                       prop_id: str | None = None) -> dict[str, Any]:

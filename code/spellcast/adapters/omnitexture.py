@@ -307,6 +307,7 @@ class Worker:
     venv = paths.IMESH                  # the launchers' program `script`, run in this venv
     script = "omnitexture_worker.py"
     does = "paints the texture"         # "the program that ...", in the words an error gives the artist
+    uses_gpu = False                    # (the watch's proof of its work on the card: toolwatch.Silence)
 
     def __init__(self) -> None:
         argv = [str(paths.venv_python(self.venv)), str(paths.LAUNCHERS / self.script)]
@@ -318,6 +319,7 @@ class Worker:
             raise StageError(f"Spellcast3D could not start the program that {self.does} ({e}). Run "
                              f"tools/{paths.UPDATER}, or download Spellcast3D again.") from e
         self._one = threading.Lock()            # a command and its answer: never two threads' at once
+        self.clock = toolwatch.Silence(needs_card=self.uses_gpu)       # its silence watch, for its life (_call)
 
     def call(self, request: dict[str, Any]) -> dict[str, Any]:
         with self._one:
@@ -333,7 +335,7 @@ class Worker:
         pid = self.proc.pid
         threading.Thread(target=toolwatch.guard, name=f"{self.script}-watch", daemon=True,
                          args=(lambda: [pid, *procman.descendants(pid)], answered,
-                               lambda seconds: (silent.append(seconds), self.stop()), self.script)).start()
+                               lambda seconds: (silent.append(seconds), self.stop()), self.clock, self.script)).start()
         try:
             self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             self.proc.stdin.flush()

@@ -17,7 +17,9 @@ leaves its GPU thread waiting for good while its HTTP thread still answers the h
   the hub gives commands on its stdin (adapters/omnitexture.py Worker: Omni-Texture's, the detail pass) owes one
   while a command is out (guard).
 
-The silence watch runs on Windows only (SUPPORTED): there each process's time on the graphics card can be read. Linux
+The silence watch runs on Windows only (SUPPORTED): there each process's time on the graphics card can be read. For
+a tool that uses the card the clock runs only once that time was seen to grow for its processes (Silence.needs_card):
+a counter blind to its work never gets it stopped. Linux
 has no such counter here, and CUDA may spin a core while it waits on a dead card, so processor time proves nothing
 there; the tools' own timeouts stand. A tool that runs slowly because other programs took the graphics card's memory
 (its weights then cross the PCIe bus: the card at a few per cent, the processor near idle) still uses the card every
@@ -57,10 +59,11 @@ CRASHED, SILENT = "crashed", "silent"
 @dataclass(frozen=True)
 class Fault:
     kind: str               # CRASHED | SILENT
-    detail: str = ""        # the tool's last words, for its log and status
+    detail: str = ""        # a crash's last words, from its log (a silence has none: its log tells nothing of it)
 
     def out_of_memory(self) -> bool:
-        """Whether the tool's last words say it ran out of memory: then it is no card fault, and its words stand."""
+        """Whether a crash's last words say it ran out of memory (words for the artist only: the run's log may hold
+        such a line it recovered from, long before it crashed)."""
         return bool(_OUT_OF_MEMORY.search(self.detail))
 
 
@@ -223,12 +226,18 @@ def lively(before: Mapping[int, Signs], after: Mapping[int, Signs], seconds: flo
 
 class Silence:
     """How long one process tree has owed an answer without a sign of life, from the looks it is given. `done`: what
-    it did between the last two looks (None after the first), for the log."""
+    it did between the last two looks (None after the first), for the log.
 
-    def __init__(self) -> None:
+    `needs_card`: a tool that uses the graphics card; for it the clock runs only once its time there has been SEEN
+    to grow (`card_seen`, kept for the life of the clock): where Windows' counter does not see a tool's work on the
+    card, a phase that works there alone would look silent, so such a tool is never taken for dead."""
+
+    def __init__(self, needs_card: bool = False) -> None:
         self._last: tuple[float, Mapping[int, Signs]] | None = None
         self._since: float | None = None
         self.done: Signs | None = None
+        self.needs_card = needs_card
+        self.card_seen = False
 
     def look(self, owed: bool, found: Mapping[int, Signs] | None, now: float) -> float:
         """One more look (`found`: signs(); None, or nothing owed: the clock starts again) -> seconds of silence."""
@@ -238,7 +247,9 @@ class Silence:
             return 0.0
         if self._last is not None:
             self.done = work(self._last[1], found)
-        if self._last is None or lively(self._last[1], found, now - self._last[0]):
+            self.card_seen = self.card_seen or self.done.gpu > 0
+        unproven = self.needs_card and not self.card_seen
+        if self._last is None or unproven or lively(self._last[1], found, now - self._last[0]):
             self._since = now
         self._last = (now, found)
         return now - (self._since if self._since is not None else now)
@@ -253,13 +264,13 @@ def trace(name: str, seconds: float, clock: Silence) -> None:
 
 
 def guard(tree: Callable[[], Collection[int]], done: threading.Event, silent: Callable[[float], None],
-          name: str = "") -> None:
+          clock: Silence, name: str = "") -> None:
     """Watch a process tree that owes an answer until `done` is set (a thread's target): `silent(seconds)`, once,
-    when it showed no sign of life for SILENCE_LIMIT seconds. `tree`: its processes now. Nothing where SUPPORTED is
-    not."""
+    when it showed no sign of life for SILENCE_LIMIT seconds. `tree`: its processes now; `clock`: the process's own
+    for its life (it keeps whether its work on the card was seen). Nothing where SUPPORTED is not."""
     if not SUPPORTED:
         return
-    clock = Silence()
+    clock.look(False, None, time.monotonic())       # (counted from this answer's start)
     while not done.wait(SAMPLE_INTERVAL):
         seconds = clock.look(True, signs(tree()), time.monotonic())
         trace(name, seconds, clock)
