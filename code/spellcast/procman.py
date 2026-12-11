@@ -58,7 +58,7 @@ from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Callable, Collection, 
 
 import httpx
 
-from . import lifeline, paths, toolwatch
+from . import lifeline, paths, toolwatch, winproc
 from .adapters.base import StageError, ToolAdapter
 from .install import progress as install_progress
 from .install import state as install_state
@@ -132,6 +132,10 @@ _PROCESS_SUSPEND_RESUME = 0x0800
 if os.name == "nt":
     from ctypes import wintypes
 
+    from .winproc import IoCounters
+    from .winproc import k32 as _k32
+    from .winproc import ntdll as _ntdll
+
     class _BasicLimitInformation(ctypes.Structure):
         _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
                     ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -143,51 +147,13 @@ if os.name == "nt":
                     ("PriorityClass", wintypes.DWORD),
                     ("SchedulingClass", wintypes.DWORD)]
 
-    class _IoCounters(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_uint64) for name in (
-            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
     class _ExtendedLimitInformation(ctypes.Structure):
         _fields_ = [("BasicLimitInformation", _BasicLimitInformation),
-                    ("IoInfo", _IoCounters),
+                    ("IoInfo", IoCounters),
                     ("ProcessMemoryLimit", ctypes.c_size_t),
                     ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t),
                     ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-    # Own WinDLL instances, so these argtypes never affect ctypes.windll users elsewhere.
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    _k32.CreateJobObjectW.restype = wintypes.HANDLE
-    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    _k32.SetInformationJobObject.restype = wintypes.BOOL
-    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _k32.AssignProcessToJobObject.restype = wintypes.BOOL
-    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _k32.OpenProcess.restype = wintypes.HANDLE
-    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _k32.CloseHandle.restype = wintypes.BOOL
-    _k32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
-    _k32.GetConsoleProcessList.restype = wintypes.DWORD
-    _k32.SetErrorMode.argtypes = [wintypes.UINT]
-    _k32.SetErrorMode.restype = wintypes.UINT
-
-    class _ProcessEntry(ctypes.Structure):
-        """PROCESSENTRY32W."""
-        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
-                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
-                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
-                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
-                    ("szExeFile", ctypes.c_wchar * 260)]
-
-    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
-    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
-    _ntdll = ctypes.WinDLL("ntdll")
-    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    _ntdll.NtResumeProcess.restype = ctypes.c_long
 
 # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX: Windows reports a hard error to the process
 # instead of drawing a dialog for it. A process inherits the mode from the one that starts it.
@@ -270,18 +236,9 @@ def _children() -> dict[int, list[int]]:
     """{parent pid: its children's pids} of every process: /proc on Linux, a process snapshot on Windows."""
     children: dict[int, list[int]] = {}
     if os.name == "nt":
-        snapshot = _k32.CreateToolhelp32Snapshot(0x2, 0)        # TH32CS_SNAPPROCESS
-        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
-            return children
-        try:
-            entry = _ProcessEntry(dwSize=ctypes.sizeof(_ProcessEntry))
-            more = _k32.Process32FirstW(snapshot, ctypes.byref(entry))
-            while more:
-                if entry.th32ProcessID != entry.th32ParentProcessID:
-                    children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
-                more = _k32.Process32NextW(snapshot, ctypes.byref(entry))
-        finally:
-            _k32.CloseHandle(snapshot)
+        for pid, parent in winproc.processes():
+            if pid != parent:
+                children.setdefault(parent, []).append(pid)
         return children
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():

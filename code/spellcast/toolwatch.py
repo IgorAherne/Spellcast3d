@@ -29,7 +29,6 @@ second, so it is never taken for dead.
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import re
@@ -40,7 +39,7 @@ from typing import Any, Callable, Collection, Mapping
 
 import httpx
 
-from . import vram
+from . import vram, winproc
 
 log = logging.getLogger(__name__)
 
@@ -151,48 +150,9 @@ class Signs:
     faults: int = 0
 
 
-if SUPPORTED:
-    from ctypes import wintypes
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_uint64) for name in (
-            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _k32.OpenProcess.restype = wintypes.HANDLE
-    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    _k32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(_IoCounters)]
-
-    class _MemoryCounters(ctypes.Structure):
-        """PROCESS_MEMORY_COUNTERS."""
-        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(name, ctypes.c_size_t) for name in (
-            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
-            "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
-
-    _k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MemoryCounters), wintypes.DWORD]
-    _QUERY_LIMITED_INFORMATION, _VM_READ = 0x1000, 0x0010
-
-
 def _process_signs(pid: int, gpu: int) -> Signs | None:
-    handle = _k32.OpenProcess(_QUERY_LIMITED_INFORMATION | _VM_READ, False, pid)
-    if not handle:
-        return None                 # gone meanwhile
-    try:
-        times = [wintypes.FILETIME() for _ in range(4)]
-        io = _IoCounters()
-        memory = _MemoryCounters(cb=ctypes.sizeof(_MemoryCounters))
-        if (not _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
-                or not _k32.GetProcessIoCounters(handle, ctypes.byref(io))
-                or not _k32.K32GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb)):
-            return None
-        kernel, user = ((t.dwHighDateTime << 32 | t.dwLowDateTime) for t in times[2:])
-        return Signs(cpu=(kernel + user) / 1e7, io=io.ReadOperationCount + io.WriteOperationCount, gpu=gpu,
-                     faults=memory.PageFaultCount)
-    finally:
-        _k32.CloseHandle(handle)
+    found = winproc.figures(pid)
+    return None if found is None else Signs(cpu=found[0], io=found[1], gpu=gpu, faults=found[2])
 
 
 def signs(pids: Collection[int]) -> dict[int, Signs] | None:
