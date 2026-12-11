@@ -3923,6 +3923,55 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
 
 
 @test
+def a_kept_surface_is_closed_wherever_the_given_shapes_sign_is_wrong_away_from_it() -> None:
+    """unseen.kept where the given shape's inside/outside test is wrong at grid points away from its surface - as a
+    hub model's columns through its holes make it: a line of them from its back surface deep into it, and one from
+    its back surface out to the grid's edge. One closed surface all the same, on the given shape at the back, and
+    nothing drawn beyond the band around the two surfaces (it used to grow the band along such a line: into the
+    shape, where a long one left it open after its rounds, and to the grid's edge, where it gave up)."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import unseen
+
+    resolution, voxel = 32, 1.0 / 32
+    smooth, smooth_faces, _ = lumpy_ball(0.36, 0.0, 12)
+    lumpy, lumpy_faces, _ = lumpy_ball(0.36, 0.06, 24)
+    grid = unseen.Grid.around((smooth, lumpy), resolution)
+    signed, soft = unseen.Surface.signed, unseen.SOFT_VOXELS
+    # a line of grid points along Z at odd X and Y (no cell of the band's search has its corner there), from just
+    # inside the back surface to past the middle, or from just outside it to the grid's edge
+    column = [1 - o for o in grid.origin[:2]]                              # x = y = one cell
+    back = round(-0.345 / voxel) - grid.origin[2]
+    lines = {"into the shape": range(back, round(0.2 / voxel) - grid.origin[2]), "out to the grid's edge": range(0, back)}
+
+    def wrong_along(line: range) -> Any:
+        def given_signed(self: Any, points: Any) -> tuple:
+            distance, nearest = signed(self, points)
+            if len(self.faces) == len(smooth_faces):                    # the given shape's
+                on = (points[:, 0] == column[0]) & (points[:, 1] == column[1]) & \
+                     (points[:, 2] >= line.start) & (points[:, 2] < line.stop)
+                distance = torch.where(on, -distance, distance)
+            return distance, nearest
+        return given_signed
+
+    unseen.SOFT_VOXELS = 2.0
+    try:
+        for name, line in lines.items():
+            unseen.Surface.signed = wrong_along(line)
+            vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+            length = np.linalg.norm(vertices, axis=1)
+            assert closed(faces), name
+            # every point within the band's reach of a surface (the line's stub there included), none along the rest
+            assert ((length > 0.36 - 0.06 - 6 * voxel) & (length < 0.36 + 0.06 + 6 * voxel)).all(), \
+                (name, float(length.min()), float(length.max()))
+            behind = vertices[:, 2] < -0.6 * length                     # the back, away from the stub
+            stub = np.hypot(vertices[:, 0] - 1.0 * voxel, vertices[:, 1] - 1.0 * voxel) < 3 * voxel
+            assert np.abs(length[behind & ~stub] - 0.36).max() < 0.3 * voxel, name
+    finally:
+        unseen.Surface.signed, unseen.SOFT_VOXELS = signed, soft
+
+
+@test
 def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_surface_and_only_then() -> None:
     """PropRequest.refine_keep_unseen, for Hi3D and Direct3D-V3, read from the front and from the back: hand_over
     hands unseen.kept the given shape and the refiner's mesh in the picture's frame (both turned half round where it
