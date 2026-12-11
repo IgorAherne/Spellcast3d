@@ -106,7 +106,7 @@ def clone_pinned_line(git: str, repo: Path, sub: str, config: tuple[str, ...] = 
     gitdir = repo / asked.stdout.decode("utf-8", "surrogateescape").strip()
     if gitdir.exists():
         return None
-    branch = _git(git, repo, "config", "-f", ".gitmodules", f"submodule.{name}.branch").stdout.decode().strip()
+    branch = _git(git, repo, "config", *_gitmodules(repo), f"submodule.{name}.branch").stdout.decode().strip()
     pinned = pinned_commit(git, repo, sub)
     if branch:
         line, source = f"its branch {branch}", ["--branch", branch]
@@ -148,12 +148,18 @@ def _said(done: subprocess.CompletedProcess[bytes]) -> str:
 
 def _submodule_name(git: str, repo: Path, sub: str) -> str | None:
     """The name .gitmodules gives the submodule at path `sub` of `repo` (git keeps its data under it)."""
-    listed = _git(git, repo, "config", "-z", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$")
+    listed = _git(git, repo, "config", "-z", *_gitmodules(repo), "--get-regexp", r"^submodule\..*\.path$")
     for record in listed.stdout.decode("utf-8", "surrogateescape").split("\0"):
         key, _, path = record.partition("\n")
         if path == sub:
             return key[len("submodule."):-len(".path")]
     return None
+
+
+def _gitmodules(repo: Path) -> list[str]:
+    """Where `git config` reads `repo`'s .gitmodules, as git does: the file, else the index's copy (a release's
+    sparse checkout leaves the file out of the folder)."""
+    return ["-f", ".gitmodules"] if (repo / ".gitmodules").is_file() else ["--blob", ":.gitmodules"]
 
 
 def _config_args(config: tuple[str, ...]) -> list[str]:

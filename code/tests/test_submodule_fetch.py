@@ -251,6 +251,9 @@ def test_the_update_scripts_step_clones_only_the_new_tool(tmp_path: Path, git: G
                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     fork = Fork(tmp_path, git)
     clone, pinned = _hub(tmp_path, git, fork, "spellcast3d")
+    # as a release copy: its sparse checkout leaves .gitmodules out of the folder (git reads the index's copy)
+    git(clone, "sparse-checkout", "set", "--no-cone", "/*", "!/.gitmodules")
+    assert not (clone / ".gitmodules").exists()
     monkeypatch.setattr(paths, "ROOT", clone)
     monkeypatch.setattr(main, "git_exe", lambda: GIT)
     monkeypatch.setattr(paths, "log_file", lambda name: tmp_path / "logs" / f"{name}.log")
