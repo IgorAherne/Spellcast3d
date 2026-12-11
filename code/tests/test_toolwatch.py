@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 import pytest
 
-from spellcast import toolwatch
+from spellcast import procman, toolwatch
 from spellcast.procman import ERROR, READY, ProcessManager, descendants
 from spellcast.toolwatch import ASKED, Signs, Silence, lively
 from test_core import FakeAdapter, make_settings, wait_state
@@ -211,8 +211,9 @@ def _picture(tmp_path: Path, prompt: str) -> dict[str, Any]:
 
 
 def test_a_fatal_line_is_a_crash_at_once_whatever_the_process_still_does(tmp_path: Path) -> None:
-    """faulthandler's line: the tool is in error within a second with its last words, its process tree is killed
-    though it would stay for half a minute, and the request waiting on it hears of it (faulted)."""
+    """faulthandler's line: the tool is in error at once with its last words and the request waiting on it hears of
+    it (faulted); its process tree is killed STACKS_WAIT later - its threads' stacks are in its log by then - though
+    it would stay for half a minute. A restart in the meantime waits for that kill."""
 
     async def main() -> None:
         pm, client = await _manager(tmp_path, _fake_qwen(tmp_path, "--linger", "30"))
@@ -228,9 +229,14 @@ def test_a_fatal_line_is_a_crash_at_once_whatever_the_process_still_does(tmp_pat
             assert tp.state == ERROR and tp.fault.kind == toolwatch.CRASHED
             assert "illegal memory access" in tp.fault.detail and "Fatal Python error: Aborted" in tp.fault.detail
             assert tp.message.startswith("Fake qwen stopped with an error (")
+            assert proc.poll() is None                  # (its stacks are still being written)
             while proc.poll() is None:
                 assert time.monotonic() - began < 10, "the process tree was not killed"
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.05)
+            killed = time.monotonic() - began
+            assert procman.STACKS_WAIT <= killed < procman.STACKS_WAIT + 3, killed
+            log = (tmp_path / "logs" / "qwen.log").read_text(encoding="utf-8")
+            assert log.index("Fatal Python error: Aborted") < log.index("Thread 0x00001234 (most recent call first):")
             with pytest.raises(httpx.HTTPError):
                 await request
             await pm.stop("qwen")                       # the job runner's restart: no "could not be stopped"

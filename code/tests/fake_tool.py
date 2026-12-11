@@ -574,7 +574,9 @@ def main() -> None:
             print("[sd.cpp ERROR] ggml - CUDA error: an illegal memory access was encountered", flush=True)
             print("Fatal Python error: Aborted", flush=True)
             print("", flush=True)
+            time.sleep(0.3)                             # (faulthandler walks the threads' stacks after its line)
             print("Thread 0x00001234 (most recent call first):", flush=True)
+            print('  File "fake_tool.py", line 1 in generate', flush=True)
             threading.Timer(args.linger, lambda: os._exit(3)).start()
             threading.Event().wait()
         if faults_now("FAKE_FREEZE", prompt, out_dir):

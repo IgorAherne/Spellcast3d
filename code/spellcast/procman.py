@@ -90,6 +90,9 @@ KILL_WAIT = 5.0
 # (a process that aborted on a CUDA error stayed for 64 s on an artist's PC). Waited for, so that the tool's next start
 # finds the card's memory free; after it, the next start goes ahead all the same.
 FAULT_EXIT_WAIT = 120.0
+# A tool that printed its fatal line is killed this long after it, so that faulthandler's stacks of its threads,
+# printed after that line, reach its log (it is dead for the hub at once).
+STACKS_WAIT = 1.0
 MAX_LOG_BYTES = 10 * 1024 * 1024
 PORT_SEARCH_SPAN = 100
 # Why no GPU tool starts while the installer measures the card for Pixal3D (install_wait, start).
@@ -1046,20 +1049,28 @@ class ProcessManager:
         lines: a CUDA error in the image engine is said in three before the fatal one.)"""
         words = tp.last_words(4)
         self._fault(tp, proc, toolwatch.Fault(toolwatch.CRASHED, words),
-                    f"{tp.name} stopped with an error" + (f" ({words})" if words else "") + f"; {RESTART_HOW}")
+                    f"{tp.name} stopped with an error" + (f" ({words})" if words else "") + f"; {RESTART_HOW}",
+                    kill_after=STACKS_WAIT)
 
-    def _fault(self, tp: ToolProcess, proc: subprocess.Popen[bytes], fault: toolwatch.Fault, message: str) -> None:
-        """The process ended without being asked to, or must be taken as ended: the error state with `message`,
-        whoever waits on it told (ToolProcess.faulted), and its process tree killed at once. Once per process; a
-        process that is being stopped or replaced is left as it is."""
+    def _fault(self, tp: ToolProcess, proc: subprocess.Popen[bytes], fault: toolwatch.Fault, message: str,
+               kill_after: float = 0.0) -> None:
+        """The process ended without being asked to, or must be taken as ended: the error state with `message` and
+        whoever waits on it told (ToolProcess.faulted) at once, its process tree killed `kill_after` seconds later.
+        Once per process; a process that is being stopped or replaced is left as it is."""
         if tp.proc is not proc or tp.fault is not None or tp.state in (STOPPING, STOPPED):
             return
         tp.fault = fault
         self._fail(tp, message)
         tp.faulted.set()
         if proc.poll() is None:
+            tp.kill_task = asyncio.create_task(self._kill_later(tp, proc, kill_after), name=f"kill-{tp.tool_id}")
+
+    @staticmethod
+    async def _kill_later(tp: ToolProcess, proc: subprocess.Popen[bytes], delay: float) -> None:
+        await asyncio.sleep(delay)
+        if proc.poll() is None:
             log.info("Killing the process tree of %s (pid %s)", tp.name, proc.pid)
-            tp.kill_task = asyncio.create_task(asyncio.to_thread(kill_tree, proc.pid), name=f"kill-{tp.tool_id}")
+            await asyncio.to_thread(kill_tree, proc.pid)
 
     def _fail(self, tp: ToolProcess, message: str) -> None:
         tp.state, tp.message = ERROR, message
@@ -1110,6 +1121,8 @@ class ProcessManager:
             except Exception as e:
                 log.debug("%s on_stop failed: %s", tp.tool_id, e)
         faulted = tp.fault is not None          # (its tree is being killed already: nothing to ask it)
+        if tp.kill_task is not None and not tp.kill_task.done():
+            await asyncio.shield(tp.kill_task)  # (its stacks into the log first)
         if not faulted and proc.poll() is None and ask_to_stop(proc, self.console):
             await _wait_exit(proc, BREAK_WAIT)
         if proc.poll() is None:
