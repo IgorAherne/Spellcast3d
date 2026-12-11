@@ -150,8 +150,10 @@ def test_a_tool_owes_an_answer_while_asked_and_a_while_after() -> None:
 
 
 class _Slow(BaseHTTPRequestHandler):
+    answer = threading.Event()          # the test lets it answer
+
     def do_GET(self) -> None:
-        time.sleep(0.6)
+        self.answer.wait(30)
         body = json.dumps({"ok": True}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -170,8 +172,11 @@ def test_the_hubs_transport_notes_its_requests_to_the_tools() -> None:
     async def main() -> None:
         async with httpx.AsyncClient(transport=toolwatch.AskedTransport(), trust_env=False) as client:
             request = asyncio.create_task(client.get(f"http://127.0.0.1:{port}/slow"))
-            await asyncio.sleep(0.3)
-            assert ASKED._open.get(port) == 1           # open while it is answered
+            deadline = time.monotonic() + 10
+            while ASKED._open.get(port) != 1:           # open while it is answered
+                assert time.monotonic() < deadline and not request.done()
+                await asyncio.sleep(0.01)
+            _Slow.answer.set()
             assert (await request).json() == {"ok": True}
             assert ASKED._open.get(port) == 0 and ASKED.owed(port)
             closed = port + 1 if port < 65535 else 1
