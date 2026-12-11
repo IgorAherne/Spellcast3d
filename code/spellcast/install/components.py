@@ -370,9 +370,9 @@ def checkout_submodule(ctx: Ctx, submodule: Path, marker: str, title: str, git_c
     ctx.step(f"Downloading the source of {title}", until=0.0)
     # Never --recursive: instant-meshes' nested nanogui/Eigen is not needed and breaks builds.
     # --depth 1: only the pinned commit, not the tool's whole history (60+ MB for Forge).
-    config = [arg for setting in git_config for arg in ("-c", setting)]
-    run_git(ctx, [git, *config, "-C", str(paths.ROOT), "submodule", "update", "--init", "--depth", "1", "--",
-                  rel.as_posix()], paths.ROOT, str(rel))
+    submodules.update_submodules(git, paths.ROOT, [rel.as_posix()],
+                                 lambda argv, cwd: run_git(ctx, argv, cwd, str(rel)), ctx.out.line, git_config,
+                                 ctx.dry_run)
     if not ctx.dry_run and not (submodule / marker).exists():
         raise InstallError(incomplete)
 
@@ -2026,7 +2026,7 @@ class Triflow(_RetopoTool):
             submodules.init_triflow(
                 git, lambda argv, cwd: run_git(ctx, argv, cwd, f"the source of {self.title}",
                                                downloads="submodule" in argv),
-                everything=ctx.dry_run)
+                dry_run=ctx.dry_run, say=ctx.out.line)
             if not ctx.dry_run:
                 self._check_untouched(ctx, git)
         missing = [] if ctx.dry_run else submodules.triflow_missing()

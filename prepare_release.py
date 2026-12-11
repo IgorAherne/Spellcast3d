@@ -1794,17 +1794,18 @@ def stage_committed(staging: Path, allow_unpushed: bool, system: str = "windows"
     print(f"Cloning the committed state of '{branch}' (depth 1) into {staging}")
     run_live([git_exe(), "clone", "--depth", "1", "--config", autocrlf, "--branch", branch,
               ROOT.as_uri(), staging], what="git clone")
-    print("Fetching the pinned submodule commits from their GitHub repos (depth 1)")
+    print("Fetching the pinned submodule commits from their GitHub repos (depth 1, each from its pinned line)")
     others = [path for path in pinned if path != TRIFLOW]
     if others:      # (no paths after "--" would mean all of them)
-        run_live([git_exe(), "-c", autocrlf, "-C", staging, "submodule", "update", "--init", "--depth",
-                  "1", "--", *others], what="git submodule update")
+        nested.update_submodules(git_exe(), staging, others,
+                                 lambda argv, cwd: run_live(argv, what="git submodule update"), print, (autocrlf,))
     for path in others:
         run([git_exe(), "-C", staging / path, "config", "core.autocrlf", AUTOCRLF[system]])
     if TRIFLOW in pinned:
         print("Fetching TriFlow and its nested submodules level by level (core.autocrlf=false, depth 1)")
-        run_live([git_exe(), "-c", "core.autocrlf=false", "-C", staging, "submodule", "update", "--init", "--depth",
-                  "1", "--", TRIFLOW], what="git submodule update (TriFlow)")
+        nested.update_submodules(git_exe(), staging, [TRIFLOW],
+                                 lambda argv, cwd: run_live(argv, what="git submodule update (TriFlow)"), print,
+                                 ("core.autocrlf=false",))
         nested.init_triflow(git_exe(), lambda argv, cwd: run_live(argv, what="git (TriFlow's nested submodules)"),
                             staging / TRIFLOW)
     run([git_exe(), "-C", staging, "remote", "set-url", "origin", origin])

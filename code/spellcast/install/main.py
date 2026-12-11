@@ -2,7 +2,7 @@
 
     tools\\python\\python.exe code\\install.py [--if-needed] [--only IDS] [--skip IDS]
         [--reinstall IDS] [--check] [--dry-run] [--force-pixal3d] [--yes] [--busy-check]
-        [--progress-file PATH] [--models-from DIR ...]
+        [--clone-new-submodules] [--progress-file PATH] [--models-from DIR ...]
 
 Components (IDS, comma-separated): hub, imesh, qwen, forge, pixal3d, lato2, triflow. They are installed
 in that order, each into code\\venvs\\<id>, and one failing does not stop the others.
@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Iterator, NamedTuple, NoReturn
 
 from .. import config, gpu, locks, paths
-from . import layout, models, preflight, progress, sdcpp, state, venvs
+from . import layout, models, preflight, progress, sdcpp, state, submodules, venvs
 from .components import (COMPONENTS, LOG_HINT, Component, Qwen, git_exe, install_profilers, missing_profilers,
                          pixal3d_calibration_work, profilers_pending, profilers_work)
 from .progress import Progress
@@ -124,6 +124,9 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--busy-check", action="store_true",
                    help="only report whether Spellcast3D or an installer is running (exit 3) or not (exit 0); "
                         "tools\\update.bat uses it")
+    p.add_argument("--clone-new-submodules", action="store_true",
+                   help="only clone each tool's git submodule that is not cloned yet from its pinned line (never "
+                        "its remote's default branch); tools\\update.bat runs it before 'git submodule update'")
     p.add_argument("--progress-file", type=_root_relative, default=None, metavar="PATH",
                    help="write the progress as JSON to PATH (relative to the Spellcast3D folder) for the hub, "
                         "which runs the installer this way while it is open: the open hub does not stop it, and "
@@ -189,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     if args.busy_check:
         return EXIT_BUSY if any(locked(f) for f in (INSTALL_LOCK, HUB_LOCK)) else EXIT_OK
+    if args.clone_new_submodules:
+        return _clone_new_submodules()
     models.EXTRA_SOURCES[:] = args.models_from
     base_python = Path(getattr(sys, "_base_executable", sys.executable))
     background = args.progress_file is not None and not args.dry_run and not args.check
@@ -276,6 +281,24 @@ def _tidy(out: Output) -> None:
                  f"The license text is in code\\LICENSE.")
     if problem:
         out.log_only(f"Tidying the Spellcast3D folder: {problem}")
+
+
+def _clone_new_submodules() -> int:
+    """--clone-new-submodules: what tools/update.bat and update.sh run before their `git submodule update`, which
+    then checks every tool out at its pinned commit as before (and clones whatever is left here itself)."""
+    git = git_exe()
+    if git is None or not (paths.ROOT / ".git").exists():
+        return EXIT_OK
+    out = Output()
+    with contextlib.suppress(OSError):          # the console still has its lines
+        out.open_log(paths.log_file("install"), "Spellcast3D installer --clone-new-submodules")
+    for path in submodules.submodule_paths(git, paths.ROOT):
+        # checked out with the scripts' own settings: TriFlow's files exactly as committed (core.autocrlf=false)
+        config = ("core.autocrlf=false",) if paths.ROOT / path == paths.TRIFLOW_DIR else ()
+        said = submodules.clone_pinned_line(git, paths.ROOT, path, config)
+        if said:
+            out.line(said)
+    return EXIT_OK
 
 
 def locked(lock_file: Path) -> bool:
