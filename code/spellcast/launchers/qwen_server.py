@@ -77,8 +77,10 @@ Everything else only makes it faster without changing the recipe:
   the same prompt comes again with another seed;
 - weight placement (choose_placement, PLACEMENTS): the weights live in RAM as the model files' mapping, within a
   budget of what the card has free for this process less spellcast/vram.py's MARGIN_MB, the driver's count, handed to
-  sd.cpp as a number (params_backend *=cpu, max_vram in GiB, plus mmap), and fitted to the card again before each
-  request (QwenEngine.fit_card: other programs come and go while this runs). sd.cpp copies each model's weights to the card for the phase that
+  sd.cpp as a number (params_backend *=cpu, max_vram in GiB, plus mmap), within what Windows can still commit with
+  the page-locked weights (commit_plan), and fitted to the card again before each request (QwenEngine.fit_card:
+  other programs come and go while this runs); what changes a picture is made for the card's class instead
+  (picture_budget). sd.cpp copies each model's weights to the card for the phase that
   uses it and frees them after it (seen in its log: "staged compute params" / "released compute params"): the text
   encoder for the prompt (skipped when the conditioning cache has it), the diffusion model once per request (1-2 s
   from the mapping), the VAE for the decode. The model files are read ahead in the background while the engine
