@@ -1171,9 +1171,9 @@ class Pixal3D(Component):
     of its own). Its packages (HI3D_PACKAGES) are part of Pixal3D's install and its code is the code/hi3d submodule,
     best effort: without them Pixal3D works on. Its AI models (11.4 GB) are a download of their own, which the hub
     starts once the installer is through (spellcast/model_downloads.py "hi3d"): nobody waits for them before the first
-    3D model. Direct3D-V3's code, 3D-Refine's second refiner, is the code/direct3d submodule, checked out with it as
+    3D model. Direct3D-V3's code, 3D-Refine's default refiner, is the code/direct3d submodule, checked out with it as
     Hi3D's is (a few MB of Python that runs in Pixal3D's venv with Pixal3D's packages); its AI models are downloaded at
-    the artist's first pick of it (model_downloads.py "direct3d")."""
+    the artist's first pick of it or refinement with it (model_downloads.py "direct3d")."""
     id = paths.PIXAL3D
     title = "Pixal3D"
     about = ("Image to 3D model (needs a GTX 1060 or newer; fastest on RTX 30xx and newer). Downloads about 33 GB, of "

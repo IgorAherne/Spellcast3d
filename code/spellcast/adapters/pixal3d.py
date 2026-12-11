@@ -92,23 +92,24 @@ HI3D_MISSING = ("Hi3D’s AI models are not on this PC yet, so this prop could n
                 "3D stage, press “Download” (or wait for the download to finish), or pick Pixal3D.")
 OUT_OF_VIDEO_MEMORY = "This prop needs more video memory than the card has free."
 CLOSE_GPU_PROGRAMS = "Close other programs that use the graphics card"
-# A 3D job's parameter "refine" (true): Hi3D goes over each prop's 3D model in the prop's own passes
+# A 3D job's parameter "refine" (true): the job's refiner (below) goes over each prop's 3D model at the prop's own grid
 # (projects.refine_passes: at the grid the model was made at unless the artist picked others), and the model is then of
-# the last pass's grid. Hi3D reads the shape by the Front picture the artist gave (projects.front_given), else by the
-# prop's own - and a model refined once more by a picture of its back, where the prop has one (back_picture), then by
-# its front again (projects.refine_side). The texture is painted by the picture that lies over the model - the prop's
-# own, or for the artist's own model one Pixal3D draws of it (refine_imported), which is refined only with a Front
-# picture given.
+# the last pass's grid. The refiner reads the shape by the Front picture the artist gave (projects.front_given), else
+# by the prop's own - and a model refined once more by a picture of its back, where the prop has one (back_picture),
+# then by its front again (projects.refine_side). The texture is painted by the picture that lies over the model - the
+# prop's own, or for the artist's own model one Pixal3D draws of it (refine_imported), which is refined only with a
+# Front picture given.
 REFINE_NO_MODEL = "This prop has no 3D model to refine yet: make it in 3D first."
 REFINE_NO_FRONT = ("This 3D model is your own, made from no picture: give it a Front picture in 3D-Refine's panel "
-                   "first. Hi3D refines its shape by that picture.")
+                   "first. Its shape is refined by that picture.")
 REFINE_OLDER_PICTURE = ("This prop's 3D model was made from another picture than the prop has now. Make it again in 3D "
                         "first, then refine it.")
 REFINE_NEEDS_HI3D = ("Hi3D’s AI models are not on this PC yet, so this 3D model could not be refined. Refine it once "
                      "their download is through (3D-Refine shows how far it is).")
-# A 3D-Refine job's parameter "refiner": "direct3d" refines with Direct3D-V3 instead of Hi3D (projects.REFINERS), in
-# the way "refine_way" names (projects.DIRECT3D_WAYS: the stages direct3d_stages gives for each prop's grid). Its code
-# is code/direct3d, its AI models models/direct3d (install/models.py DIRECT3D_FILES, direct3d_on_disk).
+# A 3D-Refine job's parameter "refiner" (projects.REFINERS, DEFAULT_REFINER where it names none): "hi3d" refines in
+# Hi3D's passes, "direct3d" with Direct3D-V3 in the way "refine_way" names (projects.DIRECT3D_WAYS: the stages
+# direct3d_stages gives for each prop's grid). Direct3D-V3's code is code/direct3d, its AI models models/direct3d
+# (install/models.py DIRECT3D_FILES, direct3d_on_disk).
 REFINE_NEEDS_DIRECT3D = ("Direct3D-V3’s AI models are not on this PC yet, so this 3D model could not be refined with "
                          "it. Refine it with Hi3D, or once Direct3D-V3’s download is through.")
 DIRECT3D_NOT_HERE = ("Direct3D-V3 is not part of this Spellcast3D yet, so this 3D model could not be refined with it. "

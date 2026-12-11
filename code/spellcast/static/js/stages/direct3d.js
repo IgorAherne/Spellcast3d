@@ -1,7 +1,7 @@
-// Direct3D-V3 on this PC: 3D-Refine's second refiner, the project's pick (refine.js). Its AI models (/api/status
+// Direct3D-V3 on this PC: 3D-Refine's refiner unless the project picks Hi3D (refine.js). Its AI models (/api/status
 // "direct3d") and the stage its Bold way starts from ("direct3d_bold") are downloads of their own, asked for at the
-// artist's first pick of each (agreeToDirect3d), never at install. Here: how far they are (direct3dNote, shown in
-// hi3d.js's note) and whether a refinement can start now (direct3dHere).
+// artist's first pick of each or first refinement with it (agreeToDirect3d, direct3dHere), never at install. Here:
+// how far they are (direct3dNote, shown in hi3d.js's note) and whether a refinement can start now (direct3dHere).
 
 import { h } from '../dom.js';
 import { store } from '../store.js';

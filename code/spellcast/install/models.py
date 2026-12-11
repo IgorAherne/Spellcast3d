@@ -423,9 +423,10 @@ FLUX3_PINS: Manifest = {**{name: pin for name, pin in FLUX3_DENOISERS.values()},
 
 # The models that are a download of their own (spellcast/model_downloads.py, launchers/qwen_download.py --model): on
 # the artist's request the full Qwen-Image 2.1 (into models/qwen-image) and FLUX.3 Image Klein (into
-# models/flux3-klein), and with the installation, after the installer, Hi3D's AI models (into models/hi3d: 3D-Refine
-# and the 3D stage's second Shape); at the artist's first pick of 3D-Refine's second refiner Direct3D-V3's, and of its
-# Bold way the stage Bold starts from (into models/direct3d). The Turbo and Pixal3D's own models are the installer's.
+# models/flux3-klein), and with the installation, after the installer, Hi3D's AI models (into models/hi3d: a refiner of
+# 3D-Refine and the 3D stage's second Shape); at the artist's first pick of or refinement with 3D-Refine's default
+# refiner Direct3D-V3's, and at the first pick of its Bold way the stage Bold starts from (into models/direct3d). The
+# Turbo and Pixal3D's own models are the installer's.
 OPTIONAL_MODELS: tuple[str, ...] = ("full", "flux3", "hi3d", "direct3d", "direct3d_bold")
 
 
@@ -556,9 +557,9 @@ def hi3d_code() -> Path:
     return Path(override) if override else paths.HI3D_DIR
 
 
-# Direct3D-V3 (DreamTech, MIT): 3D-Refine's second refiner (projects.REFINERS). A download of its own, asked for when
-# the artist first picks it ("direct3d": its 1024 and 1536 stages, the picture encoder, the shape encoder where Hi3D's
-# download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
+# Direct3D-V3 (DreamTech, MIT): 3D-Refine's default refiner (projects.DEFAULT_REFINER). A download of its own, asked
+# for when the artist first picks it or refines with it ("direct3d": its 1024 and 1536 stages, the picture encoder,
+# the shape encoder where Hi3D's download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
 # models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT; their README beside them) and
 # DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside it). Each file: (bytes,
 # SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty. The

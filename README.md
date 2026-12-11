@@ -28,7 +28,7 @@ So - the more 3D assets you create at once, the more time you save.
 |---|---|---|
 | Images | render or import images or character sheets</br>create tileable textures | Qwen-Image 2.1 Turbo (built in)</br>FLUX.3 Klein / Forge Neo (optional) |
 | 3D | picture (or several views) -> textured high-poly mesh | [Pixal3D](https://github.com/IgorAherne/Pixal3D), optionally [Hi3D](http://hi3d.ai/) for the shape |
-| 3D-Refine | optional: goes over the 3D models you choose once more, for cleaner, crisper shapes | [Hi3D](http://hi3d.ai/) |
+| 3D-Refine | optional: goes over the 3D models you choose once more, for cleaner, crisper shapes | [Direct3D-V3](https://github.com/DreamTechAI/Direct3D-V3), or [Hi3D](http://hi3d.ai/) |
 | Omni-Texture | optional: repaints the colours, sharper, from 8 sides | Qwen-Image 2.1</br>Our albedo LoRA: [Marigold V2](https://github.com/huawei-bayerlab/marigold-v2)'s recipe</br>Detail: [4xNomos2](https://huggingface.co/Phips/4xNomos2_hq_mosr) (Upscaled) or [SeedVR2-3B](https://huggingface.co/ByteDance-Seed/SeedVR2-3B) (Detailed) |
 | Retopo | clean low-poly mesh with UVs | [TriFlow](https://github.com/IgorAherne/triflow), [LATO.2](https://github.com/IgorAherne/LATO2-stableprojectorz) or [Instant Meshes](https://github.com/IgorAherne/instant-meshes-py) |
 | Projection | bakes the detailed textures onto the clean mesh | Spellcast3D's own baker |
@@ -108,6 +108,7 @@ Already have neural nets? Put them there first to skip download (see [`models/RE
 | `models\pixal3d` | Pixal3D | ~27 GB, + up to 14 GB of faster-loading copies |
 | `models\pixal3d` | multi-view models, optional | 22 GB, + up to 14 GB of copies |
 | `models\hi3d` | Hi3D | 11.4 GB |
+| `models\direct3d` | Direct3D-V3, at its first use | ~4.5 GB (+1.4 GB for Bold) |
 | `models\lato2` | LATO.2 | 4.8 GB |
 | `models\triflow` | TriFlow | 1.3 GB |
 
@@ -135,6 +136,7 @@ notices some of them ask for.
 | FLUX.3 Klein (optional) | [FLUX Kommunity License](https://huggingface.co/unsloth/flux-3-image-klein-GGUF/blob/12ef13ce920d53f45fe805093910c899668b9e76/LICENSE.md) |
 | Forge Neo (optional) | [AGPL-3.0](https://github.com/IgorAherne/stable-diffusion-webui-forge/blob/neo/LICENSE), and the licence of each image model you use with it |
 | Pixal3D | [MIT](https://github.com/IgorAherne/Pixal3D/blob/master/LICENSE); parts it downloads: [RMBG-2.0](https://huggingface.co/briaai/RMBG-2.0), [nvdiffrast](https://github.com/NVlabs/nvdiffrast/blob/main/LICENSE.txt), [nvdiffrec](https://github.com/NVlabs/nvdiffrec/blob/main/LICENSE.txt), [DINOv3](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md) |
+| Direct3D-V3 | MIT ([DreamTech](https://github.com/DreamTechAI/Direct3D-V3); its int8 weights by [MostAadTech](https://huggingface.co/MostAadTech/Direct3D-V3-int8)); its picture encoder: [DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md) |
 | Hi3D | [Hi3D Open License Agreement](https://huggingface.co/hi3d-official/Hi3Dv1.0/blob/d502e938cbedc6e87aba8884614c5ca6d177a4b6/LICENSE) |
 | TriFlow | [ADPNCL 1.0](https://github.com/IgorAherne/triflow/blob/main/LICENSE); part it downloads: [MeshLib](https://github.com/MeshInspector/MeshLib/blob/master/LICENSE) |
 | LATO.2 | [MIT](https://github.com/IgorAherne/LATO2-stableprojectorz/blob/master/LICENSE) |

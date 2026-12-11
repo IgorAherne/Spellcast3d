@@ -153,8 +153,12 @@ export function refineSide(box, back) {
   const current = refinedCurrent(box);
   return back && current && refinedSides(box)[current - 1] === 'front' ? 'back' : 'front';
 }
-/** Who refines a model (the project's refine.refiner), and Direct3D-V3's ways (projects.REFINERS, DIRECT3D_WAYS). */
+/**
+ * Who refines a model (the project's refine.refiner; Direct3D-V3 until the project picks another), and Direct3D-V3's
+ * ways (projects.REFINERS, DEFAULT_REFINER, DIRECT3D_WAYS).
+ */
 export const REFINERS = ['hi3d', 'direct3d'];
+export const DEFAULT_REFINER = 'direct3d';
 export const DIRECT3D_WAYS = ['faithful', 'bold'];
 /**
  * The stages Direct3D-V3 runs for a refinement at the tile's grid (1024 or 1536) in `way`: Faithful that grid's stage

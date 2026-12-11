@@ -117,7 +117,7 @@ def hi3d_code_here() -> bool:
     return ((Path(override) if override else HI3D_DIR) / "sparc3d" / "__init__.py").is_file()
 
 
-# Direct3D-V3's code: 3D-Refine's second refiner, which Pixal3D's launcher imports from here (its package `direct3d`
+# Direct3D-V3's code: 3D-Refine's default refiner, which Pixal3D's launcher imports from here (its package `direct3d`
 # inside; SPELLCAST_DIRECT3D_CODE names a checkout elsewhere): the submodule code/direct3d,
 # which the installer checks out with Pixal3D (install/components.py).
 DIRECT3D_DIR: Path = CODE / "direct3d"

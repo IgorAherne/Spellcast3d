@@ -22,8 +22,9 @@ Five of them (install/models.py OPTIONAL_MODELS; MODELS here says how the hub na
   "finishing" in the status meanwhile: the step the installer leaves out while Hi3D's models are not here, so the
   installer is run once more for it (hi3d_measured; a hub without one runs `pixal3d.calibrate --only spconv` itself:
   hi3d_calibration).
-- "direct3d", Direct3D-V3's AI models (install/models.py direct3d_manifest), 3D-Refine's second refiner, into
-  models\\direct3d, asked for when the artist first picks it (POST /api/direct3d/download, /api/status "direct3d"), and
+- "direct3d", Direct3D-V3's AI models (install/models.py direct3d_manifest), 3D-Refine's default refiner, into
+  models\\direct3d, asked for when the artist first picks it or refines with it (POST /api/direct3d/download,
+  /api/status "direct3d"), and
   "direct3d_bold", the stage its Bold way starts from, asked for when Bold is first picked (POST
   /api/direct3d/bold/download, "direct3d_bold"). TRELLIS.2's shape encoder is Hi3D's file (models\\hi3d): fetched
   here where Hi3D's download has not brought it, never by both at once (`shares`: while one fetches it, the other

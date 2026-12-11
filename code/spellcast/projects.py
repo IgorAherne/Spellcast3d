@@ -315,7 +315,7 @@ BAKED_AGAIN = "This prop was baked again meanwhile, so the painting on the old t
 # as it was made is kept beside it the first time (UNSCULPTED), for "Reset shape".
 MAX_SHAPE_VERTICES = 4_000_000
 UNSCULPTED = "unsculpted.glb"
-# A model that Hi3D refined (a 3D job with the parameter "refine") replaces the prop's, and nothing is lost: the model
+# A refined model (a 3D job with the parameter "refine") replaces the prop's, and nothing is lost: the model
 # as it was made and the model each refinement made are all kept, one of them being the prop's own - mesh.glb, the one
 # the next stages work with: the latest refinement, until the artist picks another in 3D-Refine
 # (ProjectStore.use_refinement). The others wait beside it in the prop's mesh folder, each under its own name (parked:
@@ -338,10 +338,11 @@ REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted")
 # (rules.js) know the same four; the stage offers the one-pass ones (refine_choices), and a pick of two is one saved
 # before that, which counts as none (refine_passes).
 REFINE_PASSES: tuple[tuple[int, ...], ...] = ((1024,), (1536,), (1024, 1536), (1536, 1536))
-# Who refines a prop's 3D model (a 3D-Refine job's parameter "refiner"; Hi3D where it names none), and the stages
-# Direct3D-V3 may be asked for. The launcher (pixal3d_server.py DIRECT3D_STAGES) knows the same.
+# Who refines a prop's 3D model (a 3D-Refine job's parameter "refiner"; Direct3D-V3 where it names none, the default
+# rules.js DEFAULT_REFINER mirrors), and the stages Direct3D-V3 may be asked for. The launcher (pixal3d_server.py
+# DIRECT3D_STAGES) knows the same.
 REFINERS: tuple[str, ...] = ("hi3d", "direct3d")
-DEFAULT_REFINER = "hi3d"
+DEFAULT_REFINER = "direct3d"
 DIRECT3D_STAGES: tuple[tuple[int, ...], ...] = ((512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
 # Direct3D-V3's ways (a job's "refine_way"): "faithful" runs the stage of the tile's grid alone - it stays on the model
 # -, "bold" the stages from 512 up to that grid - it redraws the shape the picture shows, crisper (direct3d_stages).
@@ -354,7 +355,8 @@ DEFAULT_DIRECT3D_WAY = "faithful"
 REFINE_UNSEEN: tuple[str, ...] = ("keep", "redraw")
 DEFAULT_REFINE_UNSEEN = "keep"
 # project.json "refine": what holds for the whole 3D-Refine stage of a project (refine_settings), sent with each of its
-# refine jobs. A project starts with Hi3D.
+# refine jobs. A project starts with Direct3D-V3, whose AI models the page asks to download at its first refinement
+# where they are not here yet.
 DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY,
                                   "unseen": DEFAULT_REFINE_UNSEEN}
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
@@ -790,7 +792,7 @@ def refined_by(mesh: Mapping[str, Any]) -> list[str]:
     passes = refined.get("passes") if isinstance(refined.get("passes"), list) else []
     by = [refiner for refiner in refined.get("refiners") or [] if refiner in REFINERS] \
         if isinstance(refined.get("refiners"), list) else []
-    return [*[DEFAULT_REFINER] * (len(passes) - len(by)), *by]
+    return [*["hi3d"] * (len(passes) - len(by)), *by]
 
 
 def refined_unseen(mesh: Mapping[str, Any]) -> list[str]:
