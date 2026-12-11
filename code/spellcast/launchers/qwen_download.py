@@ -1,17 +1,21 @@
 """An optional model downloaded into Spellcast3D's models folder, in a child process of the hub.
 
-    <hub venv>\\Scripts\\python.exe qwen_download.py --model full|flux3|hi3d --models <its folder> --quality Q4_K_M
+    <hub venv>\\Scripts\\python.exe qwen_download.py --model full|flux3|hi3d|direct3d|direct3d_bold
+        --models <its folder> --quality Q4_K_M
 
-The hub (spellcast/model_downloads.py) starts it when the artist asks for one on the Images page (install/models.py
-OPTIONAL_MODELS, optional_manifest): "full", the full Qwen-Image 2.1's denoiser of the size spellcast3d-config.ini
-picks, into models/qwen-image (the one file the installer no longer fetches since Qwen-Image-2.1-Turbo became the
-default; the default --model, as before there was a choice), or "flux3", FLUX.3 Image Klein's three files (its
-denoiser of that size, its text encoder and its VAE) into models/flux3-klein. A denoiser of a bigger size already in
-the folder stands in for the configured one (install/models.py size_on_disk): only what is missing besides is fetched.
-Or "hi3d", Hi3D's AI models (3D-Refine and the 3D stage's second Shape: install/models.py HI3D_FILES, 11.4 GB in four
-folders) into models/hi3d, which the hub asks for once the installer is through (--quality is Qwen-Image's then, unused). A file put into the folder by hand is
-checked once against its pin before anything is fetched (a wrong one is removed and fetched again), as the installer
-does with its own.
+The hub (spellcast/model_downloads.py) starts it for one of the five optional models (install/models.py
+OPTIONAL_MODELS, optional_manifest). On the Images page: "full", the full Qwen-Image 2.1's denoiser of the size
+spellcast3d-config.ini picks, into models/qwen-image (the one file the installer no longer fetches since
+Qwen-Image-2.1-Turbo became the default; the default --model, as before there was a choice), or "flux3", FLUX.3 Image
+Klein's three files (its denoiser of that size, its text encoder and its VAE) into models/flux3-klein. A denoiser of a
+bigger size already in the folder stands in for the configured one (install/models.py size_on_disk): only what is
+missing besides is fetched. "hi3d", Hi3D's AI models (3D-Refine and the 3D stage's second Shape: install/models.py
+HI3D_FILES, 11.4 GB in four folders) into models/hi3d, which the hub asks for once the installer is through.
+"direct3d", Direct3D-V3's AI models (3D-Refine's second refiner: install/models.py direct3d_manifest, with TRELLIS.2's
+shape encoder in models/hi3d where Hi3D's download has not brought it) and "direct3d_bold", the stage its Bold way
+starts from, into models/direct3d at the artist's first pick. --quality is Qwen-Image's, unused by the last three.
+A file put into the folder by hand is checked once against its pin before anything is fetched (a wrong one is removed
+and fetched again), as the installer does with its own.
 It is the installer's own downloader (install/models.py download_file: HTTPS from the pinned HuggingFace commit,
 continued from <name>.part after an interruption, the SHA-256 checked before the file gets its name, remembered in
 models-verified.json), so a file it finished is exactly what an install would have put there. Before downloading it
@@ -23,13 +27,15 @@ only: it imports the hub's stdlib-only install/models.py, never the hub itself.
 
 An interrupted download is tried again (download_file already retries a few times in a row) until an attempt brings no
 new bytes MAX_STALLED_ATTEMPTS times in a row; what arrived stays in <name>.part, and starting it again continues there.
-The files go one after the other; one that is there already is kept.
+An answer no other try changes ends it at once: the server has no such file or refuses it, or this PC refuses the
+server's certificate. The files go one after the other; one that is there already is kept.
 
 Exit codes (EXIT_*; spellcast/model_downloads.py repeats them): 0 the files are there, 1 the download failed (network;
 what arrived is kept), 3 a file arrived in full but is not the pinned one (its SHA-256 differs: a proxy or an antivirus
 may be changing it), 4 the drive is full, 5 the folder cannot be written (access denied: an antivirus, Controlled
-folder access, a read-only folder); 2 is argparse's, a bad command line. What happened is printed for the hub's log
-(code/logs/qwen-full-download.log, flux3-download.log).
+folder access, a read-only folder), 6 a file has no address yet (a build whose own copies are not hosted), 7 the server
+does not give a file out (HTTP 401, 403, 404, 410), 8 this PC refused the server's certificate; 2 is argparse's, a bad
+command line. What happened is printed for the hub's log (model_downloads.MODELS' log names, in code/logs).
 """
 
 from __future__ import annotations
@@ -45,9 +51,11 @@ from typing import Iterator
 _CODE = str(Path(__file__).resolve().parents[2])
 if _CODE not in sys.path:
     sys.path.append(_CODE)
+from spellcast import certs  # noqa: E402
 from spellcast.install import models  # noqa: E402
 
-EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED = 0, 1, 3, 4, 5
+EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED, EXIT_NO_SOURCE = 0, 1, 3, 4, 5, 6
+EXIT_NOT_SERVED, EXIT_CERTIFICATE = 7, 8
 RETRY_DELAY = 30.0          # seconds before an interrupted download is tried again
 MAX_STALLED_ATTEMPTS = 10   # attempts in a row that brought no new bytes before it gives up
 _DISK_FULL_WINERRORS = {112, 39}    # ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
@@ -97,7 +105,8 @@ def local_folders(folder: Path) -> list[Path]:
     return list(dict.fromkeys(found))
 
 
-def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str, tuple[str, str, str]]) -> bool:
+def link_local_copies(folder: Path, manifest: models.Manifest,
+                      sources: dict[str, str | tuple[str, str, str]]) -> bool:
     """Copies on this PC of the manifest's files that are not in `folder` yet, hard-linked into it (local_folders by
     name, then the artist's HuggingFace caches at each file's pinned commit, under its path in the repo; each checked
     against its SHA-256) -> whether all of them are there now."""
@@ -107,6 +116,8 @@ def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str
             return True
         models.link_from_local_dir(src, folder, missing, manifest, say)
     for name in models.missing_files(folder, manifest):
+        if isinstance(sources[name], str):      # Spellcast3D's own copy: in no HuggingFace cache
+            continue
         repo, revision, remote = sources[name]
         for snapshot in models.hf_cache_sources(repo, revision):
             if not models.missing_files(folder, {name: manifest[name]}):
@@ -115,12 +126,15 @@ def link_local_copies(folder: Path, manifest: models.Manifest, sources: dict[str
     return not models.missing_files(folder, manifest)
 
 
-def download_one(folder: Path, name: str, pin: tuple[int, str], source: tuple[str, str, str]) -> int:
-    """One file of the manifest from its pinned commit, tried again until attempts stop bringing bytes -> an exit
-    code."""
+def download_one(folder: Path, name: str, pin: tuple[int, str], source: str | tuple[str, str, str]) -> int:
+    """One file of the manifest from its pinned commit (or the address of Spellcast3D's own copy), tried again until
+    attempts stop bringing bytes -> an exit code."""
     size, sha = pin
-    dst = folder / name
-    url = models.hf_url(*source)
+    dst = models.file_in(folder, name)
+    url = source if isinstance(source, str) else models.hf_url(*source)
+    if not url:
+        say(f"There is no address to download {name} from in this build of Spellcast3D.")
+        return EXIT_NO_SOURCE
     say(f"Downloading {name} ({size / 1e9:.2f} GB) from {url}" + (f", continuing at {part_bytes(dst):,} bytes"
                                                                   if part_bytes(dst) else "") + ".")
     stalled = 0
@@ -133,6 +147,12 @@ def download_one(folder: Path, name: str, pin: tuple[int, str], source: tuple[st
         except models.ChecksumError as e:
             say(f"{e}. A proxy or an antivirus may be changing it.")
             return EXIT_CHECKSUM
+        except models.NotServed as e:
+            say(f"{e}: " + ("there is no such file there." if e.code in (404, 410) else "the server refuses it."))
+            return EXIT_NOT_SERVED
+        except certs.Refused as e:
+            say(str(e))
+            return EXIT_CERTIFICATE
         except OSError as e:
             if disk_full(e):
                 say(f"The drive is full: {e}")
@@ -151,12 +171,14 @@ def download_one(folder: Path, name: str, pin: tuple[int, str], source: tuple[st
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Download an optional model of Spellcast3D's Images stage")
+    p = argparse.ArgumentParser(description="Download one of Spellcast3D's optional AI models")
     p.add_argument("--model", choices=models.OPTIONAL_MODELS, default="full",
                    help="full: the full Qwen-Image 2.1 (into models/qwen-image); flux3: FLUX.3 Image Klein (into "
-                        "models/flux3-klein); hi3d: Hi3D's AI models (into models/hi3d)")
+                        "models/flux3-klein); hi3d: Hi3D's AI models (into models/hi3d); direct3d: Direct3D-V3's "
+                        "AI models (into models/direct3d); direct3d_bold: Direct3D-V3's Bold stage (into "
+                        "models/direct3d)")
     p.add_argument("--models", required=True,
-                   help="the model's folder (models/qwen-image, models/flux3-klein, models/hi3d)")
+                   help="the model's folder (models/qwen-image, models/flux3-klein, models/hi3d, models/direct3d)")
     p.add_argument("--quality", required=True, choices=tuple(models.QWEN_DENOISERS), help="the model size")
     args = p.parse_args(argv)
     folder = Path(args.models)

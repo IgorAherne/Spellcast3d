@@ -355,6 +355,43 @@ def test_the_download_runs_the_stand_in_script_then_measures_hi3ds_convolutions(
     asyncio.run(main())
 
 
+def test_hi3ds_and_direct3ds_downloads_never_write_their_shared_file_at_once(tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """TRELLIS.2's shape encoder is in both downloads (models\\hi3d, Direct3D-V3's as ../hi3d/...): while one's script
+    runs and the file is missing, the other waits - either way round. Nothing else holds Direct3D-V3's back: not
+    Hi3D's step after its download (its calibration writes no file), not the shared file once it is there, and Hi3D's
+    download fetches that file first."""
+    assert list(models.HI3D_FILES)[:len(models.SHAPE_ENCODER_FILES)] == list(models.SHAPE_ENCODER_FILES)
+    small = {rel: (len(rel), _sha(rel.encode())) for rel in models.SHAPE_ENCODER_FILES}   # each file: its name
+    for rel, pin in small.items():
+        monkeypatch.setitem(models.HI3D_FILES, rel, pin)
+        monkeypatch.setitem(models.DIRECT3D_SHAPE_ENCODER, f"../hi3d/{rel}", pin)
+    hi3d = model_downloads.BackgroundDownload("hi3d", "Q4_K_M", tmp_path / "models" / "hi3d")
+    direct3d = model_downloads.BackgroundDownload("direct3d", "Q4_K_M", tmp_path / "models" / "direct3d", shares=hi3d)
+    bold = model_downloads.BackgroundDownload("direct3d_bold", "Q4_K_M", tmp_path / "models" / "direct3d")
+
+    class Proc:
+        def __init__(self, code: int | None) -> None:
+            self.code = code
+
+        def poll(self) -> int | None:
+            return self.code
+
+    assert not hi3d._held() and not direct3d._held()
+    hi3d.proc = Proc(None)                                   # Hi3D's script runs; the shared file is not there
+    assert direct3d._held() and not bold._held()
+    hi3d.proc = Proc(0)                                      # it ended: its `then` (the calibration) may run now
+    assert not direct3d._held()
+    direct3d.proc = Proc(None)                               # the other way round
+    assert hi3d._held()
+    for rel in small:                                        # the shared file is there: nothing to wait for
+        (tmp_path / "models" / "hi3d" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "models" / "hi3d" / rel).write_bytes(rel.encode())
+    hi3d.proc = Proc(None)
+    assert not direct3d._held() and not hi3d._held()
+    assert models.file_in(tmp_path / "models" / "direct3d", "../hi3d/x") == tmp_path / "models" / "hi3d" / "x"
+
+
 def test_hi3ds_models_are_fetched_once_the_installer_is_through(tmp_path: Path) -> None:
     """hi3d_with_the_installation: the download starts by itself after the installer, where Hi3D can be used; never
     before the installer has finished, nor where Pixal3D or Hi3D's code is missing; a drive without room is the
@@ -726,6 +763,42 @@ def test_hi3d_code_is_checked_out_once_gitmodules_names_it(tmp_path: Path, monke
     assert components.hi3d_work() is None
 
 
+
+def test_direct3d_code_is_checked_out_with_pixal3d_once_gitmodules_names_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Direct3D-V3's code, the submodule code/direct3d, comes with Pixal3D's install and repair as Hi3D's does
+    (a few MB; its AI models are 3D-Refine's own download): nothing while .gitmodules names it not, a warning where
+    the checkout fails, nothing more to do once it is there. Hi3D's checkout is not touched by it."""
+    root = tmp_path / "sc3d"
+    (root / "code").mkdir(parents=True)
+    monkeypatch.setattr(paths, "ROOT", root)
+    monkeypatch.setattr(paths, "HI3D_DIR", root / "code" / "hi3d")
+    monkeypatch.setattr(paths, "DIRECT3D_DIR", root / "code" / "direct3d")
+    checkouts: list[tuple[Path, str, str]] = []
+    monkeypatch.setattr(components, "checkout_submodule",
+                        lambda ctx, folder, marker, title: checkouts.append((folder, marker, title)))
+    pixal = components.Pixal3D()
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert checkouts == [] and components.direct3d_work() is None
+    (root / ".gitmodules").write_text('[submodule "direct3d"]\n\tpath = code/direct3d\n'
+                                      '\turl = https://example/direct3d.git\n', encoding="utf-8")
+    assert components.direct3d_submodule() and not components.hi3d_submodule()
+    assert "not checked out" in components.direct3d_work()
+    pixal._checkout_hi3d(_RecordingCtx())
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert checkouts == [(root / "code" / "direct3d", "direct3d/__init__.py", "Direct3D-V3")]
+
+    def fails(*args: Any) -> None:
+        raise components.InstallError("no git here")
+
+    monkeypatch.setattr(components, "checkout_submodule", fails)
+    pixal._checkout_direct3d(_RecordingCtx())
+    assert "Warning: Direct3D-V3's code could not be put into code\\direct3d (no git here)" in capsys.readouterr().out
+    (root / "code" / "direct3d" / "direct3d").mkdir(parents=True)
+    (root / "code" / "direct3d" / "direct3d" / "__init__.py").write_text("", encoding="utf-8")
+    assert components.direct3d_work() is None
+
+
 # ---- the release ------------------------------------------------------------------------------------------------
 
 @functools.cache
@@ -767,3 +840,54 @@ def test_the_release_check_compares_hi3ds_pins(monkeypatch: pytest.MonkeyPatch) 
     report = pr.Report()
     pr.check_hi3d_downloads(report)
     assert report.errors == 1
+
+
+def test_direct3ds_files_are_the_assets_of_one_release() -> None:
+    """install/models.py DIRECT3D_FILES: every file is an asset of the Direct3D-V3 fork's "weights" release (an address
+    of another release is a typo; the release check compares each with GitHub's answer)."""
+    releases = {url.rpartition("/")[0] for _size, _sha, url in models.DIRECT3D_FILES.values()}
+    assert releases == {"https://github.com/IgorAherne/Direct3D-V3/releases/download/weights"}
+
+
+def test_the_release_check_compares_direct3ds_files_with_githubs_assets(monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    """GitHub's API gives each release asset's size and SHA-256 (`digest`): a file of DIRECT3D_FILES whose asset is
+    missing, of another size or another SHA-256, or whose release is missing (HTTP 404), or without a release asset's
+    address, fails the release check; an asset without a digest is checked by size; no network is a warning."""
+    import urllib.error
+
+    pr = _prepare_release()
+    api = "https://api.github.com/repos/IgorAherne/Direct3D-V3/releases/tags/weights"
+    assets = [{"name": url.rpartition("/")[2], "size": size, "digest": f"sha256:{sha}"}
+              for size, sha, url in models.DIRECT3D_FILES.values()]
+    answer: dict[str, Any] = {"what": {"assets": assets}}
+
+    def get_json(url: str) -> Any:
+        assert url == api
+        if isinstance(answer["what"], Exception):
+            raise answer["what"]
+        return answer["what"]
+
+    monkeypatch.setattr(pr, "_get_json", get_json)
+
+    def check() -> tuple[int, int]:
+        report = pr.Report()
+        pr.check_direct3d_downloads(report)
+        return report.errors, report.warnings
+
+    assert check() == (0, 0)
+    assert f"{len(assets)} file(s) as pinned" in capsys.readouterr().out
+    for change in ({"size": assets[0]["size"] + 1}, {"digest": "sha256:" + "0" * 64}, {"name": "renamed"}):
+        answer["what"] = {"assets": [{**assets[0], **change}, *assets[1:]]}
+        assert check() == (1, 0), change
+    answer["what"] = {"assets": [{**a, "digest": None} for a in assets]}         # uploaded before GitHub kept digests
+    assert check() == (0, 0)
+    answer["what"] = urllib.error.HTTPError(api, 404, "Not Found", None, None)    # type: ignore[arg-type]
+    assert check() == (1, 0)
+    answer["what"] = urllib.error.URLError("offline")
+    assert check() == (0, 1)
+    answer["what"] = {"assets": assets}
+    first = next(iter(models.DIRECT3D_FILES))
+    for url in ("", "https://example.org/model_index.json"):
+        monkeypatch.setitem(pr.tool_models.DIRECT3D_FILES, first, (*models.DIRECT3D_FILES[first][:2], url))
+        assert check() == (1, 0), url

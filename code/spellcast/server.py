@@ -28,7 +28,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__, config, dialogs, exports, gpu, model_downloads, multiview, paths, promptlib, propfiles
+from . import (__version__, config, dialogs, exports, gpu, model_downloads, multiview, paths, promptlib, propfiles,
+               toolwatch)
 from .adapters.base import StageError, ToolAdapter
 from .adapters.qwen import FLUX3_NEEDS_ENGINE
 from .install import sdcpp as engine_pin
@@ -166,6 +167,8 @@ class Hub:
     flux3_download: model_downloads.BackgroundDownload | None = None        # FLUX.3 Image Klein, on request
     hi3d_download: model_downloads.BackgroundDownload | None = None         # Hi3D's AI models, with the installation
     hi3d_fetch: "asyncio.Task[None] | None" = None    # ... its start by the hub itself, waiting for the installer
+    direct3d_download: model_downloads.BackgroundDownload | None = None     # Direct3D-V3's AI models, at its first pick
+    direct3d_bold_download: model_downloads.BackgroundDownload | None = None    # ... Bold's stage, at Bold's first pick
     config: dict[str, Any] = field(default_factory=dict)              # config_status() when the hub started
     config_watch: ConfigWatch | None = None
     # stage -> the registered tools that run it (paths.STAGE_TOOLS order): the Images stage has the one image
@@ -582,6 +585,8 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
                flux3_download: model_downloads.BackgroundDownload | None = None,
                hi3d_download: model_downloads.BackgroundDownload | None = None,
                fetch_hi3d: bool = False,
+               direct3d_download: model_downloads.BackgroundDownload | None = None,
+               direct3d_bold_download: model_downloads.BackgroundDownload | None = None,
                show_in_explorer: Callable[[Path, bool], bool] = exports.show_in_explorer,
                converter: exports.Converter = exports.run_export_worker,
                repainter: exports.Repainter = exports.run_repaint_worker,
@@ -601,7 +606,8 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
     flux3_download: the same for FLUX.3 Image Klein of that size (default: into models/flux3-klein; tests pass one).
     hi3d_download: the same for Hi3D's AI models (into models/hi3d). fetch_hi3d: the hub starts that download by itself
     once `installer` is through (model_downloads.hi3d_with_the_installation): the real hub's choice, never a test's
-    by default.
+    by default. direct3d_download, direct3d_bold_download: the same for Direct3D-V3's AI models and its Bold stage
+    (into models/direct3d), which the page asks for at the artist's first pick.
     show_in_explorer(path, select) opens File Explorer after a save; converter makes the FBX and OBJ
     files, repainter saves a painting into a bake (exports.py). Tests pass stand-ins. prompt_library: the prompt
     library's file (paths.PROMPT_LIBRARY).
@@ -640,10 +646,19 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
             "hi3d", quality, paths.MODELS_HI3D, install=installer,
             log_file=logs_dir / model_downloads.MODELS["hi3d"].log_name,
             then=lambda log_file: model_downloads.hi3d_measured(log_file, installer))
+    if direct3d_download is None:   # (Hi3D's shape encoder too, where Hi3D's download has not brought it)
+        direct3d_download = model_downloads.BackgroundDownload(
+            "direct3d", quality, paths.MODELS_DIRECT3D, shares=hi3d_download,
+            log_file=logs_dir / model_downloads.MODELS["direct3d"].log_name)
+    if direct3d_bold_download is None:
+        direct3d_bold_download = model_downloads.BackgroundDownload(
+            "direct3d_bold", quality, paths.MODELS_DIRECT3D,
+            log_file=logs_dir / model_downloads.MODELS["direct3d_bold"].log_name)
     hub = Hub(adapters=adapters, settings=settings, store=store or ProjectStore(),
               logs_dir=logs_dir, gpu_probe=gpu_probe, hub_port=hub_port, show_in_explorer=show_in_explorer,
               repaint=repainter, install=installer, multiview_download=multiview_download,
               qwen_full_download=qwen_full_download, flux3_download=flux3_download, hi3d_download=hi3d_download,
+              direct3d_download=direct3d_download, direct3d_bold_download=direct3d_bold_download,
               config=config_status(started_with),
               config_watch=ConfigWatch(started_with),
               stage_tools={stage: [t for t in tools if t in adapters and stage in adapters[t].stages]
@@ -657,8 +672,10 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         hub.export_lock = asyncio.Lock()
         if hub.install is not None:
             hub.install.start()
-        # trust_env=False: every call goes to 127.0.0.1, a system proxy must never see it.
-        hub.client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0), trust_env=False)
+        # trust_env=False: every call goes to 127.0.0.1, a system proxy must never see it. The transport notes what
+        # the tools owe the hub, for the watch of their processes (toolwatch.py).
+        hub.client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0), trust_env=False,
+                                       transport=toolwatch.AskedTransport())
         hub.procman = ProcessManager(hub.adapters, hub.settings, hub.client, hub_port=hub_port, logs_dir=logs_dir,
                                      install=hub.install)
         await hub.procman.startup()
@@ -685,7 +702,8 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
                 await hub.install.close()
             if hub.multiview_download is not None:
                 await hub.multiview_download.close()
-            for download in (hub.qwen_full_download, hub.flux3_download, hub.hi3d_download):
+            for download in (hub.qwen_full_download, hub.flux3_download, hub.hi3d_download, hub.direct3d_download,
+                             hub.direct3d_bold_download):
                 if download is not None:
                     await download.close()
             await hub.client.aclose()
@@ -764,6 +782,7 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
     async def status() -> dict[str, Any]:
         """{"version", "gpu", "settings_warnings", "tools", "stage_tools": {stage: [the registered tools that run
         it]}, "config": config_status() as the hub started, "install", "multiview", "qwen_full", "flux3", "hi3d",
+        "direct3d", "direct3d_bold",
         "omnitexture_details": [{"kind", "ready"}], the detail a prop's Omni-Texture may have and whether its network
         is here (adapters/omnitexture_detail.py kinds)}."""
         from .adapters import omnitexture_detail
@@ -778,6 +797,8 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
                 "qwen_full": await asyncio.to_thread(qwen_full_status),
                 "flux3": await asyncio.to_thread(flux3_status),
                 "hi3d": await asyncio.to_thread(hi3d_status),
+                "direct3d": await asyncio.to_thread(direct3d_status, hub.direct3d_download),
+                "direct3d_bold": await asyncio.to_thread(direct3d_status, hub.direct3d_bold_download),
                 "omnitexture_details": await asyncio.to_thread(omnitexture_detail.kinds)}
 
     def multiview_status() -> dict[str, Any]:
@@ -818,6 +839,14 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         awaited = hub.hi3d_fetch is not None and not hub.hi3d_fetch.done()
         if awaited and not state["available"] and not state["downloading"]:
             state = {**state, "downloading": True, "waiting": True}
+        return {**state, "available": state["available"] and code, "code": code}
+
+    def direct3d_status(download: model_downloads.BackgroundDownload | None) -> dict[str, Any]:
+        """Direct3D-V3's AI models or its Bold stage, a download of their own: its snapshot, "available" only with
+        Direct3D-V3's code here as well, and "code": whether it is (without it no download makes Direct3D-V3 work)."""
+        assert download is not None
+        code = (paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file()
+        state = download.snapshot()
         return {**state, "available": state["available"] and code, "code": code}
 
     def flux3_status() -> dict[str, Any]:
@@ -876,6 +905,29 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         assert hub.hi3d_download is not None
         hub.hi3d_download.start()
         return await asyncio.to_thread(hi3d_status)
+
+    async def start_direct3d_download(download: model_downloads.BackgroundDownload | None) -> dict[str, Any]:
+        """Start a download of Direct3D-V3's (its AI models, or its Bold stage) in the background, asked for when the
+        artist first picks it; nothing happens while it runs or once the files are there -> its /api/status object.
+        409 when Pixal3D cannot run here or is not installed, when Direct3D-V3's code is not part of this
+        Spellcast3D, or when the drive lacks the space."""
+        assert download is not None
+        hub.procman.check_available(paths.PIXAL3D)
+        if not (paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file():
+            raise ToolError("Direct3D-V3 is not part of this Spellcast3D yet, so its AI models are not needed. Refine "
+                            "with Hi3D.", 409)
+        download.start()
+        return await asyncio.to_thread(direct3d_status, download)
+
+    @app.post("/api/direct3d/download")
+    async def direct3d_download_start() -> dict[str, Any]:
+        """Direct3D-V3's AI models (models/direct3d): start_direct3d_download -> /api/status "direct3d"."""
+        return await start_direct3d_download(hub.direct3d_download)
+
+    @app.post("/api/direct3d/bold/download")
+    async def direct3d_bold_download_start() -> dict[str, Any]:
+        """The stage Direct3D-V3's Bold way starts from: start_direct3d_download -> /api/status "direct3d_bold"."""
+        return await start_direct3d_download(hub.direct3d_bold_download)
 
     @app.post("/api/pixal3d/multiview/download")
     async def multiview_download_start() -> dict[str, Any]:
@@ -977,7 +1029,7 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
 
     @app.patch("/api/projects/{project}")
     def patch_project(project: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        return hub.store.patch_ui(project, body)
+        return hub.store.patch_project(project, body)
 
     @app.post("/api/projects/{project}/rename")
     async def rename_project(project: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:

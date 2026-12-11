@@ -150,6 +150,7 @@ const load = (path) => import(new URL(`../../spellcast/static/js/${path}`, impor
 const { store } = await load('store.js');
 const { flushSettings } = await load('actions.js');
 const { default: REFINE, cannotRefine, refineBatch } = await load('stages/refine.js');
+const { refinedBy } = await load('stages/rules.js');
 const { hubJob } = await import('./hub_job.mjs');
 
 const ORIGINAL = 'mesh/unrefined.glb';
@@ -177,6 +178,13 @@ globalThis.fetch = async (path, init = {}) => {
     return answer(hubJob({ id: 'j_1', stage: 'mesh', tool: 'pixal3d', status: 'queued', prop_ids: body.prop_ids, progress: {} }));
   }
   if (method === 'GET' && path.endsWith('/omnitexture/examples')) return answer({ examples: hub.examples });
+  if (method === 'PATCH' && path === '/api/projects/Props') {         // the project's 3D-Refine settings
+    return answer({ ...store.project, refine: { ...store.project.refine, ...body.refine } });
+  }
+  if (method === 'POST' && path.startsWith('/api/direct3d/')) {
+    const key = path.includes('/bold/') ? 'direct3d_bold' : 'direct3d';
+    return answer({ ...store.status[key], downloading: true, done_bytes: 0 });
+  }
   if (path.includes('/mesh/refinement')) {    // the hub's answer: the prop with that kept model as its own
     if (hub.refuses) return { status: 409, text: async () => JSON.stringify({ detail: hub.refuses }) };
     const use = Number(new URL(path, 'http://hub').searchParams.get('use'));
@@ -292,7 +300,7 @@ test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they a
   v.go.click();
   await settle();
   assert.equal(dialog(), undefined, 'nothing asked first');
-  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1', 'p_2', 'p_3'], params: { refine: true } },
+  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1', 'p_2', 'p_3'], params: { refine: true, refiner: 'hi3d' } },
     'each prop at its own grid: the job names none');
   // Their models are being made: the buttons wait, nothing leads on, and they are not asked for again.
   store.jobs = [hubJob({ id: 'j_1', stage: 'mesh', tool: 'pixal3d', status: 'running', prop_ids: ['p_1', 'p_2', 'p_3'], progress: { done: 0, total: 3, fraction: 0.1 } })];
@@ -322,11 +330,11 @@ test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they a
   assert.deepEqual(store.project.ui.textures, { mesh: false, refine: false }, 'the 3D stage keeps its own');
   plainly.go.click();
   await settle();
-  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, textured: false } });
+  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d', textured: false } });
   store.jobs = [];
   plainly.side('Refine this model').click();
   await settle();
-  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, textured: false } });
+  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d', textured: false } });
   await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's saved, after its pause)
   assert.deepEqual(hub.bodies.at(-1), { ui: { textures: { mesh: false, refine: false } } });
   // Nothing chosen: the button says what to do.
@@ -386,11 +394,12 @@ test('"Original | Refined 1 | Refined 2 | …", over the viewport and in the pan
   v.pick('Refined 3');                    // (the prop's own already)
   await settle();
   assert.equal(changes().length, 4, 'nothing is asked for the model that is the prop’s already');
-  // What the panel says is the model's that is the prop's own: its pass, its side, its minutes.
+  // What the panel says is the model's that is the prop's own: its pass, its side, what it did with the side its picture
+  // did not show (a pass from before the choice redrew it), its minutes.
   v.pick('Refined 2');
   await settle();
   const panel = () => v.host.byClass('sv-side-scroll')[0].textContent;
-  assert.match(panel(), /Refined at1536Read byBackMade in3 min/);
+  assert.match(panel(), /Refined at1536Read byBackUnseen sideRedrawnMade in3 min/);
   assert.equal(REFINE.status(store.project.props[0]).message, 'Refined 2, at 1536');
   v.pick('Original');
   await settle();
@@ -463,7 +472,7 @@ test('the artist’s own model is refined by the Front picture given in the pane
   assert.equal(offer.value, '1536', '1536 at first');
   v.side('Refine this model').click();
   await settle();
-  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true } },
+  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d' } },
     'the hub sends the Front picture and has the 3D generator draw the model for its texture');
   store.jobs = [];
   // with a base colour map, its texture is made again on the new shape
@@ -605,7 +614,7 @@ test('a model refined once more is read by its Back picture where the prop has o
   const v = await mount([prop(1, { refined: 1 })], undefined, both);
   v.side('Refine it once more').click();
   await settle();
-  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true } });
+  assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d' } });
   store.jobs = [];
 });
 
@@ -651,4 +660,131 @@ test('a model made from the front view alone is refined as it is, also once the 
   await mount([p]);
   store.status.multiview = { available: true };
   assert.equal(cannotRefine(store.project.props[0]), '');
+});
+
+test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each asked once with their download, sent with every job, named in the panel', async () => {
+  const v = await mount([prop(1, { chosen: true })]);
+  store.project.refine = { refiner: 'hi3d', way: 'faithful' };
+  store.status.direct3d = { available: false, code: true, downloading: false, done_bytes: 0, total_bytes: 4_488_479_880 };
+  store.status.direct3d_bold = { available: false, code: true, downloading: false, done_bytes: 0, total_bytes: 1_403_609_414 };
+  await v.update();
+  const seg = (label) => v.host.all((e) => e.getAttribute?.('aria-label') === label)[0];
+  const choice = (label, value) => seg(label).byClass('seg-btn').find((b) => b.textContent === value);
+  const [general] = v.host.byClass('ot-general');
+  assert.match(general.textContent, /^Global Refine SettingsUsed the next time models are refined\./);
+  assert.equal(choice('Refiner', 'Hi3D').classList.contains('on'), true, 'a project starts with Hi3D');
+  assert.equal(seg('Way').parentNode.parentNode.hidden, true, 'no way while Hi3D refines');
+  // Direct3D-V3 picked: the question with its size; agreed, its download starts and the project keeps the pick
+  choice('Refiner', 'Direct3D-V3').click();
+  await settle();
+  assert.match(dialog().textContent, /Refine with Direct3D-V3\?.*one-time 4\.5 GB download/);
+  press('Download 4.5 GB');
+  await settle();
+  assert.deepEqual(changes(), ['POST /api/direct3d/download', 'PATCH /api/projects/Props']);
+  assert.deepEqual(hub.bodies.at(-1), { refine: { refiner: 'direct3d' } });
+  await v.update();
+  assert.equal(seg('Way').parentNode.parentNode.hidden, false);
+  assert.equal(choice('Way', 'Faithful').classList.contains('on'), true, 'Faithful at first');
+  assert.match(v.host.textContent, /Direct3D-V3 refines the shape by these pictures:/);
+  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).map((chip) => chip.textContent).join(), 'Powered by Direct3D-V3');
+  // its download on the way: a refinement waits
+  v.go.click();
+  await settle();
+  assert.match(dialog().textContent, /Direct3D-V3 is still downloading/);
+  press('OK');
+  await settle();
+  // Bold: asked for its own part; declined, the way stays Faithful
+  hub.calls = [];
+  store.status.direct3d = { available: true, code: true };
+  await v.update();
+  choice('Way', 'Bold').click();
+  await settle();
+  assert.match(dialog().textContent, /Refine Bold with Direct3D-V3\?.*one-time 1\.4 GB download/);
+  press('Cancel');
+  await settle();
+  assert.deepEqual(changes(), []);
+  assert.equal(choice('Way', 'Faithful').classList.contains('on'), true);
+  // ... agreed once its part is here: no question, the honest words under it, and the job says how
+  store.status.direct3d_bold = { available: true, code: true };
+  choice('Way', 'Bold').click();
+  await settle();
+  assert.deepEqual(hub.bodies.at(-1), { refine: { way: 'bold' } });
+  await v.update();
+  assert.match(general.textContent, /Bold redraws the shape: crisper on the front, but what the front picture does not show/);
+  assert.equal(v.side('Refine this model').title, 'Direct3D-V3 redraws this model up to the 1536 grid, by its Front picture.');
+  v.go.click();
+  await settle();
+  assert.deepEqual(hub.bodies.at(-1).params, { refine: true, refiner: 'direct3d', refine_way: 'bold' });
+  // back to Hi3D: nothing asked, the way hidden, Hi3D's credit
+  choice('Refiner', 'Hi3D').click();
+  await settle();
+  assert.deepEqual(hub.bodies.at(-1), { refine: { refiner: 'hi3d' } });
+  await v.update();
+  assert.equal(seg('Way').parentNode.parentNode.hidden, true);
+  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).map((chip) => chip.textContent).join(), 'Powered by Hi3D 1.0');
+});
+
+test('the unseen side: the project’s Keep or Redraw under either refiner and way, saved at a click with nothing asked, sent with every job, and the words that hang on it', async () => {
+  const both = [{ side: 'front', path: 'mesh/views/0_front.png', given: false }, { side: 'back', path: 'mesh/views/1_back.png', given: false }];
+  const v = await mount([prop(1, { chosen: true })], undefined, both);
+  store.project.refine = { refiner: 'hi3d', way: 'faithful', unseen: 'keep' };
+  store.status.direct3d = { available: true, code: true };
+  store.status.direct3d_bold = { available: true, code: true };
+  await v.update();
+  const seg = (label) => v.host.all((e) => e.getAttribute?.('aria-label') === label)[0];
+  const choice = (label, value) => seg(label).byClass('seg-btn').find((b) => b.textContent === value);
+  const row = () => seg('Unseen side').parentNode.parentNode;
+  const [general] = v.host.byClass('ot-general');
+  const picturesHint = () => v.host.byClass('ot-given')[0].byClass('hint')[0].textContent;
+  const refineTitle = () => v.side('Refine this model').title;
+  const go = async () => {
+    v.go.click();
+    await settle();
+    store.jobs = [];
+    await v.update();
+    return hub.bodies.at(-1).params;
+  };
+  // Keep, under Hi3D: the row, its words, the pictures' turns, the button's title, the job
+  assert.equal(row().hidden, false);
+  assert.equal(row().textContent, 'Unseen sideKeepRedraw');
+  assert.equal(choice('Unseen side', 'Keep').classList.contains('on'), true);
+  assert.equal(choice('Unseen side', 'Keep').title, 'What the picture does not show stays as your model has it: only the side it shows is refined.');
+  assert.match(choice('Unseen side', 'Redraw').title, /by guesswork: it usually comes out smoother/);
+  assert.match(picturesHint(), /^The first refinement uses Front and refines the side it shows\. The second uses Back \(if provided\) and refines the back, then the Front again\. Click or drag-drop/);
+  assert.equal(refineTitle(), 'Hi3D refines this model at the 1536 grid, by its Front picture: what that picture does not show stays as it is.');
+  assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep' });
+  // ... under Direct3D-V3, Bold: the row stays, and nothing says the unseen side may change
+  store.project.refine = { refiner: 'direct3d', way: 'bold', unseen: 'keep' };
+  await v.update();
+  assert.equal(row().hidden, false);
+  assert.match(general.textContent, /Bold redraws the side the picture shows: crisper, but its shapes there may change\./);
+  assert.equal(/does not show/.test(general.textContent), false);
+  assert.equal(choice('Way', 'Faithful').title, 'Stays on your model: its shape is sharpened, not changed.');
+  assert.equal(choice('Way', 'Bold').title, 'Bold redraws the side the picture shows: crisper, but its shapes there may change.');
+  assert.equal(refineTitle(), 'Direct3D-V3 redraws this model up to the 1536 grid, by its Front picture: what that picture does not show stays as it is.');
+  assert.deepEqual(await go(), { refine: true, refiner: 'direct3d', refine_way: 'bold', refine_unseen: 'keep' });
+  // Redraw picked: saved in the project at once, nothing asked first; the words say what redrawing does
+  hub.calls = [];
+  choice('Unseen side', 'Redraw').click();
+  await settle();
+  assert.equal(dialog(), undefined);
+  assert.deepEqual([changes(), hub.bodies.at(-1)], [['PATCH /api/projects/Props'], { refine: { unseen: 'redraw' } }]);
+  await v.update();
+  assert.equal(choice('Unseen side', 'Redraw').classList.contains('on'), true);
+  assert.match(general.textContent, /what the front picture does not show - the back, straps, hair - may change/);
+  assert.match(choice('Way', 'Faithful').title, /^Stays on your model where the picture shows it/);
+  assert.match(picturesHint(), /^The first refinement uses Front\. The second uses Back \(if provided\), then the Front again\. Click/);
+  assert.equal(refineTitle(), 'Direct3D-V3 redraws this model up to the 1536 grid, by its Front picture.');
+  assert.deepEqual(await go(), { refine: true, refiner: 'direct3d', refine_way: 'bold', refine_unseen: 'redraw' });
+  store.project.refine = { refiner: 'direct3d', way: 'faithful', unseen: 'redraw' };
+  assert.deepEqual(await go(), { refine: true, refiner: 'direct3d', refine_way: 'faithful', refine_unseen: 'redraw' });
+});
+
+test('a refined model’s record says which refiner made it, and whether it kept the side its picture did not show', async () => {
+  const p = prop(1, { refined: 2, mesh: { refined: { passes: [1536, 1536], refiners: ['hi3d', 'direct3d'],
+    unseen: ['redraw', 'keep'], kept: [{ glb: 'mesh/refined-1.glb' }, null], current: 2 } } });
+  const v = await mount([p]);
+  assert.match(v.host.textContent, /Refined byDirect3D-V3Refined at1536Read byFrontUnseen sideKept/);
+  assert.deepEqual(refinedBy(p), ['hi3d', 'direct3d']);
+  assert.deepEqual(refinedBy(prop(1, { refined: 2 })), ['hi3d', 'hi3d'], 'a pass noted before the choice: Hi3D');
 });

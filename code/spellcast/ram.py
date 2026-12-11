@@ -86,3 +86,114 @@ def total_mb() -> int | None:
     so a little under the 16 / 24 / 32 GB on the box. None when the system does not say."""
     both = total_and_free()
     return None if both is None else both[0] // 2 ** 20
+
+
+# Windows lets programs commit no more than its RAM and page files hold together (the commit limit). A process is
+# charged for its private memory, its page-locked memory AND its video memory: a cudaMalloc beyond what is left fails
+# although the card has room. A page file that Windows manages grows towards three times the RAM (no more than an
+# eighth of its drive, and as far as the drive has room) when programs need it; one of a size set by hand grows to
+# the maximum set, a fixed one never: a small fixed page file is what makes the limit tight. Linux hands out memory
+# as it is used and charges nothing for video memory, so there is no such limit to plan for (page-locked memory
+# stays bounded by free RAM).
+# For tests, SPELLCAST_COMMIT_LIMIT_MB holds each process to a limit of its own, as a Windows job object can: Windows'
+# figures do not show a job's limit, so the processes held to one are told this way.
+COMMIT_LIMIT_ENV = "SPELLCAST_COMMIT_LIMIT_MB"
+PAGING_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
+MANAGED_GROWTH = 3                  # times the RAM: a managed page file's largest size ...
+MANAGED_LEAST_MB = 4096             # ... at the least this ...
+MANAGED_DRIVE_SHARE = 8             # ... and no more than its drive's size divided by this
+DRIVE_KEPT_MB = 1024                # what a page file's growth leaves free on its drive
+
+
+class _Counters(ctypes.Structure):
+    """Windows' PROCESS_MEMORY_COUNTERS_EX."""
+    _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong)] + \
+               [(name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                     "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                                     "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                                                     "PrivateUsage")]
+
+
+def committed_mb(pid: int | None = None) -> int | None:
+    """MB a process (None: this one) has committed - Windows only; None elsewhere or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    kernel32, psapi = ctypes.WinDLL("kernel32"), ctypes.WinDLL("psapi")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(-1) if pid is None else ctypes.c_void_p(kernel32.OpenProcess(0x1000, False, pid))
+    if not handle.value:
+        return None
+    counters = _Counters()
+    counters.cb = ctypes.sizeof(counters)
+    try:
+        if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return None
+        return counters.PrivateUsage // 2 ** 20
+    finally:
+        if pid is not None:
+            kernel32.CloseHandle(handle)
+
+
+def page_files() -> list[str]:
+    """Windows' page file settings, one "<path> <least MB> <most MB>" each ("0 0": managed by Windows; "?:\\..." alone:
+    managed on every drive); [] when there is none or the setting cannot be read."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PAGING_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "PagingFiles")
+    except OSError:
+        return []
+    return [entry for entry in (value if isinstance(value, list) else [value]) if entry.strip()]
+
+
+def _on_disk(path: str) -> tuple[int, int, int]:
+    """(The page file's size now, its drive's free room, its drive's size), in MB."""
+    import shutil
+    try:
+        size = os.stat(path).st_size // 2 ** 20
+    except OSError:
+        size = 0
+    try:
+        usage = shutil.disk_usage(os.path.splitdrive(path)[0] + "\\")
+    except OSError:
+        return size, 0, 0
+    return size, usage.free // 2 ** 20, usage.total // 2 ** 20
+
+
+def page_file_growth_mb(settings: list[str], ram_mb: int, on_disk=_on_disk) -> int:
+    """MB the page files can still grow by (see COMMIT_LIMIT_ENV's words): settings as page_files gives them,
+    on_disk(path) -> (size now, drive free, drive size)."""
+    growth = 0
+    for entry in settings:
+        words = entry.split()
+        path = words[0] if words else ""
+        if path.startswith("?:"):
+            path = os.environ.get("SystemDrive", "C:") + path[2:]
+        least, most = (int(words[1]), int(words[2])) if len(words) >= 3 and words[1].isdigit() and \
+            words[2].isdigit() else (0, 0)
+        size, free, drive = on_disk(path)
+        if most == 0:                       # managed by Windows
+            most = min(max(MANAGED_GROWTH * ram_mb, MANAGED_LEAST_MB), drive // MANAGED_DRIVE_SHARE)
+        growth += max(0, min(most - size, free - DRIVE_KEPT_MB))
+    return growth
+
+
+def commit_free_mb() -> int | None:
+    """MB this process may still commit: Windows' commit limit less what every program has committed, plus what the
+    page files can still grow by (and no more than COMMIT_LIMIT_ENV leaves it). None where there is no such limit
+    (Linux) or the system does not say."""
+    if os.name != "nt":
+        return None
+    status = _MemoryStatus()
+    status.dwLength = ctypes.sizeof(_MemoryStatus)
+    try:
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+    except (OSError, AttributeError):
+        return None
+    free = (int(status.ullAvailPageFile) // 2 ** 20
+            + page_file_growth_mb(page_files(), int(status.ullTotalPhys) // 2 ** 20))
+    limit, own = os.environ.get(COMMIT_LIMIT_ENV, "").strip(), committed_mb()
+    if limit.isdigit() and own is not None:
+        free = min(free, max(0, int(limit) - own))
+    return free

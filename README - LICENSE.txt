@@ -5,7 +5,7 @@ The AI tools it runs keep their own licenses. In short, if you want to SELL what
 	-  Pictures from FLUX.3 Klein (optional):         commercial only under US$5 million yearly revenue.
 	-  Pictures from Forge Neo:                       depends on the image model you load.
 
-	-  3D models (Pixal3D, and Hi3D shapes):          fine for commercial work itself, some dependencies are non-commercial.
+	-  3D models (Pixal3D, Hi3D, Direct3D-V3):        fine for commercial work itself, some dependencies are non-commercial.
 
 	-  Retopology with Instant Meshes or LATO.2:      fine for commercial work.
 	-  Retopology with TriFlow:                       non-commercial only.
@@ -33,6 +33,13 @@ This is a plain-language summary, not legal advice. Each tool's own license is i
 
 	Hi3D (Hi3D Open License Agreement Version 1.0) 
 		https://github.com/hi3d-official/Hi3Dv1.0
+
+	Direct3D-V3 (MIT) by DreamTech, its int8 weights packaged by Mostafa Awad, @MostAadTech (MIT)
+		https://github.com/DreamTechAI/Direct3D-V3
+		https://huggingface.co/MostAadTech/Direct3D-V3-int8
+
+	DINOv3, Direct3D-V3's picture encoder (DINOv3 License: its text lies beside the encoder in models\direct3d)
+		https://github.com/facebookresearch/dinov3
 
 	Instant Meshes (BSD-style)
 		https://github.com/IgorAherne/instant-meshes-py

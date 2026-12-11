@@ -31,16 +31,19 @@ class StageError(Exception):
 
 
 class ToolNeedsRestart(StageError):
-    """This prop failed, and the tool must be started afresh before the next one: its GPU context broke (the tool
-    process exits), or it still works on a request the hub gave up on (a timeout). The job runner restarts it,
-    once per job, and goes on with the next prop.
+    """The tool must be started afresh before the next prop: its GPU context broke or it died (`crash`: the process
+    exits, or exited), or it still works on a request the hub gave up on (a timeout). The job runner restarts it and
+    goes on: after a crash - or when the process manager found the tool dead (procman: a fault) - with this prop once
+    more; otherwise this prop fails, and the job goes on with the next one.
 
     From run_batch it ends the whole request: the process is gone, hangs, or still runs another batch. `blame` is
-    the prop that was on the card then, when that is known: the job runner fails it and sends the others again."""
+    the prop that was on the card then, when that is known: the job runner fails it, or after a crash sends it again
+    with the others."""
 
-    def __init__(self, message: str = "", *, blame: str | None = None):
+    def __init__(self, message: str = "", *, blame: str | None = None, crash: bool = False):
         super().__init__(message)
         self.blame = blame
+        self.crash = crash
 
 
 @dataclass
@@ -123,10 +126,10 @@ class BatchContext:
     client: httpx.AsyncClient
     settings: dict[str, Any]                    # merged hub settings
     job_id: str
-    # projects/<project>/temp/<stage>-<job id>/: the tool's scratch space for this job. It exists; on the second
-    # call (attempt 2) it holds what the stopped tool left, which the tool cleans up or continues from.
+    # projects/<project>/temp/<stage>-<job id>/: the tool's scratch space for this job. It exists; on a later call
+    # (attempt 2 or more) it holds what the stopped tool left, which the tool cleans up or continues from.
     work_dir: Path
-    attempt: int                                # 1, or 2 after the tool was started afresh
+    attempt: int                                # 1, then one more each time the tool was started afresh
     cancelled: Callable[[], bool]
     tool_alive: Callable[[], bool]              # the tool's process still runs and has not been asked to stop
     # update(prop_id, state, fraction, message): where the prop is now (not for "done" and "failed")
@@ -187,6 +190,10 @@ class ToolAdapter(abc.ABC):
     # may start early, beside the GPU tool that holds the card, and takes the card at its first job
     # (ProcessManager.claim_gpu).
     gpu_at_start: bool = True
+    # Whether the hub stops the tool when it shows no sign of work for toolwatch.SILENCE_LIMIT seconds while it owes an
+    # answer (procman's watch). False: the watch only notes it in the log, once per process, and the tool's own
+    # timeouts stand - for a tool whose healthy work the watch has not been measured on yet.
+    stopped_when_silent: bool = True
     ui_path: str = "/"      # native UI path relative to base_url (the iframe target)
     # A license the artist must know about when picking the tool, shown by the page (/api/status tools):
     # {"name": "ADPNCL 1.0", "url": "https://...", "noncommercial": True}; "research": True flags a research licence
@@ -258,8 +265,10 @@ class ToolAdapter(abc.ABC):
         ctx.update(..., "cancelled", ...). Returns when every item ended in one of the three; nothing about one
         prop may fail the others. A cancel (ctx.cancelled()) is passed on to the tool, and the props it had
         finished by then are kept. Raises ToolNeedsRestart when the tool must start afresh: the job runner then
-        fails the prop that exception blames, starts the tool again once and calls run_batch a second time
-        (ctx.attempt 2, the same ctx.work_dir) with the props that are left; never after a cancel.
+        fails the prop that exception blames (after a fault: the second time), starts the tool again and calls
+        run_batch once more (ctx.attempt 2 or more, the same ctx.work_dir) with the props that are left; never after a
+        cancel. A tool the process manager found dead (a fault) is no longer ctx.tool_alive(): run_batch notices it
+        at its next look and raises ToolNeedsRestart.
         """
         raise NotImplementedError(f"{type(self).__name__} does not run the {ctx.stage} stage for all props at once")
 

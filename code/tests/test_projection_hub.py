@@ -12,6 +12,7 @@ import asyncio
 import importlib
 import io
 import json
+import logging
 import os
 import re
 import struct
@@ -929,6 +930,21 @@ def test_launcher_runs_one_bake_at_a_time_and_cancel_kills_it(launcher: Any) -> 
         pids.append(others.tasks[task].proc.pid)
     assert not any(pid_alive(pid) for pid in pids)
     assert sorted(p.name for p in (prop_dir / "projection").iterdir()) == ["bake_001"]
+
+
+def test_launcher_writes_no_line_per_request(launcher: Any) -> None:
+    """The hub's watch reads a tool's console writes as work: the server's access log stays quiet, its other logs
+    do not."""
+    module = launcher[0]
+    access = logging.getLogger("uvicorn.access")
+    filters = list(access.filters)
+    try:
+        module.quiet_access_log()
+        record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '"GET /spellcast/bake/1" 200', (), None)
+        assert not access.filter(record)
+        assert logging.getLogger("uvicorn.error").filter(record)
+    finally:
+        access.filters[:] = filters
 
 
 def test_launcher_reports_what_went_wrong(launcher: Any) -> None:

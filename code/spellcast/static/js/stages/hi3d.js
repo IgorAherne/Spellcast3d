@@ -41,7 +41,7 @@ export function hi3dNote(status, without) {
   const size = sizeOf(hi3d);
   if (hi3d.downloading) {
     const f = hi3d.total_bytes ? hi3d.done_bytes / hi3d.total_bytes : null;
-    return { text: hi3d.waiting ? 'Hi3D’s AI models wait for the installer to finish…'
+    return { text: hi3d.waiting ? 'Hi3D’s AI models wait while Direct3D-V3’s download brings a file both use…'
       : `Downloading Hi3D’s AI models (${size})…${f == null ? '' : ` ${Math.round(f * 100)}%`}`,
     button: null, failed: false, fraction: f };
   }
@@ -51,11 +51,11 @@ export function hi3dNote(status, without) {
 }
 
 /**
- * The note a stage's panel shows while Hi3D cannot work yet: hi3dNote's words, the download's progress, and the
- * button that starts the download (again). sync(note): what to show, or null to hide it. changed(): after the button
- * was pressed and the hub has answered.
+ * The note a stage's panel shows while Hi3D (or Direct3D-V3: direct3d.js) cannot work yet: hi3dNote's words, the
+ * download's progress, and the button that starts the download (again): `start`, Hi3D's unless given. sync(note): what
+ * to show, or null to hide it. changed(): after the button was pressed and the hub has answered.
  */
-export function hi3dDownloadNote(changed = () => {}) {
+export function hi3dDownloadNote(changed = () => {}, start = downloadHi3d) {
   const text = h('span');
   const bar = progressBar(0);
   const words = h('span');
@@ -66,7 +66,7 @@ export function hi3dDownloadNote(changed = () => {}) {
     onclick: async () => {
       if (asking) return;
       asking = btn.disabled = true;
-      await attempt(() => downloadHi3d());
+      await attempt(() => start());
       asking = false;
       changed();
     },

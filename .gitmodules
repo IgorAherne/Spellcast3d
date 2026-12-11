@@ -34,3 +34,9 @@
 	branch = spellcast3d
 	ignore = untracked
 	shallow = true
+[submodule "direct3d"]
+	path = code/direct3d
+	url = https://github.com/IgorAherne/Direct3D-V3.git
+	branch = spellcast3d
+	ignore = untracked
+	shallow = true

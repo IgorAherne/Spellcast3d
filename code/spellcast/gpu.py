@@ -187,6 +187,14 @@ def primary_gpu() -> GpuInfo | None:
     return next((card for card in gpus if decided is not None and _identity(card) == decided[0]), None)
 
 
+def nvml_card() -> str | None:
+    """The tools' card as vram.card names it (its UUID, else nvidia-smi's number), or None when no card answers."""
+    decided = _decided or _decide(query_gpus())
+    if decided is None:
+        return None
+    return decided[0][1:] if decided[0].startswith("#") else decided[0]
+
+
 def tools_env() -> dict[str, str]:
     """What tells a tool's process which card to use, for its environment: nothing on a PC with one card. With
     several, CUDA is shown the picked card alone, by its UUID - CUDA numbers cards by speed, nvidia-smi by slot, so

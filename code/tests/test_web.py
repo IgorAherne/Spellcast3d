@@ -460,6 +460,55 @@ def test_the_passes_a_refinement_runs_are_the_hubs() -> None:
                     for mesh in meshes]
 
 
+def test_the_refiner_and_its_stages_are_the_hubs() -> None:
+    """rules.js REFINERS / DIRECT3D_WAYS / direct3dStages / refinedBy == projects.REFINERS / DIRECT3D_WAYS /
+    direct3d_stages / refined_by, for each way and grid and for records with and without refiners; the page's sizes of
+    Direct3D-V3's downloads are the hub's."""
+    from spellcast.install import models
+    from spellcast.projects import DIRECT3D_WAYS, REFINERS, direct3d_stages, refined_by
+
+    asks = [[way, grid] for way in (*DIRECT3D_WAYS, None, "wild") for grid in (1024, 1536)]
+    meshes = [{"refined": refined} for refined in (None, {"passes": [1536]}, {"passes": [1024, 1536]},
+                                                   {"passes": [1536, 1536], "refiners": ["direct3d"]},
+                                                   {"passes": [1536], "refiners": ["direct3d"]},
+                                                   {"passes": [1536], "refiners": ["vecshape"]})]
+    script = (f"import {{ REFINERS, DIRECT3D_WAYS, direct3dStages, refinedBy }} from {json.dumps(RULES.as_uri())};\n"
+              f"console.log(JSON.stringify([REFINERS, DIRECT3D_WAYS, {json.dumps(asks)}"
+              f".map(([way, grid]) => direct3dStages(way, grid)), {json.dumps(meshes)}"
+              f".map((mesh) => refinedBy({{ mesh }}))]));")
+    run = _node("--input-type=module", "-e", script)
+    assert run.returncode == 0, run.stderr
+    refiners, ways, stages, by = json.loads(run.stdout)
+    assert (tuple(refiners), tuple(ways)) == (REFINERS, DIRECT3D_WAYS)
+    assert stages == [list(direct3d_stages(way, grid)) for way, grid in asks]
+    assert by == [refined_by(mesh) for mesh in meshes]
+    sizes = {model: sum(size for size, _sha in models.direct3d_manifest(model == "direct3d_bold").values())
+             for model in ("direct3d", "direct3d_bold")}
+    direct3d_js = (RULES.parent / "direct3d.js").read_text(encoding="utf-8")
+    assert f"const DIRECT3D_BYTES = {{ direct3d: {sizes['direct3d']:_}, direct3d_bold: {sizes['direct3d_bold']:_} }};" \
+        in direct3d_js
+
+
+def test_what_a_refinement_did_with_the_unseen_side_is_the_hubs() -> None:
+    """rules.js REFINE_UNSEEN / refinedUnseen == projects.REFINE_UNSEEN / refined_unseen: records without the choice,
+    with it for some passes or all, with a value that is none, and with one that is no list."""
+    from spellcast.projects import REFINE_UNSEEN, refined_unseen
+
+    meshes = [{"refined": refined} for refined in (None, {"passes": [1536]}, {"passes": [1024, 1536]},
+                                                   {"passes": [1536, 1536], "unseen": ["keep"]},
+                                                   {"passes": [1536, 1536], "unseen": ["redraw", "keep"]},
+                                                   {"passes": [1536], "unseen": ["guess"]},
+                                                   {"passes": [1536], "unseen": "keep"})]
+    script = (f"import {{ REFINE_UNSEEN, refinedUnseen }} from {json.dumps(RULES.as_uri())};\n"
+              f"console.log(JSON.stringify([REFINE_UNSEEN, {json.dumps(meshes)}.map((mesh) => refinedUnseen({{ mesh }}))]));")
+    run = _node("--input-type=module", "-e", script)
+    assert run.returncode == 0, run.stderr
+    known, page = json.loads(run.stdout)
+    assert tuple(known) == REFINE_UNSEEN
+    assert page == [refined_unseen(mesh) for mesh in meshes]
+    assert page[3] == ["redraw", "keep"], "a pass from before the choice redrew it"
+
+
 def test_whether_a_refinement_makes_the_texture_again_is_the_hubs() -> None:
     """rules.js refineTextured == projects.refine_textured: a model made here, with or without its texture (always:
     its pictures paint it); the artist's own with or without a base colour map, as imported - also when it is the

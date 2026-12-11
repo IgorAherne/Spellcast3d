@@ -324,7 +324,7 @@ test('Hi3D\'s AI models missing: the panel says so, its button starts their down
     text: 'Downloading Hi3D’s AI models (11.4 GB)… 40%', button: null, failed: false, fraction: 0.4,
   }, 'the download runs');
   assert.deepEqual(shapeNote(prop('hi3d'), status({ ...missing, downloading: true, waiting: true })), {
-    text: 'Hi3D’s AI models wait for the installer to finish…', button: null, failed: false, fraction: 0,
+    text: 'Hi3D’s AI models wait while Direct3D-V3’s download brings a file both use…', button: null, failed: false, fraction: 0,
   });
   assert.deepEqual(shapeNote(prop('hi3d'), status({ ...missing, available: true, finishing: true, done_bytes: HI3D_BYTES })), {
     text: 'Hi3D’s AI models are here. Measuring its convolutions on the graphics card (a few minutes; keep heavy programs closed)…',

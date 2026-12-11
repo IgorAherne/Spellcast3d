@@ -72,6 +72,7 @@ class Lato2Adapter(ToolAdapter):
     role = "retopology tool"
     stage = "retopo"
     uses_gpu = True
+    stopped_when_silent = False      # its silences are noted, never stopped (ToolAdapter.stopped_when_silent)
     ui_path = "/spellcast/health"      # no page of its own
     license = LICENSE
 
@@ -218,7 +219,8 @@ class Lato2Adapter(ToolAdapter):
             # "restart": the graphics card stopped answering LATO.2 after an error (the process exits); "busy": it
             # still works on a mesh the hub gave up on. Either way the next prop needs a fresh LATO.2.
             raise ToolNeedsRestart(detail if isinstance(detail, str) and detail else
-                                   "LATO.2 has to start again after an error. Make this clean mesh again.")
+                                   "LATO.2 has to start again after an error. Make this clean mesh again.",
+                                   crash=kind == "restart")
         if kind == "oom":
             raise StageError("LATO.2 ran out of GPU memory. Close other programs that use the graphics card "
                              "(games, video tools, other AI apps), ask for fewer vertices, and try again.")

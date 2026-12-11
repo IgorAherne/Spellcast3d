@@ -29,11 +29,13 @@ Before a job runs, its tool takes the graphics card (procman.claim_gpu): the GPU
 then, not when the job's tool starts, so a tool that touches the card only when a job begins (Pixal3D) may already
 have started beside it, early.
 
-When the tool stops in the middle of a job (it crashed, or a prop raised ToolNeedsRestart: its GPU context
-broke, or it may still be at a prop the hub gave up on), it is started afresh once per job and the job goes
-on with the next prop. A batch job fails the prop that was on the card then (it is not sent a second
-time: a prop that crashes the tool would do it again) and sends the others once more, into the same
-scratch folder, so the tool can go on from what it had saved there. A cancelled job never starts its tool
+When the tool stops in the middle of a job, it is started afresh and the job goes on. After a fault - it crashed, or
+stopped answering (procman's watch), or its GPU context broke - the prop it was working on is tried once more (the
+job says so meanwhile, and warns of it afterwards); a prop that faults the tool twice fails, with the common causes
+for the artist to check. After anything else (it may still be at a prop the hub gave up on: a timeout) that prop
+fails and the job goes on with the next one. A tool that stopped MAX_STOPS times without making anything in between
+is not started again in the job: the props left fail. A batch job sends the props that are left once more, into
+the same scratch folder, so the tool can go on from what it had saved there. A cancelled job never starts its tool
 again.
 
 A tool may take the props a job has made through one more pass together, once the last of them is made
@@ -45,23 +47,114 @@ into whatever becomes of the pass.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
+import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, TypeVar
 
 import httpx
 
-from . import paths
+from . import gpu, paths, ram, toolwatch, vram
 from .adapters import base
 from .adapters.base import (AfterContext, BatchContext, BatchItem, StageContext, StageError, ToolAdapter,
                             ToolNeedsRestart)
-from .procman import READY, ProcessManager, ToolError, ToolProcess
+from .procman import READY, ProcessManager, ToolError, ToolProcess, descendants
 from .projects import ProjectError, ProjectStore, check_retopo_settings, chosen_tool, now_iso
 from .settings import SettingsStore
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
+
+# A GPU job's warning when other programs hold more than vram.SHARED_WARN_MB of the card as it starts.
+SHARED_CARD = ("Other programs use {others:.1f} GB of the graphics card's {total:.0f} GB, so this may run slower. "
+               "Closing the ones that use it (games, browsers with 3D tabs, other AI tools) gives Spellcast3D the "
+               "whole card.")
+
+
+# A tool that faulted (procman: it crashed, or stopped answering) while it worked on a prop, in the artist's words
+# (fault_words): what happened ({what}; after a crash the tool's own words for it: {cause}), what the job does about
+# it, what it says afterwards, and what may help when it happens again ({advice}: _advice).
+FAULTED = {toolwatch.CRASHED: "stopped with an error", toolwatch.SILENT: "stopped answering"}
+RETRYING = "{name} {what}. Starting it again and trying once more…"
+RETRIED = ("{name} {what} while making this prop{cause}, so it was started again and the prop was made on the second "
+           "try. {advice}")
+TWICE = "{name} {what} twice while making this prop{cause}. {advice} Then make it again."
+# A tool that stopped this many times in a job without making anything in between is not started again in it: a prop
+# that faults it twice still lets the props after it have a fresh start, a card that faults at every prop ends the job.
+MAX_STOPS = 3
+GIVEN_UP = ("{name} {what} " + str(MAX_STOPS) + " times in a row{cause}, so it was not started again for this prop. "
+            "{advice} Then make it again.")
+NOT_RESTARTED = ("{name} {what} while making this prop{cause}, and it could not be started again. {advice} Then make "
+                 "it again.")
+# A prop that failed when its tool stopped without a fault (a timeout, an answer that it must start again)
+NOT_REACHED = "{name} stopped before this prop's turn. Check its log, then run this prop again."
+BLAMED = "{name} stopped while working on this prop. Check its log (Settings > Debugging), then make this prop again."
+# What may help: for a tool on the graphics card the card's usual troubles, as possibilities; for one off it, its log;
+# where the crash's own words say it ran out of memory, less of it in use.
+ON_CARD = ("It may come from the graphics card: other programs using it, an old graphics driver, or a GPU overclock or "
+           "undervolt. Restarting the computer clears a driver that stays broken.")
+OFF_CARD = "Its log is in Settings > Debugging."
+MEMORY_ON_CARD = "Close other programs that use the graphics card or the computer's memory, or ask for less."
+MEMORY_OFF_CARD = "Close other programs that use the computer's memory, or ask for less."
+FAULT_WORD_WAIT = 2.0       # seconds the process manager's word on a dropped connection is waited for
+
+
+def fault_words(template: str, adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
+    """One of the templates above for a fault of the adapter's tool."""
+    return template.format(name=adapter.display_name, what=FAULTED.get(fault.kind, FAULTED[toolwatch.CRASHED]),
+                           cause=f" ({fault.cause})" if fault.cause else "", advice=_advice(adapter, fault))
+
+
+def _advice(adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
+    if fault.out_of_memory():
+        return MEMORY_ON_CARD if adapter.uses_gpu else MEMORY_OFF_CARD
+    return ON_CARD if adapter.uses_gpu else OFF_CARD
+
+
+def not_made(adapter: ToolAdapter, stops: int, fault: toolwatch.Fault | None, tried: toolwatch.Fault | None) -> str:
+    """Why a prop fails that its tool was not started again for (the per-prop and the batch path): it was cut short by
+    a fault (`tried`) and the tool could not start again; the tool stopped MAX_STOPS times without making anything in
+    between, the last time by `fault`; or it stopped otherwise before the prop's turn."""
+    if tried is not None and stops < MAX_STOPS:
+        return fault_words(NOT_RESTARTED, adapter, tried)
+    if fault is not None and stops >= MAX_STOPS:
+        return fault_words(GIVEN_UP, adapter, fault)
+    return NOT_REACHED.format(name=adapter.display_name)
+
+
+def card_shared_words() -> str | None:
+    """SHARED_CARD for the tools' card as it is now, or None: other programs hold less, or it cannot be told."""
+    which = gpu.nvml_card()
+    found = vram.others_mb([os.getpid(), *descendants(os.getpid())], which) if which is not None else None
+    if found is None or found[0] <= vram.SHARED_WARN_MB:
+        return None
+    return SHARED_CARD.format(others=found[0] / 1024, total=found[1] / 1024)
+
+
+# A GPU job's warning when Windows can let Spellcast3D commit less than its card's size and COMMIT_SPARE_MB (the image
+# engine's own share and margin, spellcast/ram.py): the engine then holds less of the card than it has (slower), and
+# a tool that cannot plan for it may fail to allocate.
+COMMIT_SPARE_MB = 6144
+COMMIT_SHORT = ("Windows can let Spellcast3D use only {have:.1f} GB of memory (its RAM and page file together, beyond "
+                "what other programs hold), less than the {need:.0f} GB the graphics card's work needs, so this may "
+                "run slower or fail. A page file that Windows manages, or a larger one, gives it room (System > "
+                "About > Advanced system settings > Performance > Virtual memory).")
+
+
+def commit_short_words() -> str | None:
+    """COMMIT_SHORT as Windows' commit is now (what it can still commit, and what Spellcast3D's processes hold
+    already), or None: enough, or it cannot be told (Linux has no such limit)."""
+    which = gpu.nvml_card()
+    memory = vram.card(which) if which is not None else None
+    free = ram.commit_free_mb() if memory is not None else None
+    if free is None:
+        return None
+    have = free + sum(ram.committed_mb(pid) or 0 for pid in (os.getpid(), *descendants(os.getpid())))
+    need = memory.total_mb + COMMIT_SPARE_MB
+    return COMMIT_SHORT.format(have=have / 1024, need=need / 1024) if have < need else None
 
 JOB_HISTORY = 50
 IDLE_POLL = 1.0     # seconds between looks at the queued jobs while some wait for an installation
@@ -153,6 +246,10 @@ class Job:
     part: dict[str, Any] | None = None
     loading: str | None = None
     work: str | None = None
+
+    def warn(self, prop_id: str, text: str) -> None:
+        """What the artist should know about the prop's result, after what was said of it already."""
+        self.warnings[prop_id] = " ".join(words for words in (self.warnings.get(prop_id), str(text)) if words)
 
     def made(self) -> float:
         """How much of the job's props' bars their making has filled once they ended (making)."""
@@ -315,6 +412,7 @@ class JobQueue:
                   params=dict(params or {}))
         self._jobs[job.id] = job
         self._drop_handoff()        # the job's own tool takes the card: no early start of another meanwhile
+        self.procman.drop_early_starts()
         self._wake.set()
         self._prune()
         log.info("Job %s queued: %s with %s for %d prop(s) in %s", job.id, stage, tool_id, len(prop_ids), project)
@@ -514,6 +612,10 @@ class JobQueue:
             self._finish(job, CANCELLED, "Cancelled.")
             return
         batch = job.stage in adapter.batch_stages
+        if adapter.uses_gpu:        # (read while the job still starts: once it runs, its props are at work)
+            for words in (await asyncio.to_thread(card_shared_words), await asyncio.to_thread(commit_short_words)):
+                for prop_id in job.prop_ids if words else ():
+                    job.warn(prop_id, words)
         job.status = RUNNING
         after = False
         over = None if batch else await self._ahead(job, adapter)
@@ -554,40 +656,58 @@ class JobQueue:
         StageContext.release: Omni-Texture's last projection and GLB) is left to finish behind: the next prop goes to
         the card at once, and the props behind queue up, as many as there are (the Instant Meshes server takes the
         unwraps one after the other; job.behind says which). A restart of the tool, a cancel and the end of the job
-        wait for them all."""
-        tool_id = adapter.tool_id
-        restart = False         # the tool must start afresh before the next prop (ToolNeedsRestart)
-        restarted = False       # it did once in this job: a tool that keeps failing is not started again and again
-        behind: list[asyncio.Task[bool]] = []        # the props before, still finishing on the CPU
-        task: asyncio.Task[bool] | None = None       # the prop on the card
+        wait for them all.
 
-        async def settle() -> bool:
+        The tool is started afresh when it stopped or a prop needs it (the module doc), unless it stopped MAX_STOPS
+        times without making anything in between (`stops`): then the props left fail. A prop a fault cut short goes
+        first again, once (`tried`)."""
+        tool_id = adapter.tool_id
+        waiting = collections.deque(job.prop_ids)
+        # The tool must start afresh before the next prop: True, or the fault that made it so (_run_prop)
+        restart: toolwatch.Fault | bool = False
+        stops = 0               # how often it stopped since it last made something
+        given_up = False        # it is not started again in this job: the props left fail (not_made)
+        fault: toolwatch.Fault | None = None            # the fault it last stopped by
+        tried: dict[str, toolwatch.Fault] = {}          # the props a fault cut short once, and that fault
+        behind: list[asyncio.Task[toolwatch.Fault | bool]] = []     # the props before, still finishing on the CPU
+        task: asyncio.Task[toolwatch.Fault | bool] | None = None    # the prop on the card
+
+        async def settle() -> toolwatch.Fault | bool:
             """Waits for the props behind (-> whether one left the tool needing a fresh start)."""
             waited, behind[:] = list(behind), []
-            return any([await t for t in waited])
+            return next((r for r in [await t for t in waited] if r), False)
 
         try:
-            order = list(job.prop_ids)
-            for index, prop_id in enumerate(order):
+            while waiting:
+                prop_id = waiting[0]
                 if job.cancel_requested:
                     break
-                if restart or not tp.alive() or tp.state != READY:
+                if not given_up and (restart or not tp.alive() or tp.state != READY):
                     restart = await settle() or restart
-                    fresh = None if restarted else await self._restart_tool(job, adapter)
-                    restarted, restart = True, False
-                    if job.cancel_requested:
-                        break
-                    if fresh is None:
-                        job.errors[prop_id] = (f"{adapter.display_name} stopped before this prop's turn. "
-                                               f"Check its log, then run this prop again.")
-                        job.ended[prop_id] = base.PROP_FAILED
-                        job.done += 1
-                        continue
-                    tp = fresh
+                    fault = restart if isinstance(restart, toolwatch.Fault) else None
+                    stops += 1
+                    started = None
+                    if stops < MAX_STOPS:
+                        again = prop_id in tried and fault is not None
+                        started = await self._restart_tool(
+                            job, adapter, fault_words(RETRYING, adapter, fault) if again else None)
+                        if job.cancel_requested:
+                            break
+                    if started is None:
+                        given_up = True
+                    else:
+                        tp, restart = started, False
+                if given_up:
+                    waiting.popleft()
+                    job.errors[prop_id] = not_made(adapter, stops, fault, tried.get(prop_id))
+                    job.ended[prop_id] = base.PROP_FAILED
+                    job.done += 1
+                    continue
+                waiting.popleft()
                 released = asyncio.Event()
-                following = order[index + 1] if index + 1 < len(order) else None
-                task = asyncio.create_task(self._run_prop(job, adapter, tp, prop_id, released, following),
-                                           name=f"prop-{prop_id}")
+                task = asyncio.create_task(
+                    self._run_prop(job, adapter, tp, prop_id, released, waiting[0] if waiting else None,
+                                   tried.get(prop_id)), name=f"prop-{prop_id}")
                 freed = asyncio.ensure_future(released.wait())
                 try:
                     await asyncio.wait({task, freed}, return_when=asyncio.FIRST_COMPLETED)
@@ -595,9 +715,14 @@ class JobQueue:
                     freed.cancel()
                 if task.done():
                     restart = task.result()
+                    if prop_id not in job.ended and isinstance(restart, toolwatch.Fault):
+                        tried[prop_id] = restart        # cut short by a fault: once more, before the others
+                        waiting.appendleft(prop_id)
                 else:
                     behind.append(task)             # let go of the tool: the next prop takes the card now
-            restart = await settle() or restart
+                if released.is_set() or job.ended.get(prop_id) == base.PROP_DONE:
+                    stops = 0                       # the tool made something
+            restart = await settle() or restart or given_up
         except asyncio.CancelledError:          # the hub closes: no prop's task is left behind
             left = [t for t in (*behind, task) if t is not None and not t.done()]
             for t in left:
@@ -683,19 +808,16 @@ class JobQueue:
             job.current_prop = current if current in job.props else None
             self._tally(job)
 
-        def warn(prop_id: str, text: str) -> None:      # (after what its own stage said, if anything)
-            job.warnings[prop_id] = " ".join(words for words in (job.warnings.get(prop_id), str(text)) if words)
-
         return AfterContext(project=job.project, stage=job.stage, settings=self.settings.get(),
-                            cancelled=lambda: job.cancel_requested, update=update, finish=finish, warn=warn,
+                            cancelled=lambda: job.cancel_requested, update=update, finish=finish, warn=job.warn,
                             set_part=set_part, lend_card=self.procman.lend_card)
 
     # ---- a job whose tool takes all the props at once -------------------------------------------
     async def _run_batch(self, job: Job, adapter: ToolAdapter, tp: ToolProcess) -> None:
         """All the job's props in one request to the tool (ToolAdapter.run_batch), which reports each of them
-        as it goes (Job.props). When the tool has to start afresh (ToolNeedsRestart), the prop that was on the
-        card is failed and the others are sent once more, to the same scratch folder; a second time fails
-        them. After a cancel (the artist's, or the tool being stopped in Settings > Debugging) nothing is
+        as it goes (Job.props). When the tool has to start afresh (ToolNeedsRestart), the props that are left are
+        sent once more, to the same scratch folder - the one that was on the card only after a fault, once
+        (_after_restart). After a cancel (the artist's, or the tool being stopped in Settings > Debugging) nothing is
         started or sent again. The scratch folder goes when the job ends, however it ends."""
         tool_id, name = adapter.tool_id, adapter.display_name
         job.work = f"{job.stage}-{job.id}"
@@ -714,14 +836,18 @@ class JobQueue:
                     self._prop_failed(job, prop_id, words)
                 return
             items = await self._batch_items(job)
-            for attempt in (1, 2):
-                if job.cancel_requested or not items:
-                    break
+            tried: dict[str, toolwatch.Fault] = {}      # the props a fault cut short once, and that fault
+            stops, attempt = 0, 0
+            while items and not job.cancel_requested:
+                attempt += 1
+                proc, made = tp.proc, self._made(job)
                 try:
                     await adapter.run_batch(self._batch_context(job, tp, work, attempt), items)
                     break
                 except ToolNeedsRestart as stop:
-                    fresh, items = await self._after_restart(job, adapter, stop, items, attempt)
+                    stops = 1 if self._made(job) > made else stops + 1
+                    fault = await self._fault_of(job, tp, proc, stop, None)
+                    fresh, items = await self._after_restart(job, adapter, stop, fault, items, stops, tried)
                     if fresh is None:
                         break
                     tp = fresh
@@ -732,6 +858,9 @@ class JobQueue:
                     self._fail_left(job, words)
                     break
             self._fail_left(job, f"{name} did not make this prop. Check its log, then run this prop again.")
+            for prop_id, fault in tried.items():
+                if job.props[prop_id]["state"] == base.PROP_DONE:
+                    job.warn(prop_id, fault_words(RETRIED, adapter, fault))
         except asyncio.CancelledError:
             closing = True
             raise
@@ -743,38 +872,48 @@ class JobQueue:
             self._tally(job)
             await self._drop_work_dir(job, retry=not closing)
 
-    async def _after_restart(self, job: Job, adapter: ToolAdapter, stop: ToolNeedsRestart, items: list[BatchItem],
-                             attempt: int) -> tuple[ToolProcess | None, list[BatchItem]]:
-        """The tool stopped in the middle of the batch: fail the prop it was on, let the props that are left wait
-        again, and start it afresh for them -> (the fresh tool, those props). The tool is left stopped and nothing
-        is sent again (None) when this was already the second try, when nothing is left to make, when it could not
-        start, or when the job was cancelled meanwhile."""
+    async def _after_restart(self, job: Job, adapter: ToolAdapter, stop: ToolNeedsRestart,
+                             fault: toolwatch.Fault | None, items: list[BatchItem], stops: int,
+                             tried: dict[str, toolwatch.Fault]) -> tuple[ToolProcess | None, list[BatchItem]]:
+        """The tool stopped in the middle of the batch (`fault`: it faulted, _fault_of): the prop it was on is sent
+        once more after a fault (`tried`), else - or the second time - it fails; the props that are left wait again,
+        and the tool starts afresh for them -> (the fresh tool, those props). The tool is left stopped and nothing is
+        sent again (None) when it stopped MAX_STOPS times without making anything in between (`stops`), when nothing
+        is left to make, when it could not start, or when the job was cancelled meanwhile."""
         name = adapter.display_name
-        log.warning("Job %s: %s has to start afresh (%s)", job.id, name, stop)
+        log.warning("Job %s: %s has to start afresh (%s%s)", job.id, name, stop, f"; {fault.kind}" if fault else "")
         if job.cancel_requested:
             await self.procman.stop(adapter.tool_id)
             return None, []
-        if stop.blame in job.props:
-            self._prop_failed(job, stop.blame, f"{name} stopped while working on this prop. Check its log "
-                                               f"(Settings > Debugging), then make this prop again.")
+        retry = None
+        if stop.blame in job.props and fault is not None and stop.blame not in tried:
+            retry = tried[stop.blame] = fault
+        elif stop.blame in job.props:
+            self._prop_failed(job, stop.blame, self._twice(adapter, fault) if fault is not None else
+                              BLAMED.format(name=name))
         left = [item for item in items if job.props[item.prop_id]["state"] not in ENDED]
+        retrying = fault_words(RETRYING, adapter, retry) if retry is not None else None
         for item in left:
-            job.props[item.prop_id] = _prop_entry(base.WAITING)
+            job.props[item.prop_id] = _prop_entry(base.WAITING, 0.0, retrying if item.prop_id == stop.blame else "")
         job.part = job.loading = job.current_prop = None
         self._tally(job)
-        if attempt == 1 and left:
-            fresh = await self._restart_tool(job, adapter)
-        else:       # it broke twice, or nothing is left to make: the next job starts it afresh
+        if stops < MAX_STOPS and left:
+            fresh = await self._restart_tool(job, adapter, retrying)
+        else:       # it keeps stopping, or nothing is left to make: the next job starts it afresh
             fresh = None
             await self.procman.stop(adapter.tool_id)
         if job.cancel_requested:
             return None, []
         if fresh is None:
             for item in left:
-                self._prop_failed(job, item.prop_id, f"{name} stopped before this prop's turn. Check its log, "
-                                                     f"then run this prop again.")
+                self._prop_failed(job, item.prop_id, not_made(adapter, stops, fault, tried.get(item.prop_id)))
             return None, []
         return fresh, left
+
+    @staticmethod
+    def _made(job: Job) -> int:
+        """How many of a batch job's props are made so far."""
+        return sum(1 for entry in job.props.values() if entry["state"] == base.PROP_DONE)
 
     def _fail_left(self, job: Job, message: str) -> None:
         """Fail every prop of a batch job that has not ended yet; a job that is being cancelled says nothing
@@ -877,12 +1016,13 @@ class JobQueue:
             await asyncio.sleep(WORK_DIR_RETRY)
         log.info("Job %s: its work folder %s is still in use; it is removed later", job.id, work)
 
-    async def _restart_tool(self, job: Job, adapter: ToolAdapter) -> ToolProcess | None:
+    async def _restart_tool(self, job: Job, adapter: ToolAdapter, words: str | None = None) -> ToolProcess | None:
         """Stop the job's tool (it may be half-dead, or still at a prop the hub gave up on) and start it afresh, for
-        the next prop -> it, or None when it could not start (or the job was cancelled meanwhile)."""
+        the next prop -> it, or None when it could not start (or the job was cancelled meanwhile). `words`: what the
+        job says meanwhile, when there is more to say than that it starts again (RETRYING)."""
         tool_id = adapter.tool_id
         log.info("Job %s: starting %s again for the next prop", job.id, adapter.display_name)
-        job.message = f"Starting {adapter.display_name} again…"
+        job.message = words or f"Starting {adapter.display_name} again…"
         try:
             await self.procman.stop(tool_id)
             return await self._start_tool(job, tool_id)
@@ -913,13 +1053,17 @@ class JobQueue:
         return await self.procman.claim_gpu(tool_id)
 
     async def _run_prop(self, job: Job, adapter: ToolAdapter, tp: ToolProcess, prop_id: str,
-                        released: asyncio.Event | None = None, following: str | None = None) -> bool:
+                        released: asyncio.Event | None = None, following: str | None = None,
+                        tried: toolwatch.Fault | None = None) -> toolwatch.Fault | bool:
         """One prop -> whether the tool must start afresh before the next one (the adapter raised
-        ToolNeedsRestart). `released` is set when the prop has let go of the tool (its UV unwrap began, or the
-        adapter said so: StageContext.release; the job runner may send the next prop meanwhile); from then on only
-        the newer prop's reports show. `following`: the prop after this one (StageContext.upcoming)."""
+        ToolNeedsRestart), or the fault that made it so (_fault_of). A prop a fault cut short for the first time is
+        not ended: the job runner sends it again, with that fault as `tried` (a second one fails it). `released` is
+        set when the prop has let go of the tool (its UV unwrap began, or the adapter said so: StageContext.release;
+        the job runner may send the next prop meanwhile); from then on only the newer prop's reports show.
+        `following`: the prop after this one (StageContext.upcoming)."""
         total = len(job.prop_ids)
         job.current_prop, job.prop_fraction = prop_id, 0.0
+        proc, faulted = tp.proc, tp.faulted         # the process this prop runs on, and its fault's event
 
         def report(fraction: float, message: str) -> None:
             if job.current_prop != prop_id:
@@ -975,28 +1119,32 @@ class JobQueue:
             ctx = StageContext(project=job.project, prop_id=prop_id, prop_dir=prop_dir, base_url=tp.base_url,
                                client=self.client, settings=self.settings.get(), report=report,
                                cancelled=lambda: job.cancel_requested, stage=job.stage, unwrapper=unwrapper,
-                               warn=lambda text: job.warnings.__setitem__(prop_id, str(text)), preview=preview,
+                               warn=lambda text: job.warn(prop_id, text), preview=preview,
                                release=release, upcoming=upcoming)
             job.message = f"Working on {prop.get('name') or prop_id}…"
-            patch = await adapter.run_stage(ctx, prop, params)
+            patch = await self._unless_faulted(tp, faulted, adapter.run_stage(ctx, prop, params), released)
             # A tool that can't stop in the middle of a prop made it in full after a cancel (ctx.completed): it is
             # saved, so it counts as finished, not as cut short.
             finished = not job.cancel_requested or ctx.completed
             if patch:
                 await asyncio.to_thread(self.store.apply_stage_patch, job.project, prop_id, job.stage, patch)
-        except ToolNeedsRestart as e:
-            restart = True
-            if not job.cancel_requested:
-                job.errors[prop_id] = str(e)
-        except (StageError, ProjectError) as e:
-            if not job.cancel_requested:
-                job.errors[prop_id] = str(e)
+            if tried is not None:
+                job.warn(prop_id, fault_words(RETRIED, adapter, tried))
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.exception("Job %s: %s failed for prop %s/%s", job.id, job.stage, job.project, prop_id)
+            fault = await self._fault_of(job, tp, proc, e, released)
+            restart = fault or isinstance(e, ToolNeedsRestart)
+            if fault is None and not isinstance(e, (StageError, ProjectError)):
+                log.exception("Job %s: %s failed for prop %s/%s", job.id, job.stage, job.project, prop_id)
+            if fault is not None and tried is None:
+                log.warning("Job %s: %s faulted on prop %s (%s): it is tried once more", job.id,
+                            adapter.display_name, prop_id, fault.kind)
+                return fault                # not ended: the job runner sends it again
             if not job.cancel_requested:
-                job.errors[prop_id] = self._friendly(adapter, tp, e)
+                job.errors[prop_id] = (self._twice(adapter, fault) if fault is not None else
+                                       str(e) if isinstance(e, (StageError, ProjectError)) else
+                                       self._friendly(adapter, tp, e))
         finally:
             if job.current_prop == prop_id:
                 job.preview = None  # done, failed or cancelled: the prop's preview picture goes with it
@@ -1009,6 +1157,51 @@ class JobQueue:
         job.done += 1
         job.fraction = max(job.fraction, job.made() / total) if job.current_prop != prop_id else job.made() / total
         return restart
+
+    @staticmethod
+    async def _unless_faulted(tp: ToolProcess, faulted: asyncio.Event, work: Awaitable[T],
+                              released: asyncio.Event | None) -> T:
+        """`work`, the prop's run_stage on the tool -> its result. When the process manager finds the tool dead
+        meanwhile (`faulted`, a fault of the prop's process) and the prop has not let go of the tool, the work is
+        cancelled and ToolNeedsRestart raised at once: its request could wait for minutes on a process that is
+        ending, or never be answered by one that stopped answering."""
+        task = asyncio.ensure_future(work)
+        dead = asyncio.ensure_future(faulted.wait())
+        try:
+            await asyncio.wait({task, dead}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done() and released is not None and released.is_set():
+                await asyncio.wait({task})          # (what is left of it no longer needs the tool)
+            if task.done() or not task.cancel():
+                return task.result()
+            await asyncio.gather(task, return_exceptions=True)      # (its own clean-up)
+            raise ToolNeedsRestart(tp.message, crash=True)
+        finally:
+            dead.cancel()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _fault_of(self, job: Job, tp: ToolProcess, proc: Any, error: Exception,
+                        released: asyncio.Event | None) -> toolwatch.Fault | None:
+        """The fault of the prop's process (`proc`) that `error` came from, or None: the job was cancelled, the prop
+        had let go of the tool, or the process lives on and nothing says it crashed (a timeout, an error answer). Every
+        fault is tried once more, whatever the tool's log says: a run's log holds lines it recovered from, long before
+        anything went wrong, and only the words after a second failure follow it (_twice). A connection that dropped
+        comes a moment before the process manager's word: it is waited for a little."""
+        if job.cancel_requested or proc is None or (released is not None and released.is_set()):
+            return None
+        crash = isinstance(error, ToolNeedsRestart) and error.crash
+        if not (crash or (tp.proc is proc and tp.fault is not None) or proc.poll() is not None):
+            return None
+        deadline = asyncio.get_running_loop().time() + FAULT_WORD_WAIT
+        while tp.proc is proc and tp.fault is None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.1)
+        return tp.fault if tp.proc is proc and tp.fault is not None else toolwatch.Fault(toolwatch.CRASHED)
+
+    @staticmethod
+    def _twice(adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
+        """A prop's words after its second fault."""
+        return fault_words(TWICE, adapter, fault)
 
     async def _unwrap(self, job: Job, src: Path, dst: Path, uv_leniency: float,
                       prop_id: str | None = None) -> dict[str, Any]:

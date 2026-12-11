@@ -468,7 +468,7 @@ def test_the_modules_in_triflows_process_are_mit() -> None:
     imported = {name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
                 for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""])
                 if name in ours}
-    assert imported == {"_loopback_guard", "attn_shim", "spconv_shim"}
+    assert imported == {"_loopback_guard", "_stacks", "attn_shim", "spconv_shim"}
     for name in ("triflow_server", *imported):
         doc = ast.get_docstring(ast.parse((paths.LAUNCHERS / f"{name}.py").read_text(encoding="utf-8"))) or ""
         assert "LICENSE OF THIS FILE:" in doc and "MIT" in doc.split("LICENSE OF THIS FILE:")[1][:200], name

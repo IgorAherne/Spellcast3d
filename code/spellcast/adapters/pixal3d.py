@@ -45,9 +45,10 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (GEOMETRIES, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, effective_views, front_given,
-                        mesh_fresh, mesh_geometry, mesh_source, parked, refine_passes, refine_side, refine_textured,
-                        refined_after, refinements, tileable_prop)
+from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES,
+                        REFINE_UNSEEN, REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, direct3d_stages,
+                        effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, parked, refine_passes,
+                        refine_side, refine_textured, refined_after, refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -105,6 +106,13 @@ REFINE_OLDER_PICTURE = ("This prop's 3D model was made from another picture than
                         "first, then refine it.")
 REFINE_NEEDS_HI3D = ("Hi3D’s AI models are not on this PC yet, so this 3D model could not be refined. Refine it once "
                      "their download is through (3D-Refine shows how far it is).")
+# A 3D-Refine job's parameter "refiner": "direct3d" refines with Direct3D-V3 instead of Hi3D (projects.REFINERS), in
+# the way "refine_way" names (projects.DIRECT3D_WAYS: the stages direct3d_stages gives for each prop's grid). Its code
+# is code/direct3d, its AI models models/direct3d (install/models.py DIRECT3D_FILES, direct3d_on_disk).
+REFINE_NEEDS_DIRECT3D = ("Direct3D-V3’s AI models are not on this PC yet, so this 3D model could not be refined with "
+                         "it. Refine it with Hi3D, or once Direct3D-V3’s download is through.")
+DIRECT3D_NOT_HERE = ("Direct3D-V3 is not part of this Spellcast3D yet, so this 3D model could not be refined with it. "
+                     "Refine it with Hi3D.")
 NO_GLB = ("Pixal3D reported success but no GLB file appeared. Check the Pixal3D log (Settings > Debugging) and "
           "try again.")
 
@@ -172,6 +180,16 @@ class Pixal3DAdapter(ToolAdapter):
             raise StageError("The shape must be made by Hi3D or Pixal3D. Pick it again under Shape in 3D.")
         if settings.get("refine") is not None and settings["refine"] is not True:
             raise StageError("A job either refines its props' 3D models or makes them. Reload the page and try again.")
+        refiner = settings.get("refiner", DEFAULT_REFINER)
+        if refiner not in REFINERS:
+            raise StageError("A 3D model is refined by Hi3D or Direct3D-V3. Reload the page and pick one again.")
+        if settings.get("refine_way") is not None and (refiner != "direct3d"
+                                                       or settings["refine_way"] not in DIRECT3D_WAYS):
+            raise StageError("Direct3D-V3 refines a model Faithful or Bold. Reload the page and pick again.")
+        if settings.get("refine_unseen") is not None and (settings.get("refine") is not True
+                                                          or settings["refine_unseen"] not in REFINE_UNSEEN):
+            raise StageError("A refinement keeps or redraws what its picture does not show. Reload the page and pick "
+                             "again.")
 
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
@@ -330,7 +348,9 @@ class Pixal3DAdapter(ToolAdapter):
         same refinement gives the same model again). The picture Hi3D reads the shape by (shape_picture): where this
         refinement's turn is the back's (projects.refine_side), the prop's picture of its back (back_picture;
         shape_back: Hi3D gets the model turned to face it); else the Front picture the artist gave, or none named - the
-        prop's own. The artist's own model is its texture picture's source too: Pixal3D draws it (refine_imported) -
+        prop's own. What that picture does not show is kept as the model has it, or redrawn, as the job's
+        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The artist's own model is its texture
+        picture's source too: Pixal3D draws it (refine_imported) -
         from the four sides where the prop's settings say so (refine_all_round). StageError where there is no model, or
         the artist's own has no Front picture."""
         made = prop.get("mesh") or {}
@@ -345,6 +365,10 @@ class Pixal3DAdapter(ToolAdapter):
             raise StageError(REFINE_NO_FRONT)
         seed = (made.get("stats") or {}).get("seed")
         passes = refine_passes(made)
+        refiner = params.get("refiner", DEFAULT_REFINER)
+        how = ({"geometry": "direct3d", "refine_passes": [],
+                "refine_stages": list(direct3d_stages(params.get("refine_way", DEFAULT_DIRECT3D_WAY), passes[-1]))}
+               if refiner == "direct3d" else {"geometry": "hi3d", "refine_passes": list(passes)})
         own = {"image_path": str(model.resolve()), "refine_imported": True,
                "refine_all_round": params.get("refine_all_round") is True} if made.get("imported") else {}
         back = back_picture(prop, prop_dir)
@@ -354,9 +378,10 @@ class Pixal3DAdapter(ToolAdapter):
             shape = {"shape_picture": str(front_file.resolve())}
         else:                           # (the prop's own front: the picture, or the first view, its model was made from)
             shape = {}
-        return {"geometry": "hi3d", "resolution": passes[-1],
+        return {"resolution": passes[-1], **how,
                 "textured": refine_textured(made) and params.get("textured") is not False,
-                "refine_from": str(model.resolve()), "refine_passes": list(passes), **own, **shape,
+                "refine_from": str(model.resolve()),
+                "refine_keep_unseen": params.get("refine_unseen", DEFAULT_REFINE_UNSEEN) == "keep", **own, **shape,
                 **({"seed": seed} if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0 else {})}
 
     def _result(self, prop: dict[str, Any], request: _Request, result: dict[str, Any]) -> dict[str, Any]:
@@ -372,7 +397,7 @@ class Pixal3DAdapter(ToolAdapter):
                  "seed": result.get("seed", request.body["seed"]),
                  # the grid it was made at: Pixal3D lowers one that does not fit this PC's memory; Hi3D's mesh is
                  # always the request's (what it reports is its texture's grid, which may be lower)
-                 "resolution": request.body["resolution"] if request.body["geometry"] == "hi3d"
+                 "resolution": request.body["resolution"] if request.body["geometry"] != "pixal3d"
                  else _count(result.get("resolution"), request.body["resolution"]),
                  "views": _count(result.get("views"), used),
                  "mode": result["mode"] if result.get("mode") in MODES else "multi" if used > 1 else "single",
@@ -389,9 +414,16 @@ class Pixal3DAdapter(ToolAdapter):
             # (projects.refined_after; ProjectStore.use_refinement makes another of them the prop's own).
             was = prop.get("mesh") or {}
             side = "back" if request.body.get("shape_back") else "front"
+            # (kept where asked, unless Pixal3D says it could not keep it and redrew it)
+            unseen = "keep" if request.body.get("refine_keep_unseen") and result.get("unseen") != "redraw" \
+                else "redraw"
+            # (Direct3D-V3's refinement is one pass, at the grid of its last stage: the stages the engine ran)
+            ran = result.get("refine_stages") if isinstance(result.get("refine_stages"), list) else []
+            passes = request.body["refine_passes"] if request.body["geometry"] == "hi3d" \
+                else [_count(ran[-1] if ran else None, request.body["resolution"])]
             patch.update(geometry=was.get("geometry"), source=was.get("source"), imported=was.get("imported"),
                          unrefined=f"mesh/{UNREFINED}",
-                         refined=refined_after(was, request.body["refine_passes"], side))
+                         refined=refined_after(was, passes, side, request.body["geometry"], unseen))
         return patch
 
     async def _start(self, ctx: BatchContext, requests: dict[str, _Request]) -> None:
@@ -533,7 +565,7 @@ class Pixal3DAdapter(ToolAdapter):
                     await self._complete(ctx, props[made_id], request, result)
                     open_ids.discard(made_id)
             current = note.get("current") if isinstance(note.get("current"), str) else None
-        return ToolNeedsRestart(why, blame=current if current in open_ids else None)
+        return ToolNeedsRestart(why, blame=current if current in open_ids else None, crash=fresh)
 
     @staticmethod
     def _drop_deleted(ctx: BatchContext, props: dict[str, BatchItem], open_ids: set[str]) -> None:
@@ -626,6 +658,10 @@ def _failure(error: Any, request: _Request) -> str:
         return MV_MISSING
     if error.get("kind") == "missing_file" and request.body.get("geometry") == "hi3d" and not models.hi3d_on_disk():
         return HI3D_NOT_HERE if not paths.hi3d_code_here() else REFINE_NEEDS_HI3D if refining else HI3D_MISSING
+    if error.get("kind") == "missing_file" and request.body.get("geometry") == "direct3d" \
+            and not models.direct3d_on_disk(bold=512 in request.body.get("refine_stages", ())):
+        here = (paths.direct3d_code() / paths.DIRECT3D_CODE_LANDMARK).is_file()
+        return REFINE_NEEDS_DIRECT3D if here else DIRECT3D_NOT_HERE
     detail = error.get("detail")
     if isinstance(detail, str) and detail:
         return detail

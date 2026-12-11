@@ -148,6 +148,8 @@ HI3D_PACKAGES_GB = 0.3  # the packages above, installed
 # fail with the hub's words until they are here (the next start tries again). Its AI models are no part of this
 # installer's work: the hub fetches them once it is through (spellcast/model_downloads.py "hi3d").
 HI3D_LATER = "Pixal3D works without it; props set to Hi3D wait for it. Spellcast3D tries again at its next start."
+DIRECT3D_LATER = ("Pixal3D and Hi3D work without it; 3D-Refine with Direct3D-V3 waits for it. Spellcast3D tries again "
+                  "at its next start.")
 # huggingface_hub 0.36 downloads through Xet storage (parallel, retried in chunks: faster on a slow or
 # flaky line) only when hf_xet is installed, and its own dependency on it never matches on Windows
 # (platform_machine is "AMD64" there, the marker asks for "amd64"). One abi3 wheel, 4 MB; it needs nothing else.
@@ -211,8 +213,11 @@ XATLAS_WHEEL = prebuilt.file("xatlas")
 # (measured: the forge and pixal3d venvs have 7.4 GB of identical big files).
 SHARED_TORCH_GB = 7.0
 
-# Free disk (GB) wanted to update or repair a venv that already exists.
+# Free disk (GB) an update or repair of an installed venv (the same PyTorch) takes while it runs: pip keeps each
+# package it replaces until its successor is in, and its cache keeps what it downloads. Of that, UPDATE_KEPT_GB stays
+# used once it is done (newer versions, pip's cache), so the components of one update are not booked the peak each.
 UPDATE_GB = 3.0
+UPDATE_KEPT_GB = 0.5
 
 LOG_HINT = f"Details are in {paths.shown(paths.log_file('install'))}."
 
@@ -493,24 +498,42 @@ class Component(abc.ABC):
                          {venv_locks.key(name): version for name, version in pinned.items()}, self.unmet_here())
 
     def disk_needed_gb(self, fresh: bool = False) -> float:
-        """fresh: the venv is deleted and made again (--reinstall): its files that other venvs share stay on disk
-        through their links, so it needs as much as a first install."""
-        update = min(UPDATE_GB, self.size_gb)
-        if fresh or not paths.venv_python(self.id).exists():
+        """Free disk it takes while it installs. fresh: the venv is deleted and made again (--reinstall): its files
+        that other venvs share stay on disk through their links, so it needs as much as a first install."""
+        if self._updates_in_place(fresh):
+            need = min(UPDATE_GB, self.size_gb)
+        elif fresh or not paths.venv_python(self.id).exists() or self._torch_changes():
             need = self.size_gb - self.models_gb
-        elif (state.load().get(self.id) or {}).get("status") == state.INSTALLED:
-            need = update
         else:  # an earlier attempt stopped part-way: the rest of a fresh install
-            need = max(update, self.size_gb - self.models_gb - dir_size_gb(paths.venv_dir(self.id)))
-        return need + max(0.0, self.models_gb - self.models_present_gb())
+            need = max(min(UPDATE_GB, self.size_gb),
+                       self.size_gb - self.models_gb - dir_size_gb(paths.venv_dir(self.id)))
+        return need + self._models_missing_gb()
 
     def disk_kept_gb(self, torch_twin: bool, fresh: bool = False) -> float:
-        """Of disk_needed_gb(), what stays used once it is installed: a fresh venv that shares its identical files
-        with another venv's (torch_twin: one has, or gets in this run, the same torch) gives torch_shared_gb back."""
+        """Of disk_needed_gb(), what stays used once it is installed: an installed venv updated in place gives back
+        what pip held while it replaced packages; a fresh venv that shares its identical files with another venv's
+        (torch_twin: one has, or gets in this run, the same torch) gives torch_shared_gb back."""
+        if self._updates_in_place(fresh):
+            return min(UPDATE_KEPT_GB, self.size_gb) + self._models_missing_gb()
         need = self.disk_needed_gb(fresh)
         if torch_twin and self.torch_shared_gb and (fresh or not paths.venv_python(self.id).exists()):
             return max(0.0, need - self.torch_shared_gb)
         return need
+
+    def _updates_in_place(self, fresh: bool) -> bool:
+        """It is installed, and its install runs again over the venv as it is, with the same PyTorch."""
+        return (not fresh and paths.venv_python(self.id).exists() and not self._torch_changes()
+                and (state.load().get(self.id) or {}).get("status") == state.INSTALLED)
+
+    def _torch_changes(self) -> bool:
+        """Its venv holds another PyTorch than the one it installs: pip replaces nearly all of it."""
+        if not self.needs_torch:
+            return False
+        held = venvs.torch_dist(paths.venv_dir(self.id))
+        return held is not None and held != torch_build().dist
+
+    def _models_missing_gb(self) -> float:
+        return max(0.0, self.models_gb - self.models_present_gb())
 
     def prepare(self, ctx: Ctx) -> None:
         """Make sure the files it installs from are here (checking out its git submodule if needed)."""
@@ -1148,7 +1171,9 @@ class Pixal3D(Component):
     of its own). Its packages (HI3D_PACKAGES) are part of Pixal3D's install and its code is the code/hi3d submodule,
     best effort: without them Pixal3D works on. Its AI models (11.4 GB) are a download of their own, which the hub
     starts once the installer is through (spellcast/model_downloads.py "hi3d"): nobody waits for them before the first
-    3D model."""
+    3D model. Direct3D-V3's code, 3D-Refine's second refiner, is the code/direct3d submodule, checked out with it as
+    Hi3D's is (a few MB of Python that runs in Pixal3D's venv with Pixal3D's packages); its AI models are downloaded at
+    the artist's first pick of it (model_downloads.py "direct3d")."""
     id = paths.PIXAL3D
     title = "Pixal3D"
     about = ("Image to 3D model (needs a GTX 1060 or newer; fastest on RTX 30xx and newer). Downloads about 33 GB, of "
@@ -1196,7 +1221,8 @@ class Pixal3D(Component):
         return list(dict.fromkeys(missing))
 
     def repair_work(self) -> str | None:
-        return models.pixal3d_link_work() or super().repair_work() or hi3d_work() or pixal3d_calibration_work()
+        return (models.pixal3d_link_work() or super().repair_work() or hi3d_work() or direct3d_work()
+                or pixal3d_calibration_work())
 
     def download_hosts(self) -> set[str]:
         """What install.py cannot do without, while something of it is still to come: huggingface.co for the models
@@ -1221,10 +1247,12 @@ class Pixal3D(Component):
     def prepare(self, ctx: Ctx) -> None:
         super().prepare(ctx)
         self._checkout_hi3d(ctx)
+        self._checkout_direct3d(ctx)
         self._link_models(ctx)
 
     def repair(self, ctx: Ctx) -> None:
         self._checkout_hi3d(ctx)
+        self._checkout_direct3d(ctx)
         self._link_models(ctx)
         missing = [] if ctx.dry_run else self.missing_files()
         if missing or ctx.dry_run:
@@ -1408,6 +1436,16 @@ class Pixal3D(Component):
             checkout_submodule(ctx, paths.HI3D_DIR, models.HI3D_CODE_LANDMARK, "Hi3D")
         except InstallError as e:
             ctx.out.line(f"Warning: Hi3D's code could not be put into code\\hi3d ({e.reason}) {HI3D_LATER}")
+
+    def _checkout_direct3d(self, ctx: Ctx) -> None:
+        """Direct3D-V3's code, the submodule code/direct3d, as _checkout_hi3d does Hi3D's."""
+        if (paths.DIRECT3D_DIR / paths.DIRECT3D_CODE_LANDMARK).exists() or not direct3d_submodule():
+            return
+        try:
+            checkout_submodule(ctx, paths.DIRECT3D_DIR, paths.DIRECT3D_CODE_LANDMARK, "Direct3D-V3")
+        except InstallError as e:
+            ctx.out.line(f"Warning: Direct3D-V3's code could not be put into code\\direct3d ({e.reason}) "
+                         f"{DIRECT3D_LATER}")
 
     def _make_copies(self, ctx: Ctx, until: float) -> None:
         """The faster-loading copies of Pixal3D's flow models (models.PIXAL3D_COPIES_BYTES), made by the fork's
@@ -1699,14 +1737,22 @@ class _PinnedModels(Component):
         self._after_models(ctx)
 
 
-def hi3d_submodule() -> bool:
-    """Whether .gitmodules names code/hi3d (Hi3D's code is a submodule of this checkout). A release's folder leaves
+def submodule_declared(folder: Path) -> bool:
+    """Whether .gitmodules names `folder` (a tool's code is a submodule of this checkout). A release's folder leaves
     that file to git (install/layout.py), which is asked for it then."""
     text = layout.tracked_text(".gitmodules", git_exe())
     if text is None:
         return False
-    rel = re.escape(paths.HI3D_DIR.relative_to(paths.ROOT).as_posix())
+    rel = re.escape(folder.relative_to(paths.ROOT).as_posix())
     return re.search(rf"^\s*path\s*=\s*{rel}\s*$", text, re.MULTILINE) is not None
+
+
+def hi3d_submodule() -> bool:
+    return submodule_declared(paths.HI3D_DIR)
+
+
+def direct3d_submodule() -> bool:
+    return submodule_declared(paths.DIRECT3D_DIR)
 
 
 def hi3d_work() -> str | None:
@@ -1714,6 +1760,14 @@ def hi3d_work() -> str | None:
     stage's own download, never the installer's). A stat call while the code is there."""
     if not (paths.HI3D_DIR / models.HI3D_CODE_LANDMARK).exists() and hi3d_submodule():
         return "Hi3D's code is not checked out in code\\hi3d yet"
+    return None
+
+
+def direct3d_work() -> str | None:
+    """What an installed Pixal3D still has to do for Direct3D-V3, or None: check out its code (its AI models are
+    3D-Refine's own download). A stat call while the code is there."""
+    if not (paths.DIRECT3D_DIR / paths.DIRECT3D_CODE_LANDMARK).exists() and direct3d_submodule():
+        return "Direct3D-V3's code is not checked out in code\\direct3d yet"
     return None
 
 

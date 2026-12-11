@@ -555,7 +555,7 @@ class QwenAdapter(ToolAdapter):
                                    "so it was stopped (it starts again for the next prop). Try a smaller shape or "
                                    "fewer variations, or close other programs that use the graphics card.") from None
         except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.CloseError):
-            raise ToolNeedsRestart(CRASHED) from None
+            raise ToolNeedsRestart(CRASHED, crash=True) from None
         except httpx.HTTPError:
             raise StageError("Qwen-Image 2.1 stopped responding while making the picture (it may have crashed or run "
                              "out of memory). Check its log in Settings > Debugging, close other programs and try "
@@ -579,7 +579,8 @@ class QwenAdapter(ToolAdapter):
             # "restart": the graphics card stopped answering after an error (the process exits); "busy": it still
             # works on pictures the hub gave up on. Either way the next prop needs a fresh Qwen-Image.
             raise ToolNeedsRestart(detail if isinstance(detail, str) and detail else
-                                   "Qwen-Image 2.1 has to start again after an error. Press Generate again.")
+                                   "Qwen-Image 2.1 has to start again after an error. Press Generate again.",
+                                   crash=kind == "restart")
         if kind == "oom":
             raise StageError(OUT_OF_MEMORY)
         if isinstance(detail, str) and detail:
@@ -744,7 +745,7 @@ async def albedo(ctx: StageContext, picture: Path, out: Path, model: str) -> Pat
                                f"{ALBEDO_TIMEOUT / 60:.0f} minutes (it starts again for the next prop). Try again, "
                                "and close other programs that use the graphics card.") from None
     except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.CloseError):
-        raise ToolNeedsRestart(CRASHED) from None
+        raise ToolNeedsRestart(CRASHED, crash=True) from None
     except httpx.HTTPError:
         raise StageError("Qwen-Image 2.1 stopped responding while taking the lighting off a picture. Check its log "
                          "in Settings > Debugging and try again.") from None
@@ -758,7 +759,7 @@ async def albedo(ctx: StageContext, picture: Path, out: Path, model: str) -> Pat
     kind, detail = data.get("kind"), data.get("detail")
     if kind in ("restart", "busy"):
         raise ToolNeedsRestart(detail if isinstance(detail, str) and detail else
-                               "Qwen-Image 2.1 has to start again after an error. Try again.")
+                               "Qwen-Image 2.1 has to start again after an error. Try again.", crash=kind == "restart")
     if kind == "oom":
         raise StageError(ALBEDO_OUT_OF_MEMORY)
     if isinstance(detail, str) and detail:

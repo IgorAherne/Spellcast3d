@@ -38,6 +38,17 @@ FINISHED = ("done", "error", "cancelled")
 PART_KEYS = ["cutout", "camera", "features", "ss", "cond_lr", "lr", "upsample", "cond_hr", "hr", "tex", "finish"]
 BLAMED = "Pixal3D stopped while working on this prop. Check its log (Settings > Debugging), then make this prop again."
 NOT_REACHED = "Pixal3D stopped before this prop's turn. Check its log, then run this prop again."
+# It crashed while it worked on that prop (a card fault): the prop's words after its second try, after a successful
+# second try (a warning), and for the props left when it kept crashing
+ON_CARD = ("It may come from the graphics card: other programs using it, an old graphics driver, or a GPU overclock or "
+           "undervolt. Restarting the computer clears a driver that stays broken.")
+CAUSE = " (crashing now: CUDA error (fake))"           # (the fake's last words)
+TWICE = f"Pixal3D stopped with an error twice while making this prop{CAUSE}. {ON_CARD} Then make it again."
+RETRIED = (f"Pixal3D stopped with an error while making this prop{CAUSE}, so it was started again and the prop was "
+           f"made on the second try. {ON_CARD}")
+GIVEN_UP = (f"Pixal3D stopped with an error 3 times in a row{CAUSE}, so it was not started again for this prop. "
+            f"{ON_CARD} Then make it again.")
+RETRYING = "Pixal3D stopped with an error. Starting it again and trying once more…"
 
 
 @pytest.fixture(autouse=True)
@@ -282,7 +293,7 @@ def test_a_prop_made_without_its_texture_has_no_texture_part_and_its_mesh_takes_
     for geometry, resolution in (("pixal3d", 1536), ("hi3d", 1536), ("hi3d", 1024)):
         whole = pixal3d_batch.parts_of(geometry, resolution)
         plain = pixal3d_batch.parts_of(geometry, resolution, textured=False)
-        skipped = pixal3d_batch.HI3D_TEXTURE_PARTS if geometry == "hi3d" else ("tex",)
+        skipped = pixal3d_batch.TEXTURE_PARTS if geometry == "hi3d" else ("tex",)
         assert [part.key for part in plain] == [part.key for part in whole if part.key not in skipped], geometry
         assert plain[0].start == 0.0 and plain[-1].end == 1.0
         assert all(before.end == after.start for before, after in zip(plain, plain[1:])), (geometry, plain)
@@ -291,7 +302,7 @@ def test_a_prop_made_without_its_texture_has_no_texture_part_and_its_mesh_takes_
     assert pixal3d_batch.parts_of("pixal3d", 1536, textured=False)[-1].start == pixal3d_batch.PART["tex"].start
     # A prop that refines a model: no sparse structure, the last passes alone - its bar begins with what it runs.
     keys = lambda refine, textured=True: [part.key for part in pixal3d_batch.parts_of("hi3d", 1536, textured, refine)]  # noqa: E731
-    assert keys(1) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "hi3d_encode", "cond_hr",
+    assert keys(1) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "mesh_encode", "cond_hr",
                        "tex", "finish"]
     assert keys(2)[4:8] == ["hi3d_p2", "hi3d_d2", "hi3d_p3", "hi3d_d3"]
     assert keys(1, textured=False) == ["cutout", "camera", "features", "hi3d_cond", "hi3d_p3", "hi3d_d3", "finish"]
@@ -480,10 +491,13 @@ def test_stopping_pixal3d_in_settings_ends_the_job_cancelled_and_it_stays_stoppe
 # ---- a tool that has to start afresh ----------------------------------------------------------------
 
 @pytest.mark.parametrize("mark", ["FAKE_DIE", "FAKE_BROKEN"])
-def test_the_prop_on_the_card_fails_when_pixal3d_stops_and_the_others_are_sent_again(tmp_path: Path,
-                                                                                    mark: str) -> None:
-    """FAKE_DIE: the process ends while that prop is worked on. FAKE_BROKEN: it says itself that it has to
-    start again (its GPU context broke)."""
+def test_the_prop_on_the_card_is_tried_once_more_when_pixal3d_crashes_and_fails_the_second_time(
+        tmp_path: Path, mark: str) -> None:
+    """FAKE_DIE: the process ends while that prop is worked on. FAKE_BROKEN: it says itself that it has to start
+    again (its GPU context broke). A card fault: the prop is sent again with the others, and when it crashes Pixal3D
+    once more it fails with the card's possible causes (and the process's last words, where it died), and the others
+    are made by a third process."""
+    twice = TWICE if mark == "FAKE_DIE" else TWICE.replace(CAUSE, "")
     store, ids = project(tmp_path, b"", mark.encode(), b"")
 
     async def main() -> None:
@@ -497,17 +511,21 @@ def test_the_prop_on_the_card_fails_when_pixal3d_stops_and_the_others_are_sent_a
                     first_pid = pm.get("pixal3d").proc.pid
 
             final, seen = await watch(queue, job["id"], each)
-            assert final["status"] == "error" and final["errors"] == {ids[1]: BLAMED}
-            assert states(final) == ["done", "failed", "done"]
+            assert final["status"] == "error" and final["errors"] == {ids[1]: twice}
+            assert states(final) == ["done", "failed", "done"] and final["warnings"] == {}
             assert final["progress"]["message"] == "1 of 3 props failed. Each prop shows what went wrong."
-            # Started afresh once; the others went to the new process, into the same scratch folder.
-            assert adapter.starts == 2 and pm.get("pixal3d").proc.pid != first_pid
+            # Started afresh twice; the others went to the new processes, into the same scratch folder.
+            assert adapter.starts == 3 and pm.get("pixal3d").proc.pid != first_pid
             assert pm.status("pixal3d")["state"] == "ready"
             (again,) = await asked(pm)
             assert again["resume"] is True and [item["id"] for item in again["items"]] == [ids[0], ids[2]]
             assert again["work_dir"] == str(store.project_dir("P") / "temp" / f"mesh-{job['id']}")
             assert again["batch_id"] == job["id"]
-            # In between the props that are sent again wait again, and the job says what it does.
+            # The first time, every prop waits again, the one on the card saying that it is tried once more; the
+            # second time it has failed, and the job starts Pixal3D again for the others.
+            retrying = RETRYING
+            assert any(s["props"][ids[1]] == {"state": "waiting", "fraction": 0.0, "message": retrying}
+                       and s["progress"]["message"] == retrying for s in seen)
             waiting = [s for s in seen if s["props"][ids[1]]["state"] == "failed" and s["status"] == "running"
                        and states(s)[::2] == ["waiting", "waiting"]]
             assert waiting and any(s["progress"]["message"] == "Starting Pixal3D again…" for s in waiting)
@@ -519,15 +537,16 @@ def test_the_prop_on_the_card_fails_when_pixal3d_stops_and_the_others_are_sent_a
 
 def test_the_scratch_folder_outlives_the_restart_so_sampled_props_are_only_saved_again(tmp_path: Path) -> None:
     """Pixal3D keeps a prop's result in the job's scratch folder once its texture is sampled. When it dies
-    while it saves the second prop's mesh, the third is sent again, into the same folder: Pixal3D finds its
-    result there and has only the mesh left to build (its bar goes on from where meshes begin, 0.72)."""
+    while it saves the second prop's mesh (once, and again on that prop's second try), the third is sent again, into
+    the same folder: Pixal3D finds its result there and has only the mesh left to build (its bar goes on from where
+    meshes begin, 0.72)."""
     store, ids = project(tmp_path, b"", b"FAKE_SAVE_DIE", b"")
 
     async def main() -> None:
         async with pixal3d_hub(tmp_path, store, "--part-seconds", "0.03") as (pm, queue, adapter):
             final, seen = await watch(queue, (await queue.submit("mesh", "P", ids))["id"])
-            assert states(final) == ["done", "failed", "done"] and final["errors"] == {ids[1]: BLAMED}
-            assert adapter.starts == 2
+            assert states(final) == ["done", "failed", "done"] and final["errors"] == {ids[1]: TWICE}
+            assert adapter.starts == 3
             (again,) = await asked(pm)
             assert again["resume"] is True and [item["id"] for item in again["items"]] == [ids[2]]
             # Pixal3D counts only the seconds of the run that finished a prop, so a prop it picked up again
@@ -548,21 +567,23 @@ def test_the_scratch_folder_outlives_the_restart_so_sampled_props_are_only_saved
 def test_a_model_saved_just_before_pixal3d_died_is_kept_and_the_prop_after_it_is_blamed(tmp_path: Path) -> None:
     """Pixal3D saves the first prop's model, begins the second prop and dies, without a poll answered in between
     (FAKE_CRASH_AFTER_SAVE): the hub's last answer still has the first prop on the card. Pixal3D's own note in the
-    work folder says better: the first one's model is saved, and the second one is blamed."""
+    work folder says better: the first one's model is saved, and the second one is blamed: a crash, so it is sent
+    again with the third, made then, and the job warns of it."""
     store, ids = project(tmp_path, b"FAKE_CRASH_AFTER_SAVE", b"", b"")
 
     async def main() -> None:
         async with pixal3d_hub(tmp_path, store, "--part-seconds", "0.08") as (pm, queue, adapter):
             final, seen = await watch(queue, (await queue.submit("mesh", "P", ids))["id"])
-            again = next(i for i, s in enumerate(seen) if s["progress"]["message"] == "Starting Pixal3D again…")
+            retrying = RETRYING
+            again = next(i for i, s in enumerate(seen) if s["progress"]["message"] == retrying)
             before = [s for s in seen[:again] if s["status"] == "running"]
             # The bug this guards against: the last word was "the first prop is on the card, building its mesh".
             assert any(s["current_prop"] == ids[0] and (s["part"] or {}).get("key") == "finish" for s in before)
             assert not any(s["current_prop"] == ids[1] and (s["part"] or {}).get("key") == "finish" for s in before)
-            assert states(final) == ["done", "failed", "done"] and final["errors"] == {ids[1]: BLAMED}
-            assert adapter.starts == 2
+            assert states(final) == ["done"] * 3 and final["status"] == "done" and final["errors"] == {}
+            assert final["warnings"] == {ids[1]: RETRIED} and adapter.starts == 2
             (resent,) = await asked(pm)
-            assert [item["id"] for item in resent["items"]] == [ids[2]]         # the first one is not made again
+            assert [item["id"] for item in resent["items"]] == ids[1:]          # the first one is not made again
 
     asyncio.run(main())
     first = mesh_of(store, ids[0])
@@ -583,7 +604,7 @@ def test_a_random_seed_is_drawn_once_per_job(tmp_path: Path) -> None:
             await until(queue, job["id"], lambda j: "working" in states(j))
             (sent,) = await asked(pm)                           # the first process, before it dies
             final, _ = await watch(queue, job["id"])
-            assert states(final) == ["done", "failed"] and adapter.starts == 2
+            assert states(final) == ["done", "failed"] and adapter.starts == 3
             (resent,) = await asked(pm)
             seed = resent["items"][0]["seed"]
             assert resent["items"][0]["id"] == ids[0] and 0 <= seed <= pixal3d.MAX_SEED
@@ -604,17 +625,19 @@ def test_a_random_seed_is_drawn_once_per_job(tmp_path: Path) -> None:
     assert len(seeds) > 1 and all(0 <= s <= pixal3d.MAX_SEED for s in seeds)
 
 
-def test_pixal3d_is_started_again_only_once_per_job(tmp_path: Path) -> None:
+def test_pixal3d_is_not_started_again_and_again(tmp_path: Path) -> None:
+    """Every process dies half a second into the batch: started MAX_STOPS times in all (it made nothing in between),
+    then the props left fail with the common causes."""
     store, ids = project(tmp_path, b"", b"", b"")
 
     async def main() -> None:
         async with pixal3d_hub(tmp_path, store, "--part-seconds", "0.2", "--batch-die-after", "0.5") as (pm, queue, adapter):
             final, _ = await watch(queue, (await queue.submit("mesh", "P", ids))["id"])
-            assert final["status"] == "error" and states(final) == ["failed"] * 3 and adapter.starts == 2
+            assert final["status"] == "error" and states(final) == ["failed"] * 3
+            assert adapter.starts == jobs_mod.MAX_STOPS
             assert final["progress"]["done"] == 3 and final["progress"]["fraction"] == 1.0
-            assert set(final["errors"].values()) <= {BLAMED, NOT_REACHED}
-            assert list(final["errors"].values()).count(BLAMED) <= 2       # at most the one on the card, each time
-            assert NOT_REACHED in final["errors"].values()
+            assert set(final["errors"].values()) <= {TWICE, GIVEN_UP}
+            assert GIVEN_UP in final["errors"].values()
             assert pm.status("pixal3d")["state"] in ("stopped", "error")
 
     asyncio.run(main())

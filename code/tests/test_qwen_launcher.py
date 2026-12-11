@@ -111,8 +111,10 @@ def test_a_sheets_lighting_comes_off_in_one_pass_and_the_paintings_fine_detail_c
 ])
 def test_the_weights_live_in_ram_and_the_prefix_cache_is_the_same_on_every_card(free: int, budget: int) -> None:
     placement = server.choose_placement(free, 10_664)
-    assert placement == {"name": "offload", "params_backend": "*=cpu", "max_vram": "-1", "budget_mb": budget,
-                         "prefix_cache": "auto", "prefix_keep": "on"}
+    # the budget goes to sd.cpp as a number: its own "-1" would measure the card with CUDA's count again
+    assert placement == {"name": "offload", "params_backend": "*=cpu", "max_vram": server.gib(budget),
+                         "budget_mb": budget, "picture_mb": budget, "prefix_cache": "auto", "prefix_keep": "on"}
+    assert float(placement["max_vram"]) * 1024 == budget == free - server.vram.MARGIN_MB
     # sd.cpp's own choice of the type (f16 under flash attention) on every card: no model argument for it, only the
     # cache kept between pictures. Without guidance there is one condition, so cards of 16 GB and less no longer
     # need q8_0's half of the memory
@@ -124,12 +126,213 @@ def test_the_placement_can_be_forced() -> None:
     on_card = server.choose_placement(23 * GiB, 10_664, "gpu")
     assert on_card["name"] == "gpu" and on_card["budget_mb"] == 23 * GiB - 512 - 10_664     # the rest of the card
     assert on_card["params_backend"] is None and on_card["max_vram"] is None
-    forced = server.choose_placement(7 * GiB, 10_664, "gpu", max_vram="6")
+    forced = server.choose_placement(7 * GiB, 10_664, "gpu", max_vram="6", card_mb=8 * GiB)
     assert forced == {"name": "gpu", "params_backend": None, "max_vram": "6", "prefix_cache": "auto",
-                      "prefix_keep": "on", "budget_mb": 6 * GiB - 10_664}
+                      "prefix_keep": "on", "budget_mb": server.LEAST_BUDGET_MB, "picture_mb": 6 * GiB}
     assert server.choose_placement(11 * GiB, 10_664, "auto", max_vram="9")["budget_mb"] == 9 * GiB
     assert server.budget_mb(8000, None, 512) == 7488 and server.budget_mb(8000, "-2", 512) == 8000 - 2048
     assert server.budget_mb(8000, "20", 512) == 7488 and server.budget_mb(8000, "x", 512) == 7488
+
+
+@pytest.mark.parametrize("room, max_vram", [(800, None), (300, None), (0, None), (3000, "-4"), (900, "0.5")])
+def test_no_negative_or_absurd_budget_reaches_the_engine(room: int, max_vram: str | None) -> None:
+    """A card with less room than the margin, or a negative --max-vram, never hands sd.cpp a negative figure (it reads
+    one the old way: CUDA's blind free memory less that much, nearly the whole card) nor more than the card has."""
+    placement = server.choose_placement(room, 10_664, max_vram=max_vram)
+    given = float(placement["max_vram"]) * 1024
+    assert placement["budget_mb"] >= server.LEAST_BUDGET_MB and given == placement["budget_mb"] > 0
+    assert placement["budget_mb"] <= max(room, server.LEAST_BUDGET_MB)
+
+
+def test_the_budget_follows_the_card_but_not_every_small_move() -> None:
+    """Down once the card's room is SHRINK_SLACK_MB under the budget, up only GROW_SLACK_MB over it: a browser's
+    share moving by a few hundred MB never makes the context again."""
+    budget = 10_000
+    assert server.refit_budget(budget, None) is None, "a card that cannot be read keeps the budget"
+    assert server.refit_budget(budget, budget) is None
+    assert server.refit_budget(budget, budget - server.SHRINK_SLACK_MB) is None
+    assert server.refit_budget(budget, budget - server.SHRINK_SLACK_MB - 1) == budget - server.SHRINK_SLACK_MB - 1
+    assert server.refit_budget(budget, 7_000) == 7_000, "another program took 3 GB"
+    assert server.refit_budget(budget, budget + server.GROW_SLACK_MB) is None
+    assert server.refit_budget(7_000, 9_000) == 9_000, "it gave them back"
+    assert server.refit_budget(budget, 200) == server.LEAST_BUDGET_MB
+
+
+def _engine_on_a_card(monkeypatch: pytest.MonkeyPatch, room: list[int | None],
+                      commit: list[int | None] | None = None) -> tuple[Any, list[str]]:
+    """A QwenEngine without DLL whose context is "made" by a recorder, on a card whose room is room[0], on a PC that
+    can still commit commit[0] MB (None: no such limit) while the engine has committed 12,000 MB (4,005 of them
+    page-locked)."""
+    engine = server.QwenEngine.__new__(server.QwenEngine)
+    engine.ctx, engine.ready, engine.model = 1, True, "turbo"
+    engine.placement = {**server.choose_placement(11 * GiB, 10_664), "capability": (8, 6), "kept_mb": 4005,
+                        "refit": True, "locked_mb": 4005}
+    engine.placement["vae_direct"] = server.vae_direct(engine.placement["budget_mb"], capability=(8, 6), kept_mb=4005)
+    made: list[str] = []
+    engine.free = lambda: made.append("freed")                                   # type: ignore[method-assign]
+    engine.load = lambda model=None, words=None: made.append(f"made: {engine.placement['max_vram']} GiB, {words}")
+    monkeypatch.setattr(server.vram, "room_mb", lambda margin_mb=server.vram.MARGIN_MB: room[0])
+    commit = commit or [None]
+    monkeypatch.setattr("spellcast.ram.commit_free_mb", lambda: commit[0], raising=False)
+    monkeypatch.setattr("spellcast.ram.committed_mb", lambda pid=None: 12_000, raising=False)
+    return engine, made
+
+
+def test_a_budget_the_card_no_longer_has_room_for_makes_the_context_again(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Before a request: another program took 3 GB since the start, so the context is made again with a budget that
+    fits, and the log says why; when the program leaves, the budget grows back - once the card was found roomy at
+    REGROW_LOOKS requests in a row. What pictures are made with stays (the decode's kind among it). A card that has
+    not moved, or a budget given on the command line, keeps the context."""
+    room: list[int | None] = [10 * GiB]
+    engine, made = _engine_on_a_card(monkeypatch, room)
+    direct = engine.placement["vae_direct"]
+    engine.fit_card()
+    assert made == [], "the card as it was: nothing changes"
+    room[0] = 7 * GiB
+    engine.fit_card()
+    assert made == ["freed", f"made: {server.gib(7 * GiB)} GiB, Making room on the graphics card"]
+    assert engine.placement["budget_mb"] == 7 * GiB and engine.placement["vae_direct"] == direct
+    said = capsys.readouterr().out
+    assert "other programs took memory" in said and f"from {7 * GiB + 3 * GiB:,} to {7 * GiB:,} MB" in said
+    room[0] = 10 * GiB
+    engine.fit_card()
+    assert engine.placement["budget_mb"] == 7 * GiB, "not up at the first roomy look"
+    engine.fit_card()
+    assert engine.placement["budget_mb"] == 10 * GiB and "gave memory back" in capsys.readouterr().out
+    room[0], made[:] = None, []
+    engine.fit_card()
+    assert made == [], "a card that cannot be read keeps the budget"
+    room[0], engine.placement["refit"] = 5 * GiB, False
+    engine.fit_card()
+    assert made == [] and engine.placement["budget_mb"] == 10 * GiB, "--max-vram's budget is kept"
+
+
+def test_a_program_that_takes_and_gives_back_memory_between_requests_reloads_the_model_once(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another program holding 2 GB at one request and none at the next: the budget comes down once and stays down
+    while the swings go on, instead of the model being loaded again for every request."""
+    room: list[int | None] = [10 * GiB]
+    engine, made = _engine_on_a_card(monkeypatch, room)
+    for request in range(8):
+        room[0] = 8 * GiB if request % 2 else 10 * GiB
+        engine.fit_card()
+    assert made.count("freed") == 1 and engine.placement["budget_mb"] == 8 * GiB
+
+
+def test_the_budget_also_fits_what_windows_can_still_commit(monkeypatch: pytest.MonkeyPatch,
+                                                            capsys: pytest.CaptureFixture[str]) -> None:
+    """Every MB the engine holds on the card is charged to its commit: before a request the budget comes down to what
+    Windows can still commit (beside what the engine has committed already, its page-locked weights, its own share and
+    the margin), though the card has room - and grows back with the commit."""
+    room: list[int | None] = [10 * GiB]
+    commit: list[int | None] = [30_000]
+    engine, made = _engine_on_a_card(monkeypatch, room, commit)
+    engine.fit_card()
+    assert made == [], "plenty to commit"
+    commit[0] = 4_000
+    engine.fit_card()
+    # 12,000 committed + 4,000 still free - 4,005 page-locked - 4,608 of the engine's own - 1,024 to spare
+    assert engine.placement["budget_mb"] == 6_363 and made[0] == "freed"
+    assert "Windows has little memory left to commit" in capsys.readouterr().out
+    commit[0] = None                    # Linux: no such limit, the card alone
+    engine.fit_card()
+    engine.fit_card()
+    assert engine.placement["budget_mb"] == 10 * GiB
+
+
+def test_a_context_that_cannot_be_made_again_leaves_the_engine_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The budget changed and the new context failed: no context, so the engine says it is not ready (the request's
+    answer then has the hub start it again) instead of taking requests it cannot draw."""
+    room: list[int | None] = [10 * GiB]
+    engine, _ = _engine_on_a_card(monkeypatch, room)
+
+    def fails(model: str | None = None, words: str | None = None) -> None:
+        raise server.OutOfMemory("new_sd_ctx failed")
+
+    engine.load = fails                                                          # type: ignore[method-assign]
+    room[0] = 6 * GiB
+    with pytest.raises(server.OutOfMemory):
+        engine.fit_card()
+    assert engine.ready is False
+
+
+class _Refitting(server.QwenEngine):
+    """A QwenEngine without DLL or model files (its contexts "made" by a recorder, _engine_on_a_card) whose pictures
+    and albedos come back at once: what the routes do around them is the engine's own."""
+    has_vision = True
+    lib = None
+    albedo_files = {"lora": Path("albedo.safetensors")}
+
+    def can_draw(self, model: str) -> bool:
+        return True
+
+    def missing_files(self, model: str) -> list[str]:
+        return []
+
+    def generate(self, req: server.GenerateRequest, seed: int, references: list[Any], init: Any = None,
+                 mask: Any = None) -> list[Any]:
+        return [FakePicture(False)]
+
+    def albedo(self, picture: Any) -> Any:
+        return picture
+
+
+def _refitting(monkeypatch: pytest.MonkeyPatch, room: list[int | None]) -> tuple[Any, list[str]]:
+    engine, made = _engine_on_a_card(monkeypatch, room)
+    engine.__class__ = _Refitting
+    engine.denoisers = {"turbo": Path("turbo.gguf"), "full": Path("full.gguf"), "flux3": Path("flux3.gguf")}
+
+    def load(model: str | None = None, words: str | None = None) -> None:
+        engine.model, engine.ctx = model or engine.model, 1
+        made.append(f"loaded {engine.model} at {engine.placement['budget_mb']:,} MB")
+
+    engine.load = load                                                           # type: ignore[method-assign]
+    return engine, made
+
+
+def test_a_switch_after_a_budget_change_loads_once(root: Path, fake_pictures: list[Path],
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request for the other model when the budget must change too: the context is freed and the switch loads the
+    other model with the new budget - one load, not the old model again first."""
+    room: list[int | None] = [10 * GiB]
+    engine, made = _refitting(monkeypatch, room)
+    client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
+    room[0] = 6 * GiB
+    r = client.post("/spellcast/generate", json=_request(root, model="full").model_dump())
+    assert r.status_code == 200, r.text
+    assert [line for line in made if line.startswith("loaded")] == [f"loaded full at {6 * GiB:,} MB"]
+
+
+def test_an_albedo_runs_with_a_budget_the_card_has_room_for(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The albedo route fits the budget to the card before its work, as the pictures' route does: another program
+    took 4 GB, so the context is made again with a budget that fits instead of the albedo running past the card."""
+    room: list[int | None] = [10 * GiB]
+    engine, made = _refitting(monkeypatch, room)
+    picture = root / "p1" / "view.png"
+    picture.write_bytes(b"png")
+
+    class Opened:
+        size = (1024, 1024)
+
+        def __enter__(self) -> "Opened":
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        def convert(self, mode: str) -> Any:
+            return self
+
+    pil = type(sys)("PIL")
+    pil.Image = types.SimpleNamespace(open=lambda path: Opened())
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    monkeypatch.setattr(server, "lighting_off", lambda albedo, picture: types.SimpleNamespace(save=lambda out: None))
+    client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
+    room[0] = 6 * GiB
+    r = client.post("/spellcast/albedo", json={"picture": str(picture), "out": str(root / "p1" / "albedo.png")})
+    assert r.status_code == 200, r.text
+    assert engine.placement["budget_mb"] == 6 * GiB and made == ["freed", f"loaded turbo at {6 * GiB:,} MB"]
 
 
 def test_the_prefix_cache_type_stays_an_override() -> None:
@@ -436,6 +639,54 @@ def _fake_engine(monkeypatch: pytest.MonkeyPatch, lib: Any, capability: tuple[in
     return engine
 
 
+def test_the_decode_follows_the_budget_in_force(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 1408 x 1408 picture decodes in one piece within the start's budget; once other programs have taken 3 GB and
+    the budget followed (fit_card), the same request decodes in tiles instead of past the card."""
+    lib = _RecordingLib()
+    engine = _fake_engine(monkeypatch, lib)
+    engine.placement.update(kept_mb=4005, refit=True,
+                            vae_direct=server.vae_direct(10 * GiB, capability=(8, 6), kept_mb=4005))
+    engine.free = lambda: None                                                   # type: ignore[method-assign]
+    engine.load = lambda model=None, words=None: None                            # type: ignore[method-assign]
+    req = server.GenerateRequest(prompt="a chest", out_dir="C:/x", width=1408, height=1408)
+    room = [10 * GiB]
+    monkeypatch.setattr(server.vram, "room_mb", lambda margin_mb=server.vram.MARGIN_MB: room[0])
+    for room[0] in (10 * GiB, 7 * GiB):
+        engine.fit_card()
+        with pytest.raises(server.GenerationFailed):
+            engine.generate(req, 7, [])
+    assert [g["tiles"] for g in lib.given] == [False, server.vae_tile(7 * GiB, engine.placement["vae_direct"])]
+
+
+@pytest.mark.parametrize("picture, kept, rooms", [
+    (6_144, 0, (5_734, 6_042)),         # an 8 GB card: its budget a few hundred MB apart as the desktop moves
+    (10_240, 4005, (10_100, 10_400)),   # an RTX 3060 (the weights kept): around the 1536 x 1536 decode's edge
+])
+def test_a_picture_does_not_depend_on_what_other_programs_hold(monkeypatch: pytest.MonkeyPatch, picture: int,
+                                                               kept: int, rooms: tuple[int, int]) -> None:
+    """The same request on the same card at two budgets a few hundred MB apart - another program's share moved
+    between two requests, and fit_card followed it - is given the same example pictures' copies and the same decode:
+    what changes a picture's pixels is made for the card's class (picture_mb: 6,144 MB on an 8 GB card, 10,240 MB on
+    a 12 GB one), not for the budget."""
+    given = []
+    for room in rooms:
+        lib = _RecordingLib()
+        engine = _fake_engine(monkeypatch, lib)
+        engine.placement.update(budget_mb=room + 3 * GiB, picture_mb=picture, refit=True, kept_mb=kept,
+                                vae_direct=server.vae_direct(picture, capability=(8, 6), kept_mb=kept))
+        engine.free = lambda: None                                               # type: ignore[method-assign]
+        engine.load = lambda model=None, words=None: None                        # type: ignore[method-assign]
+        monkeypatch.setattr(server.vram, "room_mb", lambda margin_mb=server.vram.MARGIN_MB, room=room: room)
+        engine.fit_card()
+        assert engine.placement["budget_mb"] == room
+        for side, count in ((1024, 2), (1536, 1)):
+            req = server.GenerateRequest(prompt="a chest", out_dir="C:/x", transparent=False, width=side, height=side)
+            with pytest.raises(server.GenerationFailed):
+                engine.generate(req, 7, [_FakeReference()] * count)
+        given.append([(g["sizes"], g["tiles"]) for g in lib.given])
+    assert given[0] == given[1]
+
+
 def test_the_example_pictures_size_follows_the_requests_own_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
     """generate() sizes the example pictures by the conditions of THIS request: one without guidance, two for a
     request of the bench that asks for guidance. The DLL is a fake that keeps what generate_image was given."""
@@ -531,7 +782,7 @@ def test_a_decode_in_one_piece_leaves_room_for_what_the_sampling_held(monkeypatc
     engine = _fake_engine(monkeypatch, lib, capability=(6, 1))
     for budget, side in ((9_999, 1536), (9_999, 1408), (5_875, 1024), (5_875, 1152), (11_100, 1536), (10_224, 1536),
                          (11_100, 2048), (5_875, 2048), (4_096, 1024)):
-        engine.placement = {**engine.placement, "budget_mb": budget, "vae_direct": True}
+        engine.placement = {**engine.placement, "budget_mb": budget, "picture_mb": budget, "vae_direct": True}
         req = server.GenerateRequest(prompt="a chest", out_dir="C:/x", transparent=False, width=side, height=side)
         with pytest.raises(server.GenerationFailed):
             engine.generate(req, 7, [])
@@ -903,17 +1154,101 @@ def test_the_compute_device_is_the_first_card_or_the_freest_for_gpu() -> None:
     assert server.compute_device(cards, "gpu")["index"] == 1
 
 
-def test_main_loads_the_dll_through_load_runtime() -> None:
-    """main() itself needs the GPU; what is checked here is that it has no other way to the DLL than load_runtime
-    (which sets the pin first), with --pin, the placement and the card it computes on (queried before the DLL)."""
-    import inspect
+class _Started(Exception):
+    """main() got as far as making the engine: its placement and the page-locking as the DLL was loaded with them."""
 
-    source = inspect.getsource(server.main)
-    assert ('load_runtime(sdcpp_dir, args.pin, in_ram=args.placement != "gpu", matmul=args.matmul,\n'
-            '                           capability=device["capability"] if device else None)') in source
-    assert (source.index("sdcpp.prepare_dll_search(sdcpp_dir)") < source.index("cuda.devices()")
-            < source.index("device = compute_device(devices, args.placement)") < source.index("load_runtime("))
-    assert "sdcpp.load(" not in source and "sdcpp.load(" in inspect.getsource(server.load_runtime)
+
+def _start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, commit_mb: int | None, room: int = 11_000,
+           preset: str | None = None) -> tuple[dict[str, Any], str | None, str]:
+    """main() on an RTX 3060 whose card has `room` MB free for it, a PC with 32 GB of RAM (20 GB free) that can
+    still commit `commit_mb` MB (None: no such limit), the shipped model files (their sizes) - up to the engine's
+    making -> (its placement, SD_PIN_PARAMS as the DLL was loaded, what it printed)."""
+    sizes = {"turbo.gguf": 4005, "vae.safetensors": 644, "llm.gguf": 4910, "vision.gguf": 1105}
+    files: dict[str, Path | None] = {"full": None, "flux3": None, "flux3_vae": None, "flux3_llm": None}
+    for key, name in (("turbo", "turbo.gguf"), ("vae", "vae.safetensors"), ("llm", "llm.gguf"),
+                      ("vision", "vision.gguf")):
+        files[key] = tmp_path / name
+        files[key].write_bytes(b"x")
+    monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items()
+                                        if k not in (server.PIN_ENV, server.KEEP_ENV, server.PASS_ENV,
+                                                     server.MATMUL_ENV, server.LORA_TYPE_ENV)})
+    if preset is not None:
+        os.environ[server.PIN_ENV] = preset
+    monkeypatch.setattr(sys, "argv", ["qwen_server.py", "--sdcpp", str(tmp_path), "--models", str(tmp_path),
+                                      "--port", "1"])
+    monkeypatch.setattr(server, "file_mb", lambda path: sizes.get(path.name, 0), raising=False)
+    monkeypatch.setattr(server, "model_files", lambda *args, **kwargs: (files, []))
+    monkeypatch.setattr(server.manifest, "qwen_files_words", lambda *args, **kwargs: "the model files")
+    monkeypatch.setattr(server, "quiet_crashes", lambda: None)
+    monkeypatch.setattr(server.sdcpp, "missing_files", lambda folder: [])
+    monkeypatch.setattr(server.sdcpp, "prepare_dll_search", lambda folder: None)
+    loaded: list[str | None] = []
+
+    def load(folder: Path) -> object:
+        loaded.append(os.environ.get(server.PIN_ENV))
+        return object()
+
+    monkeypatch.setattr(server.sdcpp, "load", load)
+    monkeypatch.setattr(server.sdcpp, "commit", lambda lib: "pinned")
+    monkeypatch.setattr(server.sdcpp, "is_pinned", lambda lib: True)
+    monkeypatch.setattr(server.sdcpp, "check_layout", lambda lib: None)
+
+    class Card:
+        works = None
+
+        def devices(self) -> list[dict[str, Any]]:
+            return [{"index": 0, "name": "NVIDIA GeForce RTX 3060", "total_mb": 12_288, "free_mb": 11_248,
+                     "capability": (8, 6)}]
+
+    monkeypatch.setattr(server, "Cuda", Card)
+    monkeypatch.setattr(server.vram, "room_mb", lambda margin_mb=server.vram.MARGIN_MB: room - margin_mb)
+    monkeypatch.setattr(server, "total_ram_mb", lambda: 32_000)
+    monkeypatch.setattr(server, "free_ram_mb", lambda: 20_000)
+    monkeypatch.setattr("spellcast.ram.commit_free_mb", lambda: commit_mb, raising=False)
+    monkeypatch.setattr("spellcast.ram.committed_mb", lambda pid=None: 60, raising=False)
+    made: dict[str, Any] = {}
+
+    def engine(lib: Any, files: Any, placement: dict[str, Any], progress: Any, **kwargs: Any) -> None:
+        made.update(placement)
+        raise _Started()
+
+    monkeypatch.setattr(server, "QwenEngine", engine)
+    printed = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", printed)
+    with pytest.raises(_Started):
+        server.main()
+    assert len(loaded) == 1, "the DLL is loaded once, through load_runtime"
+    return made, loaded[0], printed.getvalue()
+
+
+@pytest.mark.parametrize("commit_mb, pinned, budget", [
+    (None, "diffusion,text_encoder", 9_976),        # Linux: no commit limit, the card alone decides
+    (40_000, "diffusion,text_encoder", 9_976),      # a page file Windows manages: plenty
+    (20_000, "diffusion", 9_976),                   # the text encoder's weights give way first ...
+    (13_000, None, 7_428),                          # ... then the diffusion weights', then the budget
+])
+def test_the_start_fits_what_windows_can_still_commit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                      commit_mb: int | None, pinned: str | None, budget: int) -> None:
+    """Page-locked weights and video memory are both charged to the engine's commit: the start plans both, with
+    ENGINE_COMMIT_MB of its own and COMMIT_MARGIN_MB, within what Windows can still commit (the PC of a tester with a
+    small fixed page file failed to allocate while the card had room). Page-locking gives way first, then the
+    budget; the DLL is loaded with what was decided, and the budget handed to sd.cpp is the one that fits."""
+    placement, at_load, printed = _start(monkeypatch, tmp_path, commit_mb)
+    assert at_load == pinned and placement["pin_params"] == pinned
+    assert placement["budget_mb"] == budget and placement["max_vram"] == server.gib(budget)
+    assert placement["picture_mb"] == 10_240, "pictures as on any 12 GB card"
+    if commit_mb is not None and commit_mb < 40_000:
+        assert "Windows cannot commit that much more" in printed
+    assert ("cut from 9,976 MB" in printed) == (budget < 9_976)
+
+
+def test_page_locking_the_user_set_stays_and_the_budget_gives_way(monkeypatch: pytest.MonkeyPatch,
+                                                                   tmp_path: Path) -> None:
+    """SD_PIN_PARAMS set outside is never changed: where it and the card's budget do not fit what Windows can still
+    commit, the budget alone comes down - 20,000 MB free + 60 committed - 10,020 page-locked - 4,608 of the engine's
+    own - 1,024 to spare."""
+    placement, at_load, _ = _start(monkeypatch, tmp_path, 20_000, preset="diffusion,text_encoder")
+    assert at_load == "diffusion,text_encoder" and placement["budget_mb"] == 4_408
 
 
 # ---- the checks of a request -------------------------------------------------------------------------------------

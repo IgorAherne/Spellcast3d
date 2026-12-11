@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import struct
 import sys
@@ -19,9 +20,10 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (MADE_AGAIN, REFINE_PASSES, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
-                                ProjectError, ProjectStore, mesh_grid, mesh_source, parked, refine_choices,
-                                refine_passes, refined_models, refinements)
+from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_UNSEEN, DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN,
+                                REFINE_PASSES, REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
+                                ProjectError, ProjectStore, direct3d_stages, mesh_grid, mesh_source, parked,
+                                refine_choices, refine_passes, refined_by, refined_models, refined_unseen, refinements)
 from spellcast.server import MODEL_STAGES
 from test_core import PNG
 from test_sculpt_hub import MODEL, TRIANGLE, UP, glb_bytes, hub  # noqa: F401  (the fixture)
@@ -73,7 +75,7 @@ def test_refine_is_a_stage_of_the_page_whose_work_is_the_3d_stages(tmp_path: Pat
     assert paths.SKIPPABLE_STAGES[0] == "refine"
     store, _pid, _folder = a_prop(tmp_path)
     # the page may stand in it: a project saved there opens there
-    store.patch_ui("P", {"ui": {"stage": "refine"}})
+    store.patch_project("P", {"ui": {"stage": "refine"}})
     assert ProjectStore(tmp_path / "projects").get_project("P")["ui"]["stage"] == "refine"
     adapter = Pixal3DAdapter()
     adapter.check_settings("mesh", {"refine": True})
@@ -164,10 +166,11 @@ class Batch:
 
 
 def refined_once(store: ProjectStore, pid: str, folder: Path, passes: list[int] | None = None, textured: bool = True,
-                 saved: bool = True, monkeypatch: pytest.MonkeyPatch | None = None) -> dict[str, Any]:
+                 saved: bool = True, monkeypatch: pytest.MonkeyPatch | None = None,
+                 said: dict[str, Any] | None = None) -> dict[str, Any]:
     """Pixal3D has saved a refined model: the adapter's own _complete puts it in the model's place -> the prop.
     passes: the prop's pick (None: its model's own grid). saved False: the model's file cannot be replaced just then
-    (another program holds it)."""
+    (another program holds it). said: what Pixal3D's result says beside its usual keys."""
     adapter, batch = Pixal3DAdapter(), Batch(store)
     prop = store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": passes}}})
     request = adapter._request(prop, {"refine": True, "textured": textured}, folder)
@@ -181,7 +184,7 @@ def refined_once(store: ProjectStore, pid: str, folder: Path, passes: list[int] 
         monkeypatch.setattr(pixal3d.os, "replace", held)
     item = types.SimpleNamespace(prop=prop, prop_id=pid, prop_dir=folder)
     result = {"seconds": 500.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": textured,
-              "resolution": request.body["resolution"]}
+              "resolution": request.body["resolution"], **(said or {})}
     asyncio.run(adapter._complete(batch, item, request, result))
     if not saved:
         monkeypatch.undo()
@@ -202,7 +205,8 @@ def test_the_refined_model_takes_the_models_place_and_the_models_before_it_are_k
     assert mesh["glb"] == MODEL and (folder / MODEL).read_bytes() == REFINED + b"\x01"
     assert (folder / "mesh" / UNREFINED).read_bytes() == MADE and mesh["unrefined"] == f"mesh/{UNREFINED}"
     assert mesh["geometry"] == "pixal3d", "the model stays the one its geometry made"
-    assert mesh["refined"] == {"passes": [1536], "sides": ["front"], "kept": [None], "current": 1, "before": as_made}
+    assert mesh["refined"] == {"passes": [1536], "sides": ["front"], "refiners": ["hi3d"], "unseen": ["keep"],
+                               "kept": [None], "current": 1, "before": as_made}
     assert (mesh["stats"]["seconds"], mesh["stats"]["resolution"]) == (500.0, 1536)
     assert store.get_prop("P", pid)["retopo"]["stale"] is True, "what was made from the model is of an older one"
     assert (refined_models(mesh), refinements(mesh)[1]) == ([MODEL], 1)
@@ -460,7 +464,8 @@ def test_a_model_refined_once_more_is_read_by_the_picture_of_its_back_then_by_it
     assert [view["azimuth"] for view in body["views"]] == [0, 180], "the texture is painted by the prop's views, as ever"
     asked = launcher().BatchItem.model_validate({"id": pid, **body})       # what the 3D generator's route parses
     assert launcher().validate(asked) is None
-    assert launcher().refining(asked) == {"refine_passes": (1536,), "refine_from_back": True}
+    assert launcher().refining(asked) == {"refine_passes": (1536,), "refine_from_back": True,
+                                          "refine_keep_unseen": True}, "the front, unseen now, kept"
     refined = refined_once(store, pid, folder)["mesh"]["refined"]
     assert (refined["passes"], refined["sides"]) == ([1536, 1536], ["front", "back"])
     assert shape() == {}, "the third: its front again"
@@ -720,16 +725,21 @@ def test_a_first_record_that_holds_only_the_number_of_its_passes_is_read_as_that
     projects._normalize_mesh(block, {}, True)
     assert block["refined"]["passes"] == [1536, 1536]
     assert projects.refined_sides(block) == ["front", "front"] and projects.refine_side(block, True) == "back"
-    after = projects.refined_after(block, (1536,), "back")
+    after = projects.refined_after(block, (1536,), "back", "hi3d", "keep")
     assert (len(after["passes"]), after["sides"], len(after["kept"]), after["current"]) == (3, ["front", "front", "back"], 3, 3)
+    assert after["unseen"] == ["redraw", "redraw", "keep"], "the passes from before the choice redrew the unseen side"
 
 
 def test_the_launcher_and_the_hub_agree_on_a_refining_request() -> None:
     server = launcher()
-    assert tuple(server.REFINE_PASSES) == REFINE_PASSES
-    asked = types.SimpleNamespace(refine_from="C:/projects/P/props/p_1/mesh/mesh.glb", refine_passes=[1024, 1536])
+    assert tuple(server.REFINE_PASSES) == REFINE_PASSES and tuple(server.DIRECT3D_STAGES) == DIRECT3D_STAGES
+    model = "C:/projects/P/props/p_1/mesh/mesh.glb"
+    asked = types.SimpleNamespace(refine_from=model, refine_passes=[1024, 1536], geometry="hi3d")
     assert server.refining(asked) == {"refine_passes": (1024, 1536)}
-    assert server.refining(types.SimpleNamespace(refine_from=None, refine_passes=[])) == {}
+    assert server.refining(types.SimpleNamespace(refine_from=None, refine_passes=[], geometry="hi3d")) == {}
+    by_stages = types.SimpleNamespace(refine_from=model, refine_passes=[], refine_stages=[1024, 1536],
+                                      geometry="direct3d", shape_back=True)
+    assert server.refining(by_stages) == {"refine_stages": (1024, 1536), "refine_from_back": True}
     # the model to refine is held to the hub's projects folder, as the pictures are
     root = Path("C:/projects").resolve()
     request = server.GenerateRequest(image_path=str(root / "a.png"), out_path=str(root / "a.glb"))
@@ -780,11 +790,14 @@ def test_the_launcher_cuts_the_backs_picture_out_and_has_the_engine_turn_the_mod
     engine = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = engine         # (dataclasses looks the module up by its name)
     spec.loader.exec_module(engine)
-    request = lambda **shape: types.SimpleNamespace(refine_from="m.glb", refine_passes=[1536], **shape)     # noqa: E731
-    told = [server.refining(request(shape_back=back)) for back in (True, False)]
+    request = lambda **shape: types.SimpleNamespace(refine_from="m.glb", **shape)     # noqa: E731
+    by_hi3d = {"geometry": "hi3d", "refine_passes": [1536]}
+    told = [server.refining(request(shape_back=back, **by_hi3d)) for back in (True, False)]
     assert told == [{"refine_passes": (1536,), "refine_from_back": True}, {"refine_passes": (1536,)}]
+    told.append(server.refining(request(shape_back=True, geometry="direct3d", refine_stages=[1024, 1536])))
+    assert told[-1] == {"refine_stages": (1024, 1536), "refine_from_back": True}
     made = [engine.PropRequest(id="p_1", seed=1, resolution=1536, multi=False, sampler_params={}, **said) for said in told]
-    assert [prop.refine_from_back for prop in made] == [True, False]
+    assert [prop.refine_from_back for prop in made] == [True, False, True]
 
 
 def test_the_launcher_draws_the_artists_own_model_and_puts_the_refined_one_back_in_its_place(tmp_path: Path) -> None:
@@ -981,13 +994,13 @@ def test_the_refined_models_glb_goes_back_to_the_artists_place_and_names_the_sid
     monkeypatch.setattr(server.own_model, "back_in_place", lambda rotation, centre, scale: ("BACK", rotation, centre, scale))
     own = types.SimpleNamespace(decimation_target=1000, texture_size=2048, out_path="out.glb", views=None,
                                 refine_from="own.glb", refine_imported=True)
-    assert server.glb_steps(None, "MESH", {}, 1024, own, True, 0, False) == "STEPS"
+    assert server.glb_steps(None, "MESH", {}, 1024, own, True, 0, False, False) == "STEPS"
     assert seen == {"multi": True, "turn": ("BACK", server.GLB_ROTATION, "CENTRE of own.glb", 0.25), "views": 4}
-    server.glb_steps(None, "MESH", {}, 1024, own, False, 0, False)
+    server.glb_steps(None, "MESH", {}, 1024, own, False, 0, False, False)
     assert (seen["multi"], seen["views"]) == (False, 0), "from the front alone"
     made = types.SimpleNamespace(decimation_target=1000, texture_size=2048, out_path="out.glb", views=["front", "back"],
                                  refine_from="mesh.glb", refine_imported=False)
-    server.glb_steps(None, "MESH", {}, 1024, made, True, 0, False)
+    server.glb_steps(None, "MESH", {}, 1024, made, True, 0, False, False)
     assert (seen["turn"], seen["views"]) == (server.GLB_ROTATION, 2)
 
 
@@ -1078,3 +1091,185 @@ def test_a_map_that_repeats_is_drawn_without_a_line_where_it_wraps(tmp_path: Pat
     rgba = np.asarray(own_model.draw(own_model.read(str(path)), device=device, size=256, ambient=1.0)[1]).astype(int)
     tone = rgba[rgba[:, :, 3] == 255][:, 0]
     assert len(tone) > 10_000 and tone.max() - tone.min() <= 2, (tone.min(), tone.max())
+
+
+def test_a_refinement_asked_of_direct3d_names_it_and_the_stages_of_its_way_and_records_who_made_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The job's "refiner": "direct3d" sends Direct3D-V3 with the stages of its way for the prop's grid
+    (projects.direct3d_stages: Faithful the grid's stage alone, the default; Bold from 512 up to it) and no Hi3D
+    passes; Hi3D stays the refiner of a job that names none. The refinement is recorded as one pass, at the grid of
+    the last stage that ran (the launcher's result says which), with its refiner; a missing model or code has its own
+    words, Bold's stage its own check."""
+    store, pid, folder = a_prop(tmp_path)
+    adapter = Pixal3DAdapter()
+    prop = store.get_prop("P", pid)
+    body = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder).body
+    assert (body["geometry"], body["refine_stages"], body["refine_passes"], body["resolution"]) == \
+        ("direct3d", [1536], [], 1536)
+    body = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_way": "bold"}, folder).body
+    assert body["refine_stages"] == [512, 1024, 1536]
+    assert adapter._request(prop, {"refine": True}, folder).body["geometry"] == "hi3d"
+    adapter.check_settings("mesh", {"refine": True, "refiner": "direct3d", "refine_way": "faithful"})
+    for wrong in ({"refiner": "vecshape"}, {"refiner": "direct3d", "refine_way": "wild"},
+                  {"refine_way": "bold"}, {"refiner": "hi3d", "refine_way": "bold"}):
+        with pytest.raises(StageError):
+            adapter.check_settings("mesh", {"refine": True, **wrong})
+    request = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder)
+    request.partial.write_bytes(REFINED + b"\x01")
+    item = types.SimpleNamespace(prop=prop, prop_id=pid, prop_dir=folder)
+    result = {"seconds": 400.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": True,
+              "resolution": 1536, "refine_stages": [1024]}
+    asyncio.run(adapter._complete(Batch(store), item, request, result))
+    mesh = store.get_prop("P", pid)["mesh"]
+    refined = mesh["refined"]
+    assert (refined["passes"], refined["sides"], refined["refiners"]) == ([1024], ["front"], ["direct3d"]), refined
+    assert refined_by(mesh) == ["direct3d"] and refined_by({**mesh, "refined": {"passes": [1536]}}) == ["hi3d"]
+    missing = {"kind": "missing_file", "detail": "Direct3D-V3's networks are not installed."}
+    asked = []
+    monkeypatch.setattr(pixal3d.models, "direct3d_on_disk", lambda bold=False: asked.append(bold) or False)
+    assert pixal3d._failure(missing, request) in (pixal3d.DIRECT3D_NOT_HERE, pixal3d.REFINE_NEEDS_DIRECT3D)
+    bold = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_way": "bold"}, folder)
+    pixal3d._failure(missing, bold)
+    assert asked == [False, True], "Bold's stage is checked for a Bold job"
+    monkeypatch.setattr(pixal3d.paths, "direct3d_code", lambda: tmp_path / "nowhere")
+    assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE
+
+
+def test_the_refine_settings_are_the_projects_hi3d_at_first(tmp_path: Path) -> None:
+    """project.json "refine" (projects.refine_settings): Hi3D and Faithful for a new project and for one saved
+    before there was a choice; PATCH /api/projects/{project} changes either key, refuses what is none, and the
+    project keeps it when read again."""
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project("P")
+    assert store.get_project("P")["refine"] == DEFAULT_REFINE == \
+        {"refiner": "hi3d", "way": "faithful", "unseen": "keep"}
+    assert store.patch_project("P", {"refine": {"refiner": "direct3d"}})["refine"] == \
+        {"refiner": "direct3d", "way": "faithful", "unseen": "keep"}
+    assert store.patch_project("P", {"refine": {"way": "bold"}})["refine"] == \
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+    for wrong in ({"refiner": "vecshape"}, {"way": "wild"}, {"seed": 1}):
+        with pytest.raises(ProjectError):
+            store.patch_project("P", {"refine": wrong})
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"] == \
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+    file = tmp_path / "projects" / "P" / "project.json"
+    data = json.loads(file.read_text(encoding="utf-8"))
+    del data["refine"]
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert store.get_project("P")["refine"] == DEFAULT_REFINE
+    store.create_project("Q")
+    assert store.get_project("Q")["refine"] == DEFAULT_REFINE, "another project starts with Hi3D"
+    assert [direct3d_stages(way, grid) for way in DIRECT3D_WAYS for grid in (1024, 1536)] == \
+        [(1024,), (1536,), (512, 1024), (512, 1024, 1536)]
+    assert all(stages in DIRECT3D_STAGES for way in DIRECT3D_WAYS for stages in
+               (direct3d_stages(way, 1024), direct3d_stages(way, 1536)))
+
+
+def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
+    """project.json "refine"."unseen" (projects.REFINE_UNSEEN): Keep for a new project and for one saved before there
+    was a choice; PATCH changes it alone, refuses what is none, and the project keeps it when read again."""
+    store = ProjectStore(tmp_path / "projects")
+    store.create_project("P")
+    assert (REFINE_UNSEEN, DEFAULT_REFINE_UNSEEN, store.get_project("P")["refine"]["unseen"]) == \
+        (("keep", "redraw"), "keep", "keep")
+    assert store.patch_project("P", {"refine": {"unseen": "redraw"}})["refine"] == \
+        {"refiner": "hi3d", "way": "faithful", "unseen": "redraw"}
+    for wrong in ("guess", True, None):
+        with pytest.raises(ProjectError, match="unseen side"):
+            store.patch_project("P", {"refine": {"unseen": wrong}})
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["unseen"] == "redraw"
+    file = tmp_path / "projects" / "P" / "project.json"
+    data = json.loads(file.read_text(encoding="utf-8"))
+    data["refine"] = {"refiner": "direct3d", "way": "bold"}
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert store.get_project("P")["refine"] == {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+
+
+def test_a_refinement_keeps_what_its_picture_does_not_show_unless_the_job_says_redraw(tmp_path: Path) -> None:
+    """The job's "refine_unseen" (Keep where it names none) goes to the launcher as refine_keep_unseen, whoever refines
+    and in either way; a job that makes a model - the 3D stage's Hi3D Shape too - has no model to keep and says none of
+    it. The record says of each pass whether it kept or redrew the unseen side (refined_unseen): a pass from before the
+    choice redrew it."""
+    store, pid, folder = a_prop(tmp_path)
+    adapter = Pixal3DAdapter()
+    prop = store.get_prop("P", pid)
+
+    def keeps(params: dict[str, Any]) -> bool:
+        return adapter._request(prop, {"refine": True, **params}, folder).body["refine_keep_unseen"]
+
+    for how in ({}, {"refiner": "direct3d"}, {"refiner": "direct3d", "refine_way": "bold"}):
+        asked = [keeps({**how, **unseen}) for unseen in ({}, {"refine_unseen": "keep"}, {"refine_unseen": "redraw"})]
+        assert asked == [True, True, False], how
+    assert "refine_keep_unseen" not in adapter._request(prop, {"geometry": "hi3d"}, folder).body
+    adapter.check_settings("mesh", {"refine": True, "refine_unseen": "redraw"})
+    for wrong in ({"refine": True, "refine_unseen": "guess"}, {"refine": True, "refine_unseen": True},
+                  {"refine_unseen": "keep"}):
+        with pytest.raises(StageError, match="keeps or redraws"):
+            adapter.check_settings("mesh", wrong)
+
+    def refined(unseen: str) -> dict[str, Any]:
+        now = store.get_prop("P", pid)
+        request = adapter._request(now, {"refine": True, "refine_unseen": unseen}, folder)
+        request.partial.write_bytes(REFINED + unseen.encode())
+        item = types.SimpleNamespace(prop=now, prop_id=pid, prop_dir=folder)
+        result = {"seconds": 500.0, "seed": request.body["seed"], "views": 1, "mode": "single", "textured": True,
+                  "resolution": request.body["resolution"]}
+        asyncio.run(adapter._complete(Batch(store), item, request, result))
+        return store.get_prop("P", pid)["mesh"]
+
+    refined("redraw")
+    mesh = refined("keep")
+    assert mesh["refined"]["unseen"] == refined_unseen(mesh) == ["redraw", "keep"]
+    assert refined_unseen({**mesh, "refined": {"passes": [1536, 1536]}}) == ["redraw", "redraw"]
+    assert refined_unseen({**mesh, "refined": {"passes": [1536, 1536], "unseen": ["keep", "guess"]}}) == \
+        ["redraw", "keep"]
+
+
+def test_a_pass_that_could_not_keep_its_unseen_side_is_recorded_as_redrawn(tmp_path: Path) -> None:
+    """A Keep refinement whose engine could not keep the unseen side (Pixal3D's result says "unseen": "redraw", with
+    a warning) is recorded as having redrawn it: the record says what the model is, not what was asked."""
+    store, pid, folder = a_prop(tmp_path)
+    assert refined_once(store, pid, folder)["mesh"]["refined"]["unseen"] == ["keep"]
+    mesh = refined_once(store, pid, folder, passes=[1536], said={"unseen": "redraw"})["mesh"]
+    assert mesh["refined"]["unseen"] == refined_unseen(mesh) == ["keep", "redraw"]
+
+
+def test_the_launcher_tells_the_engine_to_keep_the_unseen_side_only_when_asked(tmp_path: Path) -> None:
+    """refine_keep_unseen goes to the engine only where the request keeps the unseen side - beside refine_from_back,
+    for Hi3D's passes and Direct3D-V3's stages alike -, so an engine without the field refuses the request rather than
+    redraw what the artist asked to keep; never for a request that refines no model. A Keep refinement is another
+    request than the same one redrawing: nothing sampled for one is resumed for the other."""
+    server = launcher()
+    request = lambda **more: types.SimpleNamespace(refine_from="m.glb", **more)      # noqa: E731
+    hi3d = {"geometry": "hi3d", "refine_passes": [1536]}
+    assert server.refining(request(refine_keep_unseen=True, **hi3d)) == \
+        {"refine_passes": (1536,), "refine_keep_unseen": True}
+    assert server.refining(request(refine_keep_unseen=False, **hi3d)) == {"refine_passes": (1536,)}
+    by_back = request(refine_keep_unseen=True, shape_back=True, geometry="direct3d", refine_stages=[512, 1024])
+    assert server.refining(by_back) == {"refine_stages": (512, 1024), "refine_from_back": True,
+                                        "refine_keep_unseen": True}
+    assert server.refining(types.SimpleNamespace(refine_from=None, refine_keep_unseen=True, geometry="hi3d",
+                                                 refine_passes=[])) == {}
+    model, picture = tmp_path / "m.glb", tmp_path / "a.png"
+    model.write_bytes(MADE)
+    picture.write_bytes(PNG)
+    redraw = server.GenerateRequest(image_path=str(picture), out_path=str(tmp_path / "out.glb"), geometry="hi3d",
+                                    resolution=1536, refine_from=str(model), refine_passes=[1536])
+    assert redraw.refine_keep_unseen is False, "a request that names none redraws, as before there was a choice"
+    keep = redraw.model_copy(update={"refine_keep_unseen": True})
+    assert server.validate(keep) is None
+    shape = keep.model_copy(update={"refine_from": None, "refine_passes": []})      # (the 3D stage's Hi3D Shape)
+    assert server.validate(shape) == "Only a model that is refined keeps what its picture does not show."
+    samplers = {"ss": {}, "shape": {}, "tex": {}}
+    assert server.fingerprint(keep, 1, False, samplers, 1) != server.fingerprint(redraw, 1, False, samplers, 1)
+    # what the engine takes (code/pixal3d at a commit with the field)
+    spec = importlib.util.spec_from_file_location("staged_types_for_unseen", paths.PIXAL3D_DIR / "pixal3d/staged/types.py")
+    if spec is None or spec.loader is None or not Path(str(spec.origin)).is_file():
+        pytest.skip("needs the 3D generator's code (code/pixal3d)")
+    engine = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = engine         # (dataclasses looks the module up by its name)
+    spec.loader.exec_module(engine)
+    told = [server.refining(request(refine_keep_unseen=kept, **hi3d)) for kept in (True, False)]
+    made_by = [engine.PropRequest(id="p_1", seed=1, resolution=1536, multi=False, sampler_params={}, **said)
+               for said in told]
+    assert [prop.refine_keep_unseen for prop in made_by] == [True, False]

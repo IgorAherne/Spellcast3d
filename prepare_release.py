@@ -146,7 +146,7 @@ LICENSE_TOOL_NAMES = {"forge": "Forge Neo", "pixal3d": "Pixal3D", "imesh": "Inst
 LICENSE_MUST_NAME = (*LICENSE_TOOL_NAMES.values(), "ADPNCL", "MeshLib", "stable-diffusion.cpp",
                      "Qwen RESEARCH LICENSE AGREEMENT", "Hangzhou Tongyi Laboratory", "FLUX Kommunity License",
                      "Hi3D Open License Agreement Version 1.0", "OCEANO HK HOLDING LIMITED", "Powered by Hi3D 1.0",
-                     "Haoxuan Li")
+                     "Haoxuan Li", "Direct3D-V3", "MostAadTech", "DINOv3 License")
 MIT_TERMS = "code/spellcast/launchers/LICENSE-MIT.txt"
 # The artist's choices (spellcast/config.py): gitignored, so the build puts the template's text into the release
 # under this name, ready before the first start downloads anything.
@@ -168,8 +168,9 @@ SYSTEM_MUST_HAVE = {"windows": (*layout.SCRIPTS["windows"], "tools/python/python
 # A release's text files: Windows' are checked out with CRLF, Linux' as committed (LF); each keeps that setting in
 # its own .git config, so that git sees no file as edited whatever the user's own Git config says.
 AUTOCRLF = {"windows": "true", "linux": "false"}
-# Hi3D's code (code/hi3d) is a submodule once .gitmodules names it: then a release must have it too (verify_staging).
-HI3D_SUBMODULE = ("code/hi3d", tool_models.HI3D_CODE_LANDMARK)
+# The refiners' code (code/hi3d, code/direct3d) is a submodule once .gitmodules names it: then a release must have it
+# too (verify_staging).
+REFINER_SUBMODULES = {"code/hi3d": tool_models.HI3D_CODE_LANDMARK, "code/direct3d": paths.DIRECT3D_CODE_LANDMARK}
 SUBMODULE_LANDMARKS = {"code/forge": "launch.py", "code/pixal3d": "app.py",
                        "code/instant-meshes": "pyproject.toml", "code/lato2": "scripts/e2e_inference.py",
                        TRIFLOW: "inference.py",
@@ -1646,6 +1647,57 @@ def check_hi3d_downloads(r: Report) -> None:
             r.ok(f"{repo}@{revision[:7]}: {len(files)} file(s) as pinned")
 
 
+_RELEASE_ASSET = re.compile(r"^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$")
+
+
+def check_direct3d_downloads(r: Report) -> None:
+    """Every file of Direct3D-V3's downloads (install/models.py DIRECT3D_FILES) is an asset of a GitHub release
+    exactly as pinned: GitHub's API gives each asset's size and SHA-256 (its `digest`; an asset uploaded before GitHub
+    kept one is checked by size). A release or an asset that is not there, or another size or SHA-256, fails: every
+    download of it would. No network: a warning (check again online before releasing)."""
+    r.section("Direct3D-V3's downloads")
+    where = "code/spellcast/install/models.py DIRECT3D_FILES"
+    releases: dict[tuple[str, str], dict[str, tuple[int, str]]] = {}   # (repo, tag) -> {asset: (size, sha256)}
+    for name, (size, sha, url) in tool_models.DIRECT3D_FILES.items():
+        m = _RELEASE_ASSET.match(url)
+        if m is None:
+            r.fail(f"{name}: {url or 'no address'} is no GitHub release asset's address: give its address in {where}")
+            continue
+        releases.setdefault((m[1], m[2]), {})[urllib.parse.unquote(m[3])] = (size, sha)
+    for (repo, tag), pinned in releases.items():
+        release = f"{repo} {tag}"
+        try:
+            assets = {a["name"]: a for a in
+                      _get_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}").get("assets", [])}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                r.fail(f"GitHub has no release {release}, where Direct3D-V3's files are downloaded from: publish it, "
+                       f"or correct {where}")
+            else:
+                r.warn(f"could not ask GitHub about {release} ({e}); check again online")
+            continue
+        except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+            r.warn(f"could not ask GitHub about {release} ({e}); check again online")
+            continue
+        bad, by_digest = 0, 0
+        for asset_name, (size, sha) in pinned.items():
+            asset = assets.get(asset_name)
+            digest = (asset or {}).get("digest")
+            if asset is None:
+                r.fail(f"{release} has no {asset_name}: upload it there, or correct {where}")
+            elif asset.get("size") != size or digest not in (None, f"sha256:{sha}"):
+                r.fail(f"{asset_name} of {release} is not the pinned file (size {asset.get('size')}, not {size}; "
+                       f"{digest}, not sha256:{sha}): check it and {where}")
+            else:
+                by_digest += digest is not None
+                continue
+            bad += 1
+        if not bad:
+            by_size = f", {len(pinned) - by_digest} by size alone" if by_digest < len(pinned) else ""
+            r.ok(f"{release}: {len(pinned)} file(s) as pinned ({mb(sum(s for s, _sha in pinned.values()))}; "
+                 f"{by_digest} by SHA-256{by_size})")
+
+
 def cmd_check(_args: argparse.Namespace) -> int:
     manifest = load_manifest()
     r = Report()
@@ -1659,6 +1711,7 @@ def cmd_check(_args: argparse.Namespace) -> int:
     check_qwen_downloads(r)
     check_linux_wheels(r)
     check_hi3d_downloads(r)
+    check_direct3d_downloads(r)
     check_files(r)
     print(f"\n{r.errors} error(s), {r.warnings} warning(s).")
     if r.errors:
@@ -1889,7 +1942,8 @@ def rel_to(path: Path, base: Path) -> str:
 
 def verify_staging(staging: Path, strict: bool, system: str = "windows") -> None:
     missing = [f for f in (*RELEASE_MUST_HAVE, *SYSTEM_MUST_HAVE[system]) if not (staging / f).is_file()]
-    landmarks = {**SUBMODULE_LANDMARKS, **dict([HI3D_SUBMODULE] if HI3D_SUBMODULE[0] in dict(submodules()) else [])}
+    declared = dict(submodules())
+    landmarks = {**SUBMODULE_LANDMARKS, **{sub: mark for sub, mark in REFINER_SUBMODULES.items() if sub in declared}}
     missing += [f"{sub}/{landmark}" for sub, landmark in landmarks.items()
                 if not (staging / sub / landmark).is_file()]
     sidecar = staging / WHEEL_SIDECAR.relative_to(ROOT)
@@ -1943,8 +1997,8 @@ def verify_staging(staging: Path, strict: bool, system: str = "windows") -> None
 
 
 def print_sizes(staging: Path) -> None:
-    parts = ["tools/python", "tools/git", "code/forge", "code/pixal3d", "code/hi3d", "code/instant-meshes",
-             "code/lato2", "code/triflow", "code/whl"]
+    parts = ["tools/python", "tools/git", "code/forge", "code/pixal3d", "code/hi3d", "code/direct3d",
+             "code/instant-meshes", "code/lato2", "code/triflow", "code/whl"]
     total, files = tree_size(staging)
     print(f"\nStaging folder {staging}: {files:,} files, {mb(total)}")
     counted = 0

@@ -147,6 +147,21 @@
 
 -------------------------------------------------------------------------------
 
+	DIRECT3D-V3  (3D-Refine's second refiner, picked per project in its panel)
+
+		direct3d\         Direct3D-V3's AI models, about 4.5 GB, downloaded when you
+		                  first pick Direct3D-V3 (1.4 GB more when you first pick Bold):
+		                  stages-w8g32\ (its stages as int8 weights, packaged by
+		                  @MostAadTech, from huggingface.co/MostAadTech/Direct3D-V3-int8)
+		                  and dinov3-vith16plus-fp16\ (its picture encoder DINOv3 ViT-H+/16,
+		                  with its LICENSE.md). It reads shapes through TRELLIS.2's
+		                  encoder in hi3d\, which its download brings where Hi3D's has not.
+
+	Direct3D-V3 (DreamTech) and its int8 weights are MIT; DINOv3 is under the DINOv3
+	License (models\direct3d\dinov3-vith16plus-fp16\LICENSE.md). See 'README - LICENSE.txt'.
+
+-------------------------------------------------------------------------------
+
 	RETOPOLOGY  (for the Retopo stage's AI methods, LATO.2 and TriFlow)
 
 		lato2\            LATO.2's AI models, about 4.8 GB:

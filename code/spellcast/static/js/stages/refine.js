@@ -1,7 +1,10 @@
-// "3D-Refine All": a second pass over the 3D models the artist chooses. Hi3D takes a model that exists and carves it
-// finer by the prop's picture - cleaner surfaces, crisper edges -, then the model's texture is made again on the new
-// shape. It is the 3D stage's work with one parameter more (a 3D job with `refine`; adapters/pixal3d.py),
-// so its jobs, their progress and their errors are the 3D stage's. The panel's Front and Back slots (omniexamples.js,
+// "3D-Refine All": a second pass over the 3D models the artist chooses. Hi3D - or Direct3D-V3, the project's pick
+// under "Global Refine Settings" at the panel's foot (project.refine: the refiner, Direct3D-V3's way, Faithful or
+// Bold, and whether what the picture does not show is kept as the model has it or redrawn; sent with every refine
+// job) - takes a model that exists and carves it finer by the prop's picture - cleaner surfaces, crisper edges -,
+// then the model's texture is made again on the new shape. It is the 3D stage's work with
+// one parameter more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their errors are
+// the 3D stage's. The panel's Front and Back slots (omniexamples.js,
 // the pictures Omni-Texture's slots hold too) show the pictures Hi3D reads the shape by: the prop's own, or ones the
 // artist gives in their place. Hi3D reads one picture, the model's front: so a model refined once more is read by the
 // picture of its back where the prop has one - the 3D generator turns it round for that -, then by its front again
@@ -23,7 +26,7 @@ import { api, propApi } from '../api.js';
 import { h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, bump, getProp, jobFor, projectId, store } from '../store.js';
-import { queueSettings, replaceProp, startJob } from '../actions.js';
+import { downloadHi3d, queueSettings, replaceProp, setRefine, startJob } from '../actions.js';
 import { rowField, segmented, spinner } from '../controls.js';
 import { attempt } from '../ui.js';
 import { ring } from '../shell/anim.js';
@@ -32,10 +35,11 @@ import {
   jobState, modelHeld, stageJob, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
+import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing, poweredByDirect3d } from './direct3d.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
-  REFINE_SIDES, frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedCurrent,
-  refinedModels, refinedSides, tileable,
+  REFINE_SIDES, frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy,
+  refinedCurrent, refinedModels, refinedSides, refinedUnseen, tileable,
 } from './rules.js';
 import { createExamplesBox } from './omniexamples.js';
 import { createSculptBar } from './sculptbar.js';
@@ -58,14 +62,19 @@ const USE = {
 };
 const SWITCHING = 'Wait a moment: the model you picked is being put in place.';
 const NO_TEXTURE = 'Your model has no texture, and a refinement gives it none: its shape alone is refined.';
-// The Front and Back slots (omniexamples.js, the pictures Omni-Texture's slots hold too).
+// The Front and Back slots (omniexamples.js, the pictures Omni-Texture's slots hold too); the hint as the unseen side
+// is kept or redrawn.
 const PICTURES = {
-  title: 'Hi3D refines the shape by these pictures:',
-  hint: 'The first refinement uses Front. The second uses Back (if provided), then the Front again. Click or drag-drop '
-    + 'an image to give your own; Omni-Texture’s Front and Back will use the same ones.',
   note: 'Add the Front picture: your own model is refined by it.',
   nextHint: 'The next refinement of this model reads its shape by this picture.',
 };
+const PICTURES_HINT = {
+  keep: 'The first refinement uses Front and refines the side it shows. The second uses Back (if provided) and refines '
+    + 'the back, then the Front again.',
+  redraw: 'The first refinement uses Front. The second uses Back (if provided), then the Front again.',
+};
+const GIVE_PICTURES = ' Click or drag-drop an image to give your own; Omni-Texture’s Front and Back will use the same '
+  + 'ones.';
 const SIDE_NAME = { front: 'Front', back: 'Back' };
 // "Texture from: Front | All sides", under the Front slot of the artist's own model that has a texture, where
 // Pixal3D's multi-view models are on this PC (mesh.settings.refine_all_round; the front at first).
@@ -76,6 +85,45 @@ const SIDES = {
     + 'side. Light colours can come out paler: the multi-view AI models paint them so.',
   paler: 'From all sides, light colours can come out paler than yours.',
 };
+// What holds for the whole stage, the project's (project.refine), at the panel's foot as Omni-Texture's settings are.
+const GENERAL = 'Global Refine Settings';
+const GENERAL_HINT = 'Used the next time models are refined.';
+const REFINER_NAME = { hi3d: 'Hi3D', direct3d: 'Direct3D-V3' };
+const REFINER_CHOICES = [
+  { value: 'hi3d', label: 'Hi3D', title: 'Hi3D carves the model finer, keeping to it closely.' },
+  { value: 'direct3d', label: 'Direct3D-V3', title: 'Direct3D-V3 carves the model finer with another AI: its edges '
+    + 'and surfaces come out otherwise than Hi3D’s.' },
+];
+// Direct3D-V3's ways, said as the unseen side is kept or redrawn.
+const WAYS = [{ value: 'faithful', label: 'Faithful' }, { value: 'bold', label: 'Bold' }];
+const FAITHFUL = {
+  keep: 'Stays on your model: its shape is sharpened, not changed.',
+  redraw: 'Stays on your model where the picture shows it: its shape is sharpened there, not changed.',
+};
+const BOLD = {
+  keep: 'Bold redraws the side the picture shows: crisper, but its shapes there may change.',
+  redraw: 'Bold redraws the shape: crisper on the front, but what the front picture does not show - the back, '
+    + 'straps, hair - may change.',
+};
+// What a refinement does with the side its picture does not show, whoever refines (project.refine.unseen).
+const UNSEEN_CHOICES = [
+  { value: 'keep', label: 'Keep', title: 'What the picture does not show stays as your model has it: only the side it '
+    + 'shows is refined.' },
+  { value: 'redraw', label: 'Redraw', title: 'The refiner redraws what the picture does not show by guesswork: it '
+    + 'usually comes out smoother.' },
+];
+const UNSEEN_DONE = { keep: 'Kept', redraw: 'Redrawn' };
+/**
+ * The open project's refiner, Direct3D-V3's way and what is done with the unseen side (project.refine, the hub's:
+ * projects.refine_settings, which also holds the defaults).
+ */
+const refinerOf = () => store.project?.refine?.refiner ?? 'hi3d';
+const boldOf = () => refinerOf() === 'direct3d' && store.project?.refine?.way === 'bold';
+const unseenOf = () => store.project?.refine?.unseen;
+const keepOf = () => unseenOf() === 'keep';
+/** The words of `texts` ({keep, redraw}) for the project's unseen side. */
+const asUnseen = (texts) => texts[keepOf() ? 'keep' : 'redraw'];
+
 // Over a prop that has its 3D model while models are being refined: the card is the job's (as in 3D).
 const HELD = 'Its 3D model shows once all are made';
 const WORKED_ON = 'This prop is being worked on: its 3D model cannot change until that is done.';
@@ -108,11 +156,33 @@ export const refineBatch = (boxes) => boxes.filter((p) => refineChosen(p) && !ca
 
 /**
  * Asks the 3D generator to refine these props' models, each in its own passes (a 3D job with the parameter
- * `refine`). textured false: their shapes alone, no texture made on them (the job's "textured": false: "Textures now: NO").
+ * `refine`), by the project's refiner (and Direct3D-V3's way), the unseen side kept or redrawn as the project says.
+ * textured false: their shapes alone, no texture made on them (the job's "textured": false: "Textures now: NO").
  */
 export async function refine(ids, textured = true) {
-  if (!ids.length || !(await hi3dHere())) return;
-  await startJob('mesh', ids, { params: { refine: true, ...(textured ? {} : { textured: false }) } });
+  const refiner = refinerOf();
+  if (!ids.length || !(await (refiner === 'direct3d' ? direct3dHere(boldOf()) : hi3dHere()))) return;
+  await startJob('mesh', ids, { params: { refine: true, refiner,
+    ...(refiner === 'direct3d' ? { refine_way: boldOf() ? 'bold' : 'faithful' } : {}),
+    ...(unseenOf() ? { refine_unseen: unseenOf() } : {}),
+    ...(textured ? {} : { textured: false }) } });
+}
+
+/** What the refiner does to a prop's model at `grid`, by the picture of `side` (a button's title). */
+const refinesWords = (grid, side) => (boldOf()
+  ? `Direct3D-V3 redraws this model up to the ${grid} grid, by its ${side} picture`
+  : `${REFINER_NAME[refinerOf()]} refines this model at the ${grid} grid, by its ${side} picture`)
+  + (keepOf() ? ': what that picture does not show stays as it is.' : '.');
+
+/** The artist picks the refiner, or Direct3D-V3's way: asked first where its AI models are not here (direct3d.js). */
+async function pickRefine(patch) {
+  const next = { ...store.project?.refine, ...patch };
+  if (next.refiner === 'direct3d'
+      && !((await agreeToDirect3d(false)) && (next.way !== 'bold' || (await agreeToDirect3d(true))))) {
+    render();                   // (declined: the switch shows the project's pick again)
+    return;
+  }
+  await setRefine(patch);
 }
 
 let host = null;
@@ -181,7 +251,8 @@ function goButtons() {
     }
     const refused = [...new Set(boxesOf().filter(refineChosen).map(cannotRefine).filter(Boolean))];
     btn.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
-      : n ? `Hi3D refines the 3D model of ${plural(n, 'chosen prop')} as it is now (a refined one once more), one after `
+      : n ? `${REFINER_NAME[refinerOf()]} refines the 3D model of ${plural(n, 'chosen prop')} as it is now (a refined `
+        + 'one once more), one after '
         + `the other${texturesOn('refine') ? '.' : ': their shapes alone, with plain grey maps in place of a texture (Textures now: NO).'}`
         : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : PICK;
   }
@@ -315,8 +386,12 @@ function buildProp(prop) {
   const bare = h('p', { class: 'hint', hidden: true }, NO_TEXTURE);
   // (the side the next refinement reads: asked of the slots, which know from the hub whether there is a Back picture)
   const nextSide = (p) => refineSide(p, pictures.shows('back'));
+  const picturesTitle = h('span');
+  const picturesHint = h('span');
   const pictures = createExamplesBox(id, {
-    sides: REFINE_SIDES, ...PICTURES, next: (p) => (cannotRefine(p) ? null : nextSide(p)), onShown: () => render(),
+    sides: REFINE_SIDES, ...PICTURES, title: picturesTitle, hint: picturesHint,
+    next: (p) => (cannotRefine(p) ? null : nextSide(p)),
+    onShown: () => render(),
   });
   const textureFrom = segmented([{ value: 'front', label: 'Front', title: SIDES.front },
     { value: 'all', label: 'All sides', title: SIDES.all }], 'front', (picked) => {
@@ -325,10 +400,26 @@ function buildProp(prop) {
   });
   const textureField = rowField('Texture from', textureFrom, SIDES.paler);
   const [, paler] = textureField.children;
-  const hi3d = hi3dDownloadNote(() => render());
+  // The project's refiner, Direct3D-V3's way and the unseen side, with the credit of the refiner picked and what its
+  // download needs.
+  const refiner = segmented(REFINER_CHOICES, refinerOf(), (v) => attempt(() => pickRefine({ refiner: v })));
+  refiner.setAttribute('aria-label', 'Refiner');
+  const way = segmented(WAYS, 'faithful', (v) => attempt(() => pickRefine({ way: v })));
+  way.setAttribute('aria-label', 'Way');
+  const wayField = rowField('Way', way, BOLD.redraw);
+  const [, boldHint] = wayField.children;
+  const unseen = segmented(UNSEEN_CHOICES, unseenOf(), (v) => attempt(() => setRefine({ unseen: v })));
+  unseen.setAttribute('aria-label', 'Unseen side');
+  const hi3dCredit = poweredByHi3d();
+  const direct3dCredit = poweredByDirect3d();
+  const download = hi3dDownloadNote(() => render(),
+    () => (refinerOf() === 'direct3d' ? downloadMissing(boldOf()) : downloadHi3d()));
+  const general = h('div', { class: 'ot-general' }, h('div', { class: 'ot-general-title' }, GENERAL),
+    h('div', { class: 'hint' }, GENERAL_HINT), rowField('Refiner', refiner), wayField, rowField('Unseen side', unseen),
+    hi3dCredit, direct3dCredit, download);
   const el = h('div', { class: 'sv sv-refine' }, h('div', { class: 'sv-media' }, pane.el),
     h('div', { class: 'sv-side' },
-      h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, poweredByHi3d(), bare, hi3d, facts),
+      h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, bare, facts, general),
       h('div', { class: 'sv-foot' }, error, gate, sidesFoot, one)));
 
   return {
@@ -352,18 +443,34 @@ function buildProp(prop) {
       textureFrom.set(allRound ? 'all' : 'front');
       for (const button of textureFrom.buttons) button.disabled = working;      // (the job reads the choice as it starts on the prop)
       paler.hidden = !allRound;
-      hi3d.sync(unsupported() ? null : hi3dNote(store.status, 'Models cannot be refined without it.'));
+      const by = refinerOf();
+      picturesTitle.textContent = `${REFINER_NAME[by]} refines the shape by these pictures:`;
+      picturesHint.textContent = asUnseen(PICTURES_HINT) + GIVE_PICTURES;
+      refiner.set(by);
+      way.set(boldOf() ? 'bold' : 'faithful');
+      const [faithfulButton, boldButton] = way.buttons;
+      faithfulButton.title = asUnseen(FAITHFUL);
+      boldButton.title = asUnseen(BOLD);
+      wayField.hidden = by !== 'direct3d';
+      boldHint.textContent = asUnseen(BOLD);
+      boldHint.hidden = !boldOf();
+      unseen.set(unseenOf());
+      hi3dCredit.hidden = by !== 'hi3d';
+      direct3dCredit.hidden = by !== 'direct3d';
+      download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
+        : hi3dNote(store.status, 'Models cannot be refined without it.'));
       one.hidden = unsupported();
       one.disabled = !!cannot || working || !gateOpen(toolGate('mesh'));
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';
-      one.title = cannot || working ? ''
-        : `Hi3D refines this model at the ${refinePasses(p)[0]} grid, by its ${SIDE_NAME[nextSide(p)]} picture.`;
+      one.title = cannot || working ? '' : refinesWords(refinePasses(p)[0], SIDE_NAME[nextSide(p)]);
       // (of the prop's own model, where that is a refinement's)
       const current = refinedCurrent(p);
       facts.replaceChildren(current ? statsBlock([
+        ['Refined by', REFINER_NAME[refinedBy(p)[current - 1]] ?? null],
         ['Refined at', String(refinedGrid(p, current))],
         ['Read by', SIDE_NAME[refinedSides(p)[current - 1]] ?? null],
+        ['Unseen side', UNSEEN_DONE[refinedUnseen(p)[current - 1]] ?? null],
         ['Made in', made.stats?.seconds ? `${Math.round(made.stats.seconds / 60)} min` : null],
       ], [made.stats?.warning]) : '');
     },
@@ -403,7 +510,7 @@ export default {
   // The call to action that leads here; it queues nothing - refining is asked for in this stage.
   enter: {
     label: '3D-Refine',
-    hover: 'Goes on to 3D-Refine, where Hi3D goes over the 3D models you choose once more, for cleaner, crisper '
+    hover: 'Goes on to 3D-Refine, where the 3D models you choose are gone over once more, for cleaner, crisper '
       + 'shapes. Nothing starts by itself there: props you do not choose stay as they are.',
   },
   plus: null,

@@ -106,6 +106,7 @@ class TriflowAdapter(ToolAdapter):
     role = "retopology tool"
     stage = "retopo"
     uses_gpu = True
+    stopped_when_silent = False      # its silences are noted, never stopped (ToolAdapter.stopped_when_silent)
     ui_path = "/spellcast/health"      # no page of its own
     license = {"name": "ADPNCL 1.0 (non-commercial)", "url": LICENSE_URL, "noncommercial": True,
                "links": [{"label": "MeshLib terms", "url": MESHLIB_LICENSE_URL}]}
@@ -262,7 +263,8 @@ class TriflowAdapter(ToolAdapter):
             # "restart": the graphics card stopped answering TriFlow after an error (the process exits); "busy": it
             # still works on a mesh the hub gave up on. Either way the next prop needs a fresh TriFlow.
             raise ToolNeedsRestart(detail if isinstance(detail, str) and detail else
-                                   "TriFlow has to start again after an error. Make this clean mesh again.")
+                                   "TriFlow has to start again after an error. Make this clean mesh again.",
+                                   crash=data.get("kind") == "restart")
         if isinstance(detail, str) and detail:
             raise StageError(detail)
         raise StageError(f"TriFlow failed (HTTP {response.status_code}). Check the TriFlow log (Settings > "

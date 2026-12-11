@@ -904,6 +904,7 @@ class Staged:
         attrs: Any
         resolution: int
         attr_layout: dict[str, Any]
+        closed: bool
 
     @dataclasses.dataclass
     class Event:
@@ -1071,7 +1072,7 @@ class FakeEngine:
             return None
         for step in (1, 2, 3):      # shape decode, texture decode, holes
             tell("step", part, prop.id, step, 3)
-        mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {})
+        mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {}, False)
         outcome = self.hooks.finish(prop, mesh, notes)
         if isinstance(outcome, Staged.FinishSteps):     # the engine's runner: every step, then the result
             for _kind, fn in outcome.steps:
@@ -1135,7 +1136,7 @@ class Rig:
         return engine
 
     def _glb_steps(self, px: Any, mesh: Any, attr_layout: Any, resolution: int, req: Any, multi: bool,
-                   ss_retries: int, blocked: bool, inline: bool = False, work_folder: Any = None) -> Any:
+                   ss_retries: int, blocked: bool, remesh: bool, inline: bool = False, work_folder: Any = None) -> Any:
         """pixal3d_glb.finish_steps without a card (test_pixal3d_glb.py has the real ones): one step with
         to_glb's bar, the streak check, "Saving GLB" and the file, and the answer pixal3d_glb gives."""
         self.work_folders.append(work_folder)
@@ -2313,35 +2314,75 @@ def test_the_fingerprint_of_a_request_changes_with_what_decides_the_latents(rig:
     assert batch.request_hash(a=1, b=[1.5, None]) == batch.request_hash(b=[1.5, None], a=1)
 
 
-def test_the_engine_is_made_again_when_the_multi_view_models_arrive(tmp_path: Path,
-                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+def lay_down(models: Path, download: str, but: int = 0) -> None:
+    """The files of one download as the launcher looks for them (pixal3d_server.models_on_disk): "hi3d",
+    "direct3d" or "bold"; `but`: that many of its first files still missing."""
+    files = {"hi3d": server.hi3d_needed(models), "direct3d": server.direct3d_needed(models, False),
+             "bold": server.direct3d_needed(models, True)}[download]
+    for file in files[but:]:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"{}")
+
+
+@pytest.fixture
+def code_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hi3D's and Direct3D-V3's checkouts in the test's folder, empty until lay_down."""
+    monkeypatch.setenv("SPELLCAST_HI3D_CODE", str(tmp_path / "code" / "hi3d"))
+    monkeypatch.setenv("SPELLCAST_DIRECT3D_CODE", str(tmp_path / "code" / "direct3d"))
+
+
+def test_the_engine_is_made_again_when_the_multi_view_models_arrive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                    code_folders: None) -> None:
     rig = Rig(tmp_path, monkeypatch, multiview=False)
     first = rig.engine
     several = rig.prop("p_views", views=(0, 90))
     rig.post([several, rig.prop("p_a")])
     assert rig.told()["items"]["p_views"]["error"]["kind"] == "mv_missing" and rig.engine is first
     fake_snapshot(rig.models)                                # downloaded while Pixal3D runs
-    rig.post([rig.prop("p_b")], "j2")
-    assert rig.engine is first                               # nothing that needs them: nothing changes
-    rig.post([several], "j3")
+    rig.post([several], "j2")
     assert rig.engine is not first and first.closed and rig.engine.multiview
     assert "sample_sparse_structure" in vars(rig.engine)     # the new one is guarded too
-    assert rig.told("j3")["items"]["p_views"]["result"]["mode"] == "multi"
+    assert rig.told("j2")["items"]["p_views"]["result"]["mode"] == "multi"
+    second = rig.engine
+    rig.post([rig.prop("p_b")], "j3")
+    assert rig.engine is second                              # nothing arrived since: nothing changes
 
 
-def test_the_engine_is_made_again_when_hi3ds_networks_arrive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An engine made before Hi3D's networks were installed (hi3d_scheduler None) finds them only when it is made
-    again: a batch with a prop set to Hi3D makes it again, as several views do for the multi-view models."""
+@pytest.mark.parametrize("before, arrives", [((), "hi3d"), (("direct3d",), "hi3d"), (("hi3d",), "direct3d"),
+                                             (("hi3d", "direct3d"), "bold")])
+def test_the_engine_is_made_again_when_a_download_of_its_networks_arrives(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_folders: None, before: tuple, arrives: str) -> None:
+    """An engine lists its networks when it is made: Hi3D's after a start without them or with Direct3D-V3's alone,
+    Direct3D-V3's after a start with Hi3D's alone, Bold's 512 stage after a start with Faithful's: the next batch,
+    whatever it asks for, makes it again; one that finds nothing new keeps it."""
+    models = tmp_path / "models"
+    for download in before:
+        lay_down(models, download)
     rig = Rig(tmp_path, monkeypatch)
     first = rig.engine
-    first.hi3d_scheduler = None                              # made without them
     rig.post([rig.prop("p_a")])
-    assert rig.ended()["state"] == "done" and rig.engine is first      # a prop of Pixal3D's own: nothing changes
-    rig.post([rig.prop("p_h", geometry="hi3d")], "j2")
+    assert rig.ended()["state"] == "done" and rig.engine is first      # nothing arrived: nothing changes
+    lay_down(models, arrives)                                          # downloaded while Pixal3D runs
+    rig.post([rig.prop("p_b")], "j2")
     assert rig.ended("j2")["state"] == "done"
-    assert rig.engine is not first and first.closed
-    assert [p.geometry for p in rig.engine.runs[-1]["props"]] == ["hi3d"]
-    assert "sample_sparse_structure" in vars(rig.engine)     # the new one is guarded too
+    assert rig.engine is not first and first.closed and "sample_sparse_structure" in vars(rig.engine)
+    assert rig.runner.on_disk == server.models_on_disk(models)
+
+
+def test_a_download_counts_once_its_last_file_is_there(tmp_path: Path, code_folders: None) -> None:
+    """models_on_disk: (multi-view, Hi3D, Direct3D-V3, Bold), each true only once every file of its download is
+    there - Direct3D-V3's code with its networks, Bold's 512 stage on its own."""
+    models = tmp_path / "models"
+    fake_snapshot(models, with_mv=False)
+    assert server.models_on_disk(models) == (False, False, False, False)
+    for download, flag in (("hi3d", 1), ("direct3d", 2), ("bold", 3)):
+        lay_down(models, download, but=1)
+        assert not server.models_on_disk(models)[flag], download
+        lay_down(models, download)
+        assert server.models_on_disk(models)[flag], download
+    fake_snapshot(models)
+    assert server.models_on_disk(models) == (True, True, True, True)
+    assert all(file.is_relative_to(models.resolve().parent / "direct3d") for file in server.direct3d_needed(models, True))
 
 
 def test_a_batch_says_whether_a_prop_may_spill_and_the_engine_is_made_with_that(rig: Rig) -> None:
@@ -2879,14 +2920,20 @@ def test_both_paths_hand_the_decoded_mesh_to_pixal3d_glb_with_the_launchers_sett
     views = [server.ViewSpec(image_path="f.png"), server.ViewSpec(image_path="b.png", azimuth=180)]
     req = server.BatchItem(id="p_a", image_path="f.png", out_path="o.glb", decimation_target=250_000,
                            texture_size=4096, views=views)
-    assert server.glb_steps(px, mesh, layout, 1408, req, True, 2, True) == "steps"
-    assert server.glb_steps(px, mesh, layout, 1024, req.model_copy(update={"views": None}), False, 0, False,
+    assert server.glb_steps(px, mesh, layout, 1408, req, True, 2, True, True) == "steps"
+    assert server.glb_steps(px, mesh, layout, 1024, req.model_copy(update={"views": None}), False, 0, False, True,
                             inline=True) == "steps"
+    assert server.glb_steps(px, mesh, layout, 1536, req.model_copy(update={"geometry": "hi3d"}), True, 0, False,
+                            False) == "steps"
     assert taken == [
         ((px, mesh, layout, 1408, 250_000, 4096, "o.glb", True, 2, True, server.GLB_ROTATION, server.streak_warning),
-         {"views": 2, "inline": False, "work_folder": None}),
+         {"views": 2, "inline": False, "work_folder": None, "remesh": True}),
         ((px, mesh, layout, 1024, 250_000, 4096, "o.glb", False, 0, False, server.GLB_ROTATION,
-          server.streak_warning), {"views": 0, "inline": True, "work_folder": None})]
+          server.streak_warning), {"views": 0, "inline": True, "work_folder": None, "remesh": True}),
+        # a closed surface (a refiner's mesh: the engine's DecodedMesh.closed) is not remeshed (pixal3d_glb's
+        # docstring says why)
+        ((px, mesh, layout, 1536, 250_000, 4096, "o.glb", True, 0, False, server.GLB_ROTATION, server.streak_warning),
+         {"views": 2, "inline": False, "work_folder": None, "remesh": False})]
 
 
 def test_the_finish_hook_hands_the_engine_the_steps_that_write_the_glb(tmp_path: Path,
@@ -2905,14 +2952,14 @@ def test_the_finish_hook_hands_the_engine_the_steps_that_write_the_glb(tmp_path:
     payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
                                texture_size=1024, views=views)
     layout = {"base_color": slice(0, 3)}
-    mesh = Staged.DecodedMesh(None, None, None, None, 1280, layout)
+    mesh = Staged.DecodedMesh(None, None, None, None, 1280, layout, False)
     assert hooks.finish(Staged.PropRequest("p_a", 7, 1536, True, {}, payload=payload), mesh,
                         {"ss_retries": 2, "ss_blocked": True, "slow": ["finish"]}) == "steps"
-    assert made == [(px, mesh, layout, 1280, payload, True, 2, True, {"work_folder": None})]
+    assert made == [(px, mesh, layout, 1280, payload, True, 2, True, True, {"work_folder": None})]
     made.clear()
     hooks.work_dir = tmp_path / "temp" / "mesh-j1"          # in a batch: the prop's folder in the work folder
     assert hooks.finish(Staged.PropRequest("p_a", 7, 1024, False, {}, payload=payload), mesh, None) == "steps"
-    assert made == [(px, mesh, layout, 1280, payload, False, 0, False, {"work_folder": hooks.work_dir / "p_a"})]
+    assert made == [(px, mesh, layout, 1280, payload, False, 0, False, True, {"work_folder": hooks.work_dir / "p_a"})]
     assert px.told == []
     made.clear()
     monkeypatch.setenv("PIXAL3D_VOXELS_ON_DISK", "off")    # the volume kept in RAM
@@ -2943,7 +2990,7 @@ def test_a_prop_made_at_less_detail_to_fit_the_memory_says_so_with_its_model(tmp
     out.parent.parent.mkdir(parents=True)
     payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
                                texture_size=1024)
-    mesh = Staged.DecodedMesh(None, None, None, None, 1152, {})
+    mesh = Staged.DecodedMesh(None, None, None, None, 1152, {}, False)
     req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
     steps = hooks.finish(req, mesh, {"memory_cap": {"by": "card", "resolution": 1152, "without": 1536, "tokens": 9}})
     assert steps.result(steps.state)["warning"] == \
@@ -3081,3 +3128,72 @@ def test_the_engine_reads_the_pcs_ram_as_the_hub_does(monkeypatch: pytest.Monkey
     from spellcast import ram
 
     assert server.total_and_free is ram.total_and_free
+
+
+def test_a_direct3d_refinement_says_its_stages_and_a_closed_surface_is_not_remeshed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's "direct3d" note: the result carries the stages that made the mesh, and a stage given up for the
+    card's memory becomes a warning. A closed surface (DecodedMesh.closed) is simplified, never remeshed."""
+    px = hooks_px(tmp_path)
+    asked: list[bool] = []
+    monkeypatch.setattr(server, "staged_module", lambda: Staged)
+    monkeypatch.setattr(server, "glb_steps", lambda *args, **kwargs: asked.append(args[8]) or Staged.FinishSteps(
+        [], {}, lambda state: {"mode": "single", "views": 1, "warning": None, "ss_retries": 0, "resolution": 1536}))
+    hooks = server.BatchHooks(px, server.RunNotes())
+    out = tmp_path / "props" / "p_a" / "mesh" / "mesh.partial.glb"
+    out.parent.parent.mkdir(parents=True)
+    payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
+                               texture_size=1024, geometry="direct3d", refine_from=str(out), refine_stages=[1536])
+    req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
+    closed = Staged.DecodedMesh(None, None, None, None, 1536, {}, True)
+    steps = hooks.finish(req, closed, {"direct3d": {"stages": [1536], "asked": [1536], "tokens": 55_348}})
+    made = steps.result(steps.state)
+    assert made["refine_stages"] == [1536] and made["warning"] is None and asked == [False]
+    why = ("Direct3D-V3's 1536 level needed 4.7 GB of RAM and 3.1 GB was free: close other programs and refine "
+           "again.")
+    retreat = {"stages": [1024], "asked": [1536], "tokens": 131_000,
+               "retreat": {"from": 1536, "to": 1024, "by": "ram", "needed_mib": 4800, "free_mib": 3200, "why": why}}
+    steps = hooks.finish(req, closed, {"direct3d": retreat})
+    made = steps.result(steps.state)
+    assert made["refine_stages"] == [1024]
+    assert made["warning"] == f"Refined at the 1024 grid: {why}"
+    older = {**retreat, "retreat": {"from": 1536, "to": 1024, "by": "card"}}       # an engine without the words
+    steps = hooks.finish(req, closed, {"direct3d": older})
+    made = steps.result(steps.state)
+    assert made["warning"] == ("Refined at the 1024 grid: Direct3D-V3's 1536 level needed more video memory than "
+                               "was free.")
+    hooks.finish(req, Staged.DecodedMesh(None, None, None, None, 1536, {}, False), {})
+    assert asked == [False, False, False, True], "Pixal3D's own decoded surface is remeshed"
+
+
+def test_a_refinement_that_could_not_keep_its_unseen_side_says_so_and_that_it_redrew_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine's "keep_unseen" note: kept, the result is as any; not kept (the card's memory, or an error: the
+    refiner's surface was handed over everywhere), the artist is warned in words and the result says "redraw", which
+    the hub's record of the pass takes."""
+    px = hooks_px(tmp_path)
+    monkeypatch.setattr(server, "staged_module", lambda: Staged)
+    monkeypatch.setattr(server, "glb_steps", lambda *args, **kwargs: Staged.FinishSteps(
+        [], {}, lambda state: {"mode": "single", "views": 1, "warning": None, "ss_retries": 0, "resolution": 1536}))
+    hooks = server.BatchHooks(px, server.RunNotes())
+    out = tmp_path / "props" / "p_a" / "mesh" / "mesh.partial.glb"
+    out.parent.parent.mkdir(parents=True)
+    payload = server.BatchItem(id="p_a", image_path="f.png", out_path=str(out), decimation_target=5000,
+                               texture_size=1024, geometry="hi3d", refine_from=str(out), refine_passes=[1536],
+                               refine_keep_unseen=True)
+    req = Staged.PropRequest("p_a", 7, 1536, False, {}, payload=payload)
+    closed = Staged.DecodedMesh(None, None, None, None, 1536, {}, True)
+
+    def made(note: Any) -> dict:
+        steps = hooks.finish(req, closed, {"keep_unseen": note})
+        return steps.result(steps.state)
+
+    kept = made({"kept": True, "made": "beside", "seconds": 13.4})
+    assert kept["warning"] is None and "unseen" not in kept
+    short = made({"kept": False, "by": "card", "error": "OutOfMemoryError: out of memory", "seconds": 40.2})
+    assert short["unseen"] == "redraw" and short["warning"] == server.keep_unseen_words({"kept": False, "by": "card"})
+    assert "video memory" in short["warning"] and "redrawn" in short["warning"]
+    broken = made({"kept": False, "by": "error", "error": "RuntimeError: open", "seconds": 1.0})
+    assert broken["unseen"] == "redraw" and broken["warning"] == "What the picture does not show could not be kept " \
+        "this time, so it was redrawn."
+    assert made(None)["warning"] is None

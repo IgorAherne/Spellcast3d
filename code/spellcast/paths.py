@@ -116,6 +116,20 @@ def hi3d_code_here() -> bool:
     override = os.environ.get(HI3D_CODE_ENV, "").strip().strip('"')
     return ((Path(override) if override else HI3D_DIR) / "sparc3d" / "__init__.py").is_file()
 
+
+# Direct3D-V3's code: 3D-Refine's second refiner, which Pixal3D's launcher imports from here (its package `direct3d`
+# inside; SPELLCAST_DIRECT3D_CODE names a checkout elsewhere): the submodule code/direct3d,
+# which the installer checks out with Pixal3D (install/components.py).
+DIRECT3D_DIR: Path = CODE / "direct3d"
+DIRECT3D_CODE_ENV = "SPELLCAST_DIRECT3D_CODE"
+DIRECT3D_CODE_LANDMARK = "direct3d/__init__.py"
+
+
+def direct3d_code() -> Path:
+    """Direct3D-V3's checkout: code/direct3d, or the one SPELLCAST_DIRECT3D_CODE names."""
+    override = os.environ.get(DIRECT3D_CODE_ENV, "").strip().strip('"')
+    return Path(override) if override else DIRECT3D_DIR
+
 # The artist's models folder. Forge reads the first four through its folder flags (adapters/forge.py),
 # besides its own code/forge/models and the extra folders of the settings (forge.ckpt_dirs).
 MODELS: Path = ROOT / "models"
@@ -152,6 +166,13 @@ MODELS_FLUX3: Path = MODELS / "flux3-klein"
 # with Pixal3D (install/models.py HI3D_FILES): the 3D stage's second geometry, which Pixal3D's launcher finds beside
 # models/pixal3d.
 MODELS_HI3D: Path = MODELS / "hi3d"
+# Direct3D-V3's networks (5.9 GB): its three stages as int8 (w8g32) files and its picture encoder DINOv3 ViT-H+/16 as
+# an fp16 copy; a refinement also reads the shape through TRELLIS.2's shape encoder, which lies with Hi3D's
+# (models/hi3d). Pixal3D's launcher finds them beside models/pixal3d; install/models.py DIRECT3D_FILES lists them.
+MODELS_DIRECT3D: Path = MODELS / "direct3d"
+DIRECT3D_STAGES = "stages-w8g32"
+DIRECT3D_ENCODER = "dinov3-vith16plus-fp16"
+DIRECT3D_SHAPE_ENCODER = "../hi3d/trellis2-shape-encoder/ckpts/shape_enc_next_dc_f16c32_fp16"
 
 # Tool ids. "hub" is Spellcast3D itself; the others are the wrapped tools, each in its own venv and process.
 HUB = "hub"

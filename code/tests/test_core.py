@@ -26,6 +26,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from spellcast import jobs as jobs_mod
 from spellcast import paths
 from spellcast import procman as procman_mod
 from spellcast.adapters.base import LaunchSpec, StageContext, StageError, ToolAdapter, ToolNeedsRestart
@@ -145,6 +146,8 @@ class FakeAdapter(ToolAdapter):
             raise StageError(f"Pick an image for {prop['name']} first.")
         if mode == "crash":
             raise RuntimeError("boom")
+        if mode == "warns":
+            ctx.warn("Its own words.")
         if mode == "restart_once" and len(self.calls) == 1:
             raise ToolNeedsRestart(f"{self.display_name} has to start again after an error.")
         if mode == "finish_after_cancel":      # like TriFlow: can't stop in the middle of a prop, saves it
@@ -405,11 +408,11 @@ def test_projects_and_props(tmp_path: Path) -> None:
     renamed = store.patch_prop("Castle props", first["id"], {"name": "  Big barrel "})
     assert renamed["name"] == "Big barrel"
 
-    ui = store.patch_ui("Castle props", {"ui": {"stage": "retopo", "panel": {"open": True}}})["ui"]
+    ui = store.patch_project("Castle props", {"ui": {"stage": "retopo", "panel": {"open": True}}})["ui"]
     assert ui == {"stage": "retopo", "panel": {"open": True}}
-    assert store.patch_ui("Castle props", {"ui": {"panel": {"wide": 1}}})["ui"]["panel"] == {"open": True, "wide": 1}
+    assert store.patch_project("Castle props", {"ui": {"panel": {"wide": 1}}})["ui"]["panel"] == {"open": True, "wide": 1}
     with pytest.raises(ProjectError):
-        store.patch_ui("Castle props", {"name": "other"})
+        store.patch_project("Castle props", {"name": "other"})
 
     listed = store.list_projects()
     assert listed == [{"id": "Castle props", "name": "Castle props", "untitled": False, "prop_count": 2,
@@ -1021,6 +1024,88 @@ def test_a_job_that_runs_prop_by_prop_says_where_each_prop_is() -> None:
     assert job(status="cancelled", cancel_requested=True).to_dict()["stopping"] is False
 
 
+CARD_SHARED_WORDS = jobs_mod.card_shared_words      # (tests put their own in its place: conftest)
+COMMIT_SHORT_WORDS = getattr(jobs_mod, "commit_short_words", None)       # (the same)
+
+
+def test_a_gpu_job_on_a_pc_short_of_commit_says_so_for_each_prop(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows having little memory left to commit as a GPU job starts (a small fixed page file): every prop of the
+    job carries that, beside the shared card's words; a tool without the card says nothing of it."""
+    store, ids = _project_with_props(tmp_path, 1)
+    monkeypatch.setattr(jobs_mod, "card_shared_words", lambda: "The card is shared.")
+    monkeypatch.setattr(jobs_mod, "commit_short_words", lambda: "Windows is short.", raising=False)
+
+    async def run(uses_gpu: bool) -> dict[str, Any]:
+        forge = FakeAdapter("forge", "images", uses_gpu, tmp_path)
+        async with manager(tmp_path, {"forge": forge}) as pm:
+            queue = JobQueue(pm, store, pm.settings, {"forge": forge}, pm.client)
+            queue.start()
+            return await _wait_job(queue, (await queue.submit("images", "Demo", ids))["id"])
+
+    assert asyncio.run(run(True))["warnings"] == {ids[0]: "The card is shared. Windows is short."}
+    assert asyncio.run(run(False))["warnings"] == {}
+
+
+def test_the_commit_words_say_how_much_spellcast3d_can_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Said when what Windows can still commit, with what the hub and its tools hold already, is under the tools'
+    card's size and jobs.COMMIT_SPARE_MB; never on Linux (no such limit) or where the card cannot be read."""
+    from spellcast import gpu, ram, vram
+
+    free = [9_000]
+    monkeypatch.setattr(gpu, "nvml_card", lambda: "GPU-1234")
+    monkeypatch.setattr(vram, "card", lambda which=None: vram.CardMemory(12_288, 1_000, 11_288))
+    monkeypatch.setattr(ram, "commit_free_mb", lambda: free[0], raising=False)
+    monkeypatch.setattr(ram, "committed_mb", lambda pid=None: 3_000 if pid == os.getpid() else 0, raising=False)
+    words = COMMIT_SHORT_WORDS()
+    assert words == jobs_mod.COMMIT_SHORT.format(have=12_000 / 1024, need=18) and "11.7 GB" in words
+    free[0] = 12_288 + 6_144 - 3_000
+    assert COMMIT_SHORT_WORDS() is None, "the hub's own commit counts as what Spellcast3D can use"
+    free[0] = None
+    assert COMMIT_SHORT_WORDS() is None, "no commit limit: nothing to say"
+
+
+def test_a_gpu_job_on_a_card_other_programs_fill_says_so_for_each_prop(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Other programs holding much of the card as a GPU job starts: every prop of the job carries that, before
+    what its own stage says of it; a tool without the card says nothing of it."""
+    store, ids = _project_with_props(tmp_path, 2)
+    store.patch_prop("Demo", ids[1], {"images": {"settings": {"mode": "warns"}}})
+    monkeypatch.setattr(jobs_mod, "card_shared_words", lambda: "The card is shared.")
+
+    async def run(uses_gpu: bool) -> dict[str, Any]:
+        forge = FakeAdapter("forge", "images", uses_gpu, tmp_path)
+        async with manager(tmp_path, {"forge": forge}) as pm:
+            queue = JobQueue(pm, store, pm.settings, {"forge": forge}, pm.client)
+            queue.start()
+            return await _wait_job(queue, (await queue.submit("images", "Demo", ids))["id"])
+
+    done = asyncio.run(run(True))
+    assert done["status"] == "done" and done["warnings"] == {ids[0]: "The card is shared.",
+                                                              ids[1]: "The card is shared. Its own words."}
+    assert asyncio.run(run(False))["warnings"] == {ids[1]: "Its own words."}
+
+
+def test_the_card_shared_words_say_how_much_other_programs_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Said once other programs hold more than vram.SHARED_WARN_MB of the tools' card; the hub and the tools it
+    started count as Spellcast3D's own."""
+    from spellcast import gpu, vram
+
+    asked: list[tuple[list[int], str]] = []
+    held = [vram.SHARED_WARN_MB + 512]
+    monkeypatch.setattr(gpu, "nvml_card", lambda: "GPU-1234")
+    monkeypatch.setattr(vram, "others_mb", lambda ours, which: asked.append((list(ours), which)) or (held[0], 12_288))
+    words = CARD_SHARED_WORDS()
+    assert words == jobs_mod.SHARED_CARD.format(others=held[0] / 1024, total=12) and "3.0 GB" in words
+    assert asked[0][1] == "GPU-1234" and asked[0][0][0] == os.getpid(), "the hub's own tree is Spellcast3D's"
+    held[0] = vram.SHARED_WARN_MB
+    assert CARD_SHARED_WORDS() is None
+    monkeypatch.setattr(vram, "others_mb", lambda ours, which: None)
+    assert CARD_SHARED_WORDS() is None, "a card that cannot be read says nothing"
+    monkeypatch.setattr(gpu, "nvml_card", lambda: None)
+    assert CARD_SHARED_WORDS() is None
+
+
 def test_job_flow_errors_and_busy(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     store, ids = _project_with_props(tmp_path, 4)
     store.patch_prop("Demo", ids[0], {"images": {"settings": {"steps": 7}}})
@@ -1115,12 +1200,17 @@ def test_job_when_the_tool_dies_mid_batch(tmp_path: Path) -> None:
             queue.start()
             final = await _wait_job(queue, (await queue.submit("images", "Demo", ids, {"mode": "slow"}))["id"])
             assert final["status"] == "error" and final["progress"]["done"] == 3
-            assert "stopped while working on this prop" in final["errors"][ids[0]]
-            # started again once for the next prop (here it dies again), then not again in this job
-            assert "stopped while working on this prop" in final["errors"][ids[1]]
-            assert "stopped before this prop's turn" in final["errors"][ids[2]]
-            assert len(forge.calls) == 2 and _states(final) == ["failed"] * 3
-            assert pm.status("forge")["state"] == "error"
+            # Every start dies a second in ("crashing now: CUDA out of memory"): the first prop is tried once more
+            # and fails with the words its crash's last lines choose; the second gets a fresh start, dies, and as the
+            # tool stopped MAX_STOPS times without making anything, it and the third are not started again.
+            memory = "Close other programs that use the graphics card or the computer's memory, or ask for less."
+            assert final["errors"][ids[0]] == ("Fake forge stopped with an error twice while making this prop "
+                                               f"(crashing now: CUDA out of memory). {memory} Then make it again.")
+            assert final["errors"][ids[1]] == final["errors"][ids[2]] == (
+                "Fake forge stopped with an error 3 times in a row (crashing now: CUDA out of memory), so it was not "
+                f"started again for this prop. {memory} Then make it again.")
+            assert len(forge.calls) == 3 and _states(final) == ["failed"] * 3
+            assert pm.status("forge")["state"] == "stopped"
             await queue.close()
 
     asyncio.run(main())
