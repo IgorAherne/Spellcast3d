@@ -169,7 +169,7 @@ if _CODE not in sys.path:
     sys.path.append(_CODE)
 from spellcast import config  # noqa: E402
 from spellcast.ram import free_mb as free_ram_mb, total_mb as total_ram_mb  # noqa: E402
-from spellcast import vram  # noqa: E402
+from spellcast import ram, vram  # noqa: E402
 from spellcast.install import models as manifest  # noqa: E402
 from spellcast.install import sdcpp as engine_pin  # noqa: E402
 
@@ -692,25 +692,28 @@ def condition_count(cfg_scale: float) -> int:
 
 
 def choose_placement(free_mb: int, weights_mb: int, asked: str = "auto", max_vram: str | None = None,
-                     prefix_cache: str = PREFIX_CACHE, prefix_keep: str = PREFIX_KEEP) -> dict[str, Any]:
+                     prefix_cache: str = PREFIX_CACHE, prefix_keep: str = PREFIX_KEEP,
+                     card_mb: int | None = None) -> dict[str, Any]:
     """Where the weights live and the memory settings (see PLACEMENTS; "auto" is offload) ->
-    {"name": "gpu"|"offload", "params_backend", "max_vram", "prefix_cache", "prefix_keep", "budget_mb"}. free_mb:
-    what the card has free for this process (vram.room_mb with no margin); budget_mb: the video memory sd.cpp has for
-    everything but weights kept on the card (the prefix cache, the VAE decode, the working memory, the offloaded
-    weights' copies), handed to it as max_vram in GiB unless max_vram says another. prefix_cache: the
-    cache's type, the same on every card (PREFIX_CACHE unless --prefix-cache says another); prefix_keep: whether the
-    engine keeps it between pictures (PREFIX_KEEP unless --prefix-keep says another); the reports name both."""
+    {"name": "gpu"|"offload", "params_backend", "max_vram", "prefix_cache", "prefix_keep", "budget_mb",
+    "picture_mb"}. free_mb: what the card has free for this process (vram.room_mb with no margin); budget_mb: the video
+    memory sd.cpp has for everything but weights kept on the card (the prefix cache, the VAE decode, the working
+    memory, the offloaded weights' copies), handed to it as max_vram in GiB (--max-vram, a GiB figure, sets it);
+    picture_mb: the budget of the card's class the pictures are made with (picture_budget of card_mb, the card's
+    size; the budget itself where it is not given). prefix_cache: the cache's type, the same on every card
+    (PREFIX_CACHE unless --prefix-cache says another); prefix_keep: whether the engine keeps it between pictures
+    (PREFIX_KEEP unless --prefix-keep says another); the reports name both."""
     name = "gpu" if asked == "gpu" else "offload"
     if name == "gpu":
         # sd.cpp's auto-fit with the whole card: it keeps every weight on the card when they fit
         placement = {"name": "gpu", "params_backend": None, "max_vram": max_vram,
-                     "budget_mb": budget_mb(free_mb, max_vram, 512) - weights_mb}
+                     "budget_mb": max(LEAST_BUDGET_MB, budget_mb(free_mb, max_vram, 512) - weights_mb)}
     else:
         # weights in RAM, the budget a number: sd.cpp's own "-1" would measure the free memory with CUDA's count, which
         # under Windows does not see other programs (spellcast/vram.py)
         budget = budget_mb(free_mb, max_vram, vram.MARGIN_MB)
-        placement = {"name": "offload", "params_backend": "*=cpu", "max_vram": max_vram or gib(budget),
-                     "budget_mb": budget}
+        placement = {"name": "offload", "params_backend": "*=cpu", "max_vram": gib(budget), "budget_mb": budget}
+    placement["picture_mb"] = picture_budget(card_mb) if card_mb else placement["budget_mb"]
     placement["prefix_cache"] = prefix_cache
     placement["prefix_keep"] = prefix_keep
     return placement
@@ -726,14 +729,17 @@ def gib(mb: int) -> str:
 # again at the next picture): down only when the card's room has fallen this much below the budget (less is what
 # the margin's share for the desktop's growth is for), up only when it has grown this much above it, so that a
 # browser's share moving by a few hundred MB changes nothing.
+# Up again only when the card was found that much roomier at REGROW_LOOKS requests in a row: a program that takes and
+# gives back gigabytes between requests has the budget come down once, not the model loaded again for every request.
 SHRINK_SLACK_MB = 512
 GROW_SLACK_MB = 1536
+REGROW_LOOKS = 2
 LEAST_BUDGET_MB = 1024
 
 
 def refit_budget(budget: int, room: int | None) -> int | None:
-    """The budget for a card with `room` MB for this process (vram.room_mb), or None to keep `budget` (or when the
-    room cannot be told)."""
+    """The budget for a card with `room` MB for this process (vram.room_mb, and what it may commit: commit_cap), or
+    None to keep `budget` (or when the room cannot be told)."""
     if room is None or budget - SHRINK_SLACK_MB <= room <= budget + GROW_SLACK_MB:
         return None
     fitted = max(LEAST_BUDGET_MB, room)
@@ -742,22 +748,100 @@ def refit_budget(budget: int, room: int | None) -> int | None:
 
 def budget_mb(free_mb: int, max_vram: str | None, margin_mb: int) -> int:
     """sd.cpp's video memory budget: max_vram in GiB (negative: the free memory at start minus that much), else the
-    free memory minus its margin."""
+    free memory minus its margin; LEAST_BUDGET_MB at the least, never more than free_mb."""
     try:
         value = float(max_vram) if max_vram not in (None, "") else None
     except ValueError:
         value = None
     if value is None or value == 0:
-        return free_mb - margin_mb
-    if value < 0:
-        return free_mb - int(-value * 1024)
-    return min(free_mb - margin_mb, int(value * 1024))
+        budget = free_mb - margin_mb
+    elif value < 0:
+        budget = free_mb - int(-value * 1024)
+    else:
+        budget = min(free_mb - margin_mb, int(value * 1024))
+    return max(LEAST_BUDGET_MB, min(budget, free_mb))
+
+
+# ---- the plan against what Windows can commit ----------------------------------------------------------------------
+# Windows charges this process's commit for its private memory, the weights it keeps page-locked and every MB it holds
+# on the card (spellcast/ram.py commit_free_mb); past the PC's commit limit a cudaMalloc fails while the card has room.
+# So the whole plan - ENGINE_COMMIT_MB of the engine's own, the page-locked weights, the video memory budget - must
+# fit what Windows can still commit, with COMMIT_MARGIN_MB to spare for what other programs add meanwhile. Where it does
+# not, page-locking goes first (the text encoder's weights, then the diffusion weights': their copy to the card then
+# takes ~1 s more per new description and per picture, see PIN_ENV), then the budget comes down. Decided at the start
+# (page-locking cannot change later: the engine reads it once) and looked at again before each request, with the card.
+# MEASURED (RTX 3060, the engine of release 1.1.2, a fresh engine for a 1024x1024 picture with one 1024x1024 example
+# picture, both weight sets page-locked): its commit peaked at 21,707 MB - 9,184 MB page-locked, its 10,224 MB budget
+# and 2,299 MB of its own (Python, the CUDA context and libraries, the request's pictures). Held to 0.5 GB less, it
+# failed to allocate twice per picture and drew without its prefix cache (52 s instead of 31-35 s).
+ENGINE_COMMIT_MB = 2_304
+COMMIT_MARGIN_MB = 1_024
+# Page-locking gives way in this order (PIN_ENV's values).
+PIN_LADDER = (PIN_TEXT_PARAMS, PIN_PARAMS, None)
+
+
+def locked_mb(pins: str | None, sizes: Mapping[str, int]) -> int:
+    """MB the components SD_PIN_PARAMS names keep page-locked (sizes: MB per component, as their files hold them)."""
+    return sum(sizes.get(name, 0) for name in (pins or "").split(",") if name)
+
+
+def commit_cap(commit_mb: int | None, own_mb: int | None, locked: int) -> int | None:
+    """The largest budget that fits what this process may commit: what it may still commit and what it has committed
+    already (ram.commit_free_mb, ram.committed_mb), less its page-locked weights, ENGINE_COMMIT_MB and
+    COMMIT_MARGIN_MB. None where there is no such limit or it cannot be read."""
+    if commit_mb is None or own_mb is None:
+        return None
+    return commit_mb + own_mb - locked - ENGINE_COMMIT_MB - COMMIT_MARGIN_MB
+
+
+def commit_plan(commit_mb: int | None, own_mb: int | None, budget: int, pins: str | None,
+                sizes: Mapping[str, int]) -> tuple[str | None, int]:
+    """The page-locked weights and the budget that fit what this process may commit (commit_cap; see ENGINE_COMMIT_MB):
+    page-locking gives way first (PIN_LADDER; a value set outside the ladder, the user's own, never changes), then the
+    budget comes down, to LEAST_BUDGET_MB at the least."""
+    ladder = PIN_LADDER[PIN_LADDER.index(pins):] if pins in PIN_LADDER else (pins,)
+    for kept in ladder:
+        cap = commit_cap(commit_mb, own_mb, locked_mb(kept, sizes))
+        if cap is None or budget <= cap:
+            return kept, budget
+    return ladder[-1], max(LEAST_BUDGET_MB, cap)
+
+
+# ---- what a picture is made with: the card's class ------------------------------------------------------------------
+# The choices that change a picture's pixels - the example pictures' copies (reference_pixels), the VAE decode's kind
+# and tiles (vae_direct, decode_tiles), Omni-Texture's sheet side (sheet_side) and with them whether the weights stay
+# on the card (keep_params, which vae_direct follows) - are made for the card's class, its size less CLASS_RESERVE_MB
+# (10,240 MB on a 12 GB card, 6,144 MB on an 8 GB one: what --card-gb has always emulated), never for the budget,
+# which follows what other programs hold from minute to minute: so a seed gives the same picture whatever else holds
+# the card. The budget only tells sd.cpp how much it may hold: below the class it streams the weights in smaller
+# blocks or draws without the prefix cache (slower, the same picture). Only a decode that would not fit the budget in
+# force at all is cut as the budget allows (decode_tiles).
+CLASS_RESERVE_MB = 2048
+
+
+def picture_budget(card_mb: int) -> int:
+    """The budget a card of `card_mb` makes its pictures with (CLASS_RESERVE_MB's words)."""
+    return max(LEAST_BUDGET_MB, card_mb - CLASS_RESERVE_MB)
 
 
 def vae_tile(budget: int, direct: bool = False) -> int:
     """The side of the tiles a decode is cut into where it does not fit the budget in one piece: the largest of
     VAE_TILES whose own decode fits (needs_vae_tiling), the smallest where none does."""
     return next((tile for tile in VAE_TILES if not needs_vae_tiling(tile, tile, budget, direct)), VAE_TILES[-1])
+
+
+def decode_tiles(width: int, height: int, picture_mb: int, budget: int, direct: bool = False) -> int | None:
+    """The side of the tiles a picture's decode is cut into, None for one piece: as the card's class makes it
+    (picture_budget), unless that does not fit the budget in force - then as the budget allows."""
+    def tiles(plan: int) -> int | None:
+        return vae_tile(plan, direct) if needs_vae_tiling(width, height, plan, direct) else None
+
+    def fits(tile: int | None) -> bool:
+        piece = (width, height) if tile is None else (tile, tile)
+        return tile == VAE_TILES[-1] or not needs_vae_tiling(*piece, budget, direct)
+
+    chosen = tiles(picture_mb)
+    return chosen if fits(chosen) else tiles(budget)
 
 
 def needs_vae_tiling(width: int, height: int, budget: int, direct: bool = False) -> bool:
@@ -955,13 +1039,14 @@ def flux3_reference_pixels(count: int, target_pixels: int) -> int | None:
 
 def copy_cap(placement: Mapping[str, Any], req: GenerateRequest, count: int) -> int | None:
     """The most pixels this card's copy of each of a request's `count` example pictures gets (None: the engine's own
-    size - the request's picture's for Qwen-Image, 1024x1024 for FLUX.3): Qwen-Image's by the prefix cache's budget
-    (reference_pixels), FLUX.3's so that together they stay within a few pictures' worth of tokens."""
+    size - the request's picture's for Qwen-Image, 1024x1024 for FLUX.3): Qwen-Image's by the prefix cache's room in
+    the card's class (reference_pixels at picture_budget), FLUX.3's so that together they stay within a few
+    pictures' worth of tokens."""
     if req.model not in QWEN_MODELS:
         return flux3_reference_pixels(count, req.width * req.height)
     plan = sampling(req.model, req.steps, req.cfg_scale, req.sampler, req.first_block_cache,
                     placement.get("capability", (99, 0)))
-    return reference_pixels(placement["budget_mb"], placement["prefix_cache"], count, req.width * req.height,
+    return reference_pixels(placement["picture_mb"], placement["prefix_cache"], count, req.width * req.height,
                             condition_count(plan["cfg_scale"]))
 
 
@@ -1321,14 +1406,22 @@ def device_name(index: int) -> str:
     return f"CUDA device {index}"
 
 
-def set_pinning(asked: str, in_ram: bool = True, environ: MutableMapping[str, str] | None = None) -> str:
-    """--pin, applied to this process's environment (pin_choice decides) -> the log's line. To be called BEFORE
-    stable-diffusion.dll is loaded: the engine reads SD_PIN_PARAMS once, through its C runtime's getenv, and a C
-    runtime of the DLL's own takes its copy of the environment when the DLL is loaded."""
+def set_pinning(asked: str, in_ram: bool = True, environ: MutableMapping[str, str] | None = None,
+                fit: Callable[[str | None], str | None] | None = None) -> str:
+    """--pin, applied to this process's environment (pin_choice decides; fit, when given, gives what fits what
+    Windows can still commit: commit_plan) -> the log's line. To be called BEFORE stable-diffusion.dll is loaded: the
+    engine reads SD_PIN_PARAMS once, through its C runtime's getenv, and a C runtime of the DLL's own takes its copy of
+    the environment when the DLL is loaded. A value set outside is never changed."""
     environ = os.environ if environ is None else environ
     value, said = pin_choice(asked, total_ram_mb(), environ.get(PIN_ENV), in_ram, free_ram_mb())
-    if value is not None:
-        environ[PIN_ENV] = value
+    kept = fit(value) if fit is not None and environ.get(PIN_ENV) is None else value
+    if kept != value:
+        said = (f"{PIN_ENV}={kept}: only the diffusion weights are kept in page-locked RAM" if kept else
+                "Nothing is kept in page-locked RAM") + (
+            f" (--pin {asked} would lock {value.replace(',', ' and ')}): Windows cannot commit that much more beside "
+            f"the video memory budget (its RAM and page file together), and the budget comes first.")
+    if kept is not None:
+        environ[PIN_ENV] = kept
     return said
 
 
@@ -1352,11 +1445,12 @@ def set_matmul(asked: str, environ: MutableMapping[str, str] | None = None) -> s
 
 
 def load_runtime(sdcpp_dir: Path, pin: str = "auto", in_ram: bool = True, matmul: str = "mmq",
-                 capability: tuple[int, int] | None = None) -> Any:
+                 capability: tuple[int, int] | None = None,
+                 fit: Callable[[str | None], str | None] | None = None) -> Any:
     """stable-diffusion.dll: loaded, its build named in the log and its layout checked (OSError, sdcpp.LayoutError) -
-    after --pin went into the environment, where it has to be before the DLL is (set_pinning). capability: the card
-    the engine computes on (LORA_TYPE_ENV)."""
-    print("[spellcast] " + set_pinning(pin, in_ram), flush=True)
+    after --pin went into the environment, where it has to be before the DLL is (set_pinning, with fit). capability:
+    the card the engine computes on (LORA_TYPE_ENV)."""
+    print("[spellcast] " + set_pinning(pin, in_ram, fit=fit), flush=True)
     set_matmul(matmul)   # said in the placement line (placement["matmul"]), no line of its own
     if capability is not None and tuple(capability) < LORA_Q8_BELOW:
         os.environ.setdefault(LORA_TYPE_ENV, "q8_0")
@@ -1477,6 +1571,7 @@ class QwenEngine:
     albedo_files: dict[str, Path] | None = None      # the albedo add-on, when it is there and the engine runs it
     _ahead: list[Path] | None = None                 # the files to read ahead once the engine says PIN_MARK
     _reading: threading.Event | None = None          # gives up the read-ahead under way
+    _roomy = 0                                       # requests in a row that found room to grow (fit_card)
 
     def __init__(self, lib: Any, files: dict[str, Path | None], placement: dict[str, Any], progress: Progress,
                  verbose: bool = False, model: str = DEFAULT_MODEL, flux3_engine: bool = False) -> None:
@@ -1706,35 +1801,39 @@ class QwenEngine:
             if ctx:
                 self.lib.sd_cancel_generation(ctx, sdcpp.SD_CANCEL_ALL)
 
-    # -- the budget on a card other programs share
-    def planned_budget(self) -> int:
-        """The budget the next request runs with: the one in force, or the one fit_card would give it now."""
-        budget = self.placement["budget_mb"]
-        if not self.placement.get("refit"):
-            return budget
-        return refit_budget(budget, vram.room_mb()) or budget
-
-    def fit_card(self) -> None:
-        """Before a request (GPU thread): when the card has become too tight for the budget in force (other programs
-        took memory since it was set) or much roomier again (refit_budget), the context is made again with a budget
-        that fits, and the direct decode's choice is made again for it. The weights kept between pictures stay as the
-        start decided (the engine reads that once)."""
+    # -- the budget on a card and a PC other programs share
+    def fit_card(self, model: str | None = None) -> None:
+        """Before a request (GPU thread): when the card, or what Windows can still commit (commit_cap), has become too
+        tight for the budget in force, or roomier again at REGROW_LOOKS requests in a row (refit_budget), the context
+        is made again with a budget that fits. model: the request's, when a switch to it follows (use_model then
+        loads it with this budget: one load, not two). What pictures are made with stays (picture_budget), and so do
+        the weights kept between pictures (the engine reads that once). When the new context cannot be made, the
+        engine is no longer ready, and the request's answer has the hub start it again (build_app's failed)."""
         if not self.placement.get("refit") or not self.ctx:
             return
-        room = vram.room_mb()
-        budget = refit_budget(self.placement["budget_mb"], room)
-        if budget is None or room is None:
-            return
+        card = vram.room_mb()
+        cap = commit_cap(ram.commit_free_mb(), ram.committed_mb(), self.placement.get("locked_mb", 0))
+        room = min((mb for mb in (card, cap) if mb is not None), default=None)
         before = self.placement["budget_mb"]
-        print(f"[spellcast] The graphics card has {room + vram.MARGIN_MB:,} MB for Qwen-Image now: other programs "
-              f"{'took memory' if budget < before else 'gave memory back'} since its video memory budget was set. "
-              f"The budget goes from {before:,} to {budget:,} MB ({vram.MARGIN_MB:,} MB kept free), and the model is "
-              f"loaded again for it.", flush=True)
+        budget = refit_budget(before, room)
+        self._roomy = self._roomy + 1 if budget is not None and budget > before else 0
+        if budget is None or 0 < self._roomy < REGROW_LOOKS:
+            return
+        self._roomy = 0
+        short = ("Windows has little memory left to commit (its RAM and page file together)" if cap is not None
+                 and (card is None or cap < card) else f"the graphics card has {card + vram.MARGIN_MB:,} MB for it")
+        print(f"[spellcast] {short} now: other programs {'took memory' if budget < before else 'gave memory back'} "
+              f"since Qwen-Image's video memory budget was set. The budget goes from {before:,} to {budget:,} MB, and "
+              f"the model is loaded again for it.", flush=True)
         self.free()
-        self.placement.update(budget_mb=budget, max_vram=gib(budget),
-                              vae_direct=vae_direct(budget, capability=self.placement.get("capability", (8, 6)),
-                                                    kept_mb=self.placement.get("kept_mb", 0)))
-        self.load(words="Making room on the graphics card")
+        self.placement.update(budget_mb=budget, max_vram=gib(budget))
+        if model is not None and model != self.model:
+            return
+        try:
+            self.load(words="Making room on the graphics card")
+        except Exception:
+            self.ready = False
+            raise
 
     # -- one request
     def generate(self, req: GenerateRequest, seed: int, references: list[Any], init: Any = None,
@@ -1812,10 +1911,11 @@ class QwenEngine:
             slot.data = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
         if init is not None:
             g.strength = req.strength
-        budget, direct = self.placement["budget_mb"], bool(self.placement.get("vae_direct"))
-        if needs_vae_tiling(req.width, req.height, budget, direct):
+        tile = decode_tiles(req.width, req.height, self.placement["picture_mb"], self.placement["budget_mb"],
+                            bool(self.placement.get("vae_direct")))
+        if tile is not None:
             g.vae_tiling_params.enabled = True
-            g.vae_tiling_params.tile_size_w = g.vae_tiling_params.tile_size_h = vae_tile(budget, direct)
+            g.vae_tiling_params.tile_size_w = g.vae_tiling_params.tile_size_h = tile
 
         out = ctypes.POINTER(sdcpp.SdImage)()
         count = ctypes.c_int(0)
@@ -3073,8 +3173,6 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             answer["model"] = engine.model
             answer["models"] = {name: bool(engine.can_draw(name)) for name in MODELS}
             answer["flux3_engine"] = bool(getattr(engine, "flux3_engine", False))
-        if hasattr(engine, "planned_budget"):       # the sheets the next request's budget holds
-            answer["sheet_side"] = sheet_side(await asyncio.to_thread(engine.planned_budget))
         return answer
 
     @app.get("/spellcast/progress")
@@ -3155,8 +3253,8 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             paths: list[Path] = []
             extra: dict[str, Any] = {}
             try:
-                if hasattr(engine, "fit_card"):      # a budget the card has room for now
-                    engine.fit_card()
+                if hasattr(engine, "fit_card"):      # a budget the card and the PC have room for now
+                    engine.fit_card(req.model)
                 # the other model first, when it is the one loaded (its loading words are the progress meanwhile)
                 switched = use_model(req.model) if use_model is not None else None
                 progress.start(req.batch_count, steps, len(refs), (req.width, req.height))
@@ -3253,7 +3351,10 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             progress.stop()                 # no phases to report; the ring of warning lines starts empty
             try:
                 # either Qwen-Image 2.1 model runs the add-on: a switch only away from FLUX.3
-                if use_model is not None and getattr(engine, "model", None) not in QWEN_MODELS:
+                switch = getattr(engine, "model", None) not in QWEN_MODELS
+                if hasattr(engine, "fit_card"):      # a budget the card and the PC have room for now
+                    engine.fit_card(req.model if switch else None)
+                if use_model is not None and switch:
                     use_model(req.model)
                 with Image.open(req.picture) as opened:
                     picture = opened.convert("RGB")
@@ -3440,6 +3541,47 @@ def startup_hint(exc: BaseException) -> str:
             f"and {sdcpp.START_AGAIN} again to repair it.")
 
 
+def file_mb(path: Path) -> int:
+    """A model file's size in MiB."""
+    return path.stat().st_size // 2 ** 20
+
+
+def start_plan(args: argparse.Namespace, device: dict[str, Any], files: dict[str, Path | None]) -> dict[str, Any]:
+    """The start's memory plan, made before the DLL is loaded -> {"card_mb" (the card's size, or --card-gb's),
+    "room" (what it has free for this process by the driver's count; None where that cannot be read, or --card-gb
+    emulates a card), "free_mb", "max_vram", "weights_mb", "sizes" (MB each component SD_PIN_PARAMS names would lock,
+    as its files hold them), "commit_mb", "own_mb" (ram.commit_free_mb, ram.committed_mb), "placement" (for the
+    card's budget), "fit" (set_pinning's: the page-locking that fits beside that budget, commit_plan)}."""
+    card_mb = int(args.card_gb * 1024) if args.card_gb else device["total_mb"]
+    # what the card has free for this process by the driver's count (CUDA's where the driver cannot tell)
+    room = None if args.card_gb else vram.room_mb(margin_mb=0)
+    free_mb = min(device["free_mb"] if room is None else room, card_mb)
+    max_vram = args.max_vram
+    if args.card_gb and max_vram is None:
+        max_vram = f"{max(args.card_gb - 2.0, 1.0):g}"     # what such a card has free, less sd.cpp's own reserve
+
+    def mb(*paths: Path | None) -> int:
+        return sum(file_mb(p) for p in paths if p is not None and p.is_file())
+
+    # one model at a time: Qwen-Image's (the bigger of its two denoisers that are there, and the files they share) or
+    # FLUX.3's three when they are there and weigh more (--placement gpu's budget fits whichever is loaded)
+    denoisers, flux3 = [files[name] for name in QWEN_MODELS], model_sets(files)["flux3"]
+    weights_mb = max(max(map(mb, denoisers)) + mb(files["vae"], files["llm"], files["vision"]), mb(*flux3.values()))
+    sizes = {"diffusion": max(map(mb, (*denoisers, flux3["diffusion"]))),
+             "text_encoder": max(mb(files["llm"], files["vision"]), mb(flux3["llm"]))}
+    placement = choose_placement(free_mb, weights_mb, args.placement, max_vram, args.prefix_cache, args.prefix_keep,
+                                 card_mb=card_mb)
+    commit_mb, own_mb = ram.commit_free_mb(), ram.committed_mb()
+
+    def fit(pins: str | None) -> str | None:
+        if placement["name"] != "offload":
+            return pins
+        return commit_plan(commit_mb, own_mb, placement["budget_mb"], pins, sizes)[0]
+
+    return {"card_mb": card_mb, "room": room, "free_mb": free_mb, "max_vram": max_vram, "weights_mb": weights_mb,
+            "sizes": sizes, "commit_mb": commit_mb, "own_mb": own_mb, "placement": placement, "fit": fit}
+
+
 def main() -> int:
     args = parse_args()
     sdcpp_dir, models = Path(args.sdcpp).resolve(), Path(args.models).resolve()
@@ -3477,8 +3619,10 @@ def main() -> int:
         cuda = Cuda()
         devices = cuda.devices()
         device = compute_device(devices, args.placement) if devices else None
+        # the budget before the DLL: what is page-locked must fit what Windows can still commit beside it
+        plan = start_plan(args, device, files) if device else None
         lib = load_runtime(sdcpp_dir, args.pin, in_ram=args.placement != "gpu", matmul=args.matmul,
-                           capability=device["capability"] if device else None)
+                           capability=device["capability"] if device else None, fit=plan["fit"] if plan else None)
     except Exception as exc:
         traceback.print_exc()
         print("[spellcast] " + startup_hint(exc), flush=True)
@@ -3503,21 +3647,14 @@ def main() -> int:
         return 2
     if len(devices) > 1:
         cuda.release_others(device["index"], devices)
-    card_mb = int(args.card_gb * 1024) if args.card_gb else device["total_mb"]
-    # what the card has free for this process by the driver's count (CUDA's where the driver cannot tell)
-    room = None if args.card_gb else vram.room_mb(margin_mb=0)
-    free_mb = min(device["free_mb"] if room is None else room, card_mb)
-    max_vram = args.max_vram
-    if args.card_gb and max_vram is None:
-        max_vram = f"{max(args.card_gb - 2.0, 1.0):g}"     # what such a card has free, less sd.cpp's own reserve
-    # one model at a time: Qwen-Image's (the bigger of its two denoisers that are there, and the files they share) or
-    # FLUX.3's three when they are there and weigh more (--placement gpu's budget fits whichever is loaded)
-    denoiser = max((p.stat().st_size for name in QWEN_MODELS if (p := files[name]) is not None and p.is_file()),
-                   default=0)
-    qwen_mb = (denoiser + sum(p.stat().st_size for key in ("vae", "llm", "vision") if (p := files[key]) is not None)) \
-        // 2 ** 20
-    weights_mb = max(qwen_mb, sum(p.stat().st_size for p in flux3_there) // 2 ** 20)
-    placement = choose_placement(free_mb, weights_mb, args.placement, max_vram, args.prefix_cache, args.prefix_keep)
+    card_mb, room, free_mb, max_vram = plan["card_mb"], plan["room"], plan["free_mb"], plan["max_vram"]
+    weights_mb, placement = plan["weights_mb"], plan["placement"]
+    card_budget = placement["budget_mb"]
+    pinned = os.environ.get(PIN_ENV) or None
+    if placement["name"] == "offload":      # the budget beside what the engine page-locks now (commit_plan)
+        _, budget = commit_plan(plan["commit_mb"], plan["own_mb"], card_budget, pinned, plan["sizes"])
+        placement.update(budget_mb=budget, max_vram=gib(budget))
+    placement["locked_mb"] = locked_mb(pinned, plan["sizes"])
     placement["eager_load"] = args.eager_load == "on"
     placement["mmap"] = args.mmap == "on"
     placement["pin_params"] = os.environ.get(PIN_ENV) or None     # as asked of the engine (the reports name it)
@@ -3529,7 +3666,7 @@ def main() -> int:
     # a model runs as one that switched to it
     kept = files[default]
     diffusion_mb = kept.stat().st_size // 2 ** 20 if kept is not None and kept.is_file() else 0
-    placement["keep_params"] = keep_params(args.keep_params, placement["budget_mb"], diffusion_mb,
+    placement["keep_params"] = keep_params(args.keep_params, placement["picture_mb"], diffusion_mb,
                                            engine_knows=engine_pin.ENGINE_KEEPS_PARAMS or not sdcpp.is_pinned(lib))
     print("[spellcast] " + set_keep(placement["keep_params"]), flush=True)
     print("[spellcast] " + set_prefix_pass(device["capability"],
@@ -3537,23 +3674,28 @@ def main() -> int:
     placement["prefix_pass"] = os.environ.get(PASS_ENV)            # as the engine sees it
     placement["keep_params"] = os.environ.get(KEEP_ENV) == "1"      # as the engine sees it
     placement["kept_mb"] = diffusion_mb if placement["keep_params"] else 0
-    placement["vae_direct"] = vae_direct(placement["budget_mb"], capability=device["capability"],
+    placement["vae_direct"] = vae_direct(placement["picture_mb"], capability=device["capability"],
                                          kept_mb=placement["kept_mb"])
     placement["capability"] = tuple(device["capability"])     # first_block_cache_on's default per card
     # fitted to the card before each request (QwenEngine.fit_card), unless the budget was given
     placement["refit"] = room is not None and max_vram is None and placement["name"] == "offload"
     print(f"[spellcast] Video memory budget {placement['budget_mb']:,} MB: "
-          + (f"set by --max-vram / --card-gb ({max_vram} GiB)." if max_vram is not None else
+          + (f"set by --max-vram / --card-gb ({max_vram} GiB)" if max_vram is not None else
              f"the {free_mb:,} MB the graphics card has free for Qwen-Image "
              + ("by CUDA's count (the driver's cannot be read here), " if room is None else "by the driver's count, ")
-             + f"less {vram.MARGIN_MB:,} MB kept free for the desktop and other programs"
-             + ("; fitted to the card again before each request." if placement["refit"] else ".")), flush=True)
-    ram = free_ram_mb()
+             + f"less {vram.MARGIN_MB:,} MB kept free for the desktop and other programs")
+          + (f", cut from {card_budget:,} MB to what Windows can still commit ({plan['commit_mb']:,} MB more, its RAM "
+             f"and page file together)" if placement["budget_mb"] < card_budget else "")
+          + ("; fitted to the card again before each request." if placement["refit"] else ".")
+          + f" Pictures are made as on a {card_mb / 1024:.0f} GB card ({placement['picture_mb']:,} MB).", flush=True)
+    ram_free = free_ram_mb()
     print(f"[spellcast] Starting Qwen-Image 2.1 ({quality}) on {args.host}:{args.port}: {device['name']} (sm_"
           f"{device['capability'][0]}{device['capability'][1]}, {device['total_mb']:,} MB, {device['free_mb']:,} MB "
           f"free" + (f", treated as {card_mb:,} MB" if args.card_gb else "") + f"); weights {weights_mb:,} MB; RAM "
-          f"free " + (f"{ram:,} MB" if ram is not None else "unknown") + f"; placement {placement}.", flush=True)
-    if placement["name"] == "offload" and ram is not None and ram < weights_mb:
+          f"free " + (f"{ram_free:,} MB" if ram_free is not None else "unknown") + "; commit free "
+          + (f"{plan['commit_mb']:,} MB" if plan["commit_mb"] is not None else "not limited") + f"; placement "
+          f"{placement}.", flush=True)
+    if placement["name"] == "offload" and ram_free is not None and ram_free < weights_mb:
         print("[spellcast] Less RAM is free than Qwen-Image's weights need: Windows will read them from the disk "
               "again and again, which is slow. Close other programs.", flush=True)
 
@@ -3579,7 +3721,7 @@ def main() -> int:
     import uvicorn
 
     info = {"gpu": device["name"], "vram_mb": device["total_mb"], "placement": placement["name"], "quality": quality,
-            "sheet_side": sheet_side(placement["budget_mb"]),
+            "sheet_side": sheet_side(placement["picture_mb"]),
             "sdcpp": sdcpp.PINNED_TAG if sdcpp.is_pinned(lib) else sdcpp.commit(lib)}
     app = build_app(engine, gpu, progress, projects_root, info, cuda_works=cuda.works)
     code = 0
