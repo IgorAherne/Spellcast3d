@@ -107,12 +107,14 @@ takes the 3D model's own.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import json
 import logging
 import math
 import os
+import queue
 import random
 import re
 import shutil
@@ -303,70 +305,110 @@ SPARE_HOLDS_MB = 850            # texels (ram_needed: a worker's peak while it p
 
 
 class Worker:
-    """omnitexture_worker.py in the imesh venv, one command at a time (blocking: call it in a thread)."""
+    """omnitexture_worker.py in the imesh venv, one command at a time (blocking: call it in a thread). A thread of its
+    own reads its console (_read): its log lines go to the hub's log as they come, its answers to the command that
+    waits for them, which watches the worker meanwhile (_call)."""
     venv = paths.IMESH                  # the launchers' program `script`, run in this venv
     script = "omnitexture_worker.py"
     does = "paints the texture"         # "the program that ...", in the words an error gives the artist
     uses_gpu = False                    # (the watch's proof of its work on the card: toolwatch.Silence)
 
     def __init__(self) -> None:
-        argv = [str(paths.venv_python(self.venv)), str(paths.LAUNCHERS / self.script)]
         try:
-            env = {**paths.clean_env(self.venv), "PYTHONFAULTHANDLER": "1"}     # (a fatal line: _call)
-            self.proc = procman.spawn_in_job(argv, paths.LAUNCHERS, env,
+            env = {**paths.clean_env(self.venv), "PYTHONFAULTHANDLER": "1"}     # (its last words when it dies)
+            self.proc = procman.spawn_in_job(self.argv(), paths.LAUNCHERS, env,
                                              getattr(subprocess, "CREATE_NO_WINDOW", 0), stdin=subprocess.PIPE)
         except OSError as e:
             raise StageError(f"Spellcast3D could not start the program that {self.does} ({e}). Run "
                              f"tools/{paths.UPDATER}, or download Spellcast3D again.") from e
         self._one = threading.Lock()            # a command and its answer: never two threads' at once
-        self.clock = toolwatch.Silence(needs_card=self.uses_gpu)       # its silence watch, for its life (_call)
+        self.interpreter = procman.Interpreter(self.proc)
+        # Its silence watch, for its life: looked at by the command that waits (_call), one at a time
+        self.clock = toolwatch.Silence(needs_card=self.uses_gpu)
+        self._answers: queue.Queue[dict[str, Any] | None] = queue.Queue()      # None: its console ended
+        self._lines: collections.deque[str] = collections.deque(maxlen=200)    # its last log lines (_read)
+        self._fatal: toolwatch.FatalLines | None = None                         # the last fatal line among them
+        threading.Thread(target=self._read, name=f"{self.script}-output", daemon=True).start()
+
+    def argv(self) -> list[str]:
+        return [str(paths.venv_python(self.venv)), str(paths.LAUNCHERS / self.script)]
 
     def call(self, request: dict[str, Any]) -> dict[str, Any]:
         with self._one:
             return self._call(request)
 
-    def _call(self, request: dict[str, Any]) -> dict[str, Any]:
-        """The command's answer. The worker is stopped when it takes longer than CALL_TIMEOUT, dies (its fatal line),
-        or shows no sign of life while the answer is owed (toolwatch.guard): StageError then."""
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        timer = threading.Timer(CALL_TIMEOUT, self.stop)
-        timer.start()
-        answered, silent = threading.Event(), []
-        pid = self.proc.pid
-        threading.Thread(target=toolwatch.guard, name=f"{self.script}-watch", daemon=True,
-                         args=(lambda: [pid, *procman.descendants(pid)], answered,
-                               lambda seconds: (silent.append(seconds), self.stop()), self.clock, self.script)).start()
+    def _read(self) -> None:
+        assert self.proc.stdout is not None
         try:
-            self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
-            self.proc.stdin.flush()
-            for raw in self.proc.stdout:                 # its answer, and its log (stderr) before it
-                line = raw.decode("utf-8", "replace").strip()
-                if line.startswith(toolwatch.FATAL):    # dead, whatever its process still does
-                    log.error("%s: %s", self.script, line)
-                    self.stop()
-                    break
+            for raw in self.proc.stdout:                 # its answers, and its log (stderr) between them
+                line = raw.decode("utf-8", "replace").rstrip()
                 try:
                     answer = json.loads(line) if line.startswith("{") else None
                 except ValueError:
                     answer = None
-                if not isinstance(answer, dict) or not ({"ok", "error"} & answer.keys()):
-                    if line:
-                        log.info("%s: %s", self.script, line)
-                    continue
-                if "error" in answer:
-                    log.log(logging.INFO if answer.get("kind") == "user" else logging.ERROR,
-                            "%s: %s", self.script, answer["error"])
-                    raise StageError(str(answer["error"]))
-                return answer
-        except OSError:
+                if isinstance(answer, dict) and {"ok", "error"} & answer.keys():
+                    self._answers.put(answer)
+                elif line:
+                    log.info("%s: %s", self.script, line)
+                    self._lines.append(line)
+                    self._fatal = toolwatch.FatalLines.seen(self._fatal, line)
+        except (OSError, ValueError):
             pass
         finally:
-            timer.cancel()
-            answered.set()
-        if silent:
-            raise StageError(f"The program that {self.does} stopped answering (it showed no sign of work for "
-                             f"{silent[0]:.0f} s), so it was stopped. Try again; the details are in code/logs/hub.log.")
-        raise StageError(f"The program that {self.does} stopped unexpectedly. Try again; the details are in "
+            self._answers.put(None)
+
+    def _call(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The command's answer. The worker is stopped, and StageError raised, when it takes longer than CALL_TIMEOUT,
+        when it dies (procman.Interpreter: once faulthandler's stacks are in the log, its own words for it) or ends,
+        or when it shows no sign of life for toolwatch.SILENCE_LIMIT seconds."""
+        assert self.proc.stdin is not None
+        began = time.monotonic()
+        self.clock.look(False, None, began)              # (its silence counts from this command)
+        self._lines.clear()                              # (its words for an end are this command's)
+        self._fatal = None
+        quoted = True                                    # an end is said in its own words (not after a timeout)
+        next_look = began + toolwatch.SAMPLE_INTERVAL
+        try:
+            self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except OSError:
+            pass                                         # (it ended: its console says so)
+        while True:
+            try:
+                answer = self._answers.get(timeout=procman.EXIT_POLL_INTERVAL)
+            except queue.Empty:
+                answer = {}
+            if answer is None:                           # its console ended
+                self._answers.put(None)                  # (for any command after this one)
+                break
+            if "error" in answer:
+                log.log(logging.INFO if answer.get("kind") == "user" else logging.ERROR,
+                        "%s: %s", self.script, answer["error"])
+                raise StageError(str(answer["error"]))
+            if answer:
+                return answer
+            now = time.monotonic()
+            if self.interpreter.dying(self._fatal):
+                time.sleep(procman.STACKS_WAIT)          # (its stacks into the log)
+                break
+            if now - began > CALL_TIMEOUT:
+                quoted = False
+                break
+            if toolwatch.SUPPORTED and now >= next_look:
+                next_look = now + toolwatch.SAMPLE_INTERVAL
+                pid = self.proc.pid
+                silent = self.clock.look(True, toolwatch.signs([pid, *procman.descendants(pid)]), now)
+                toolwatch.trace(self.script, silent, self.clock)
+                if silent >= toolwatch.SILENCE_LIMIT:
+                    log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", self.script,
+                                silent)
+                    self.stop()
+                    raise StageError(f"{toolwatch.silent_words(f'The program that {self.does}', silent)}. Try again; "
+                                     "the details are in code/logs/hub.log.")
+        self.stop()
+        block = procman.error_block(list(self._lines)) if quoted else []
+        how = f"with an error ({block[0]})" if block else "unexpectedly"
+        raise StageError(f"The program that {self.does} stopped {how}. Try again; the details are in "
                          "code/logs/hub.log.")
 
     def alive(self) -> bool:

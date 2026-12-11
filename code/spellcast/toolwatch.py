@@ -1,11 +1,15 @@
 """Whether a tool the hub waits for is still alive (procman's watch of its tools).
 
 A tool can stop without ending: a CUDA error inside a native library, or a graphics driver that stopped answering,
-leaves its GPU thread waiting for good while its HTTP thread still answers the hub's polls. Two signs catch it:
+leaves its GPU thread waiting for good while its HTTP thread still answers the hub's polls; or it dies and does not
+end. Two signs catch it:
 
-- A line of its console that begins with FATAL ("Fatal Python error: ", which CPython's faulthandler prints before
-  every fatal exit; the hub turns faulthandler on for every tool it starts): the tool is dead at once, whatever its
-  process still does (a faulted CUDA context can keep a process alive for a minute while the driver tears it down).
+- Its Python interpreter is dying (procman.Interpreter): Windows has set its exit status although it has not ended
+  (a driver tearing down a faulted CUDA context holds a process that aborted for up to a minute), or a thread of its
+  own printed FATAL (faulthandler's fatal line; the hub turns faulthandler on for every tool it starts). The tool is
+  dead at once then. A fatal line from a process the tool started (they share its console) or from an error the
+  interpreter survived (FATAL_EXCEPTION: ctypes turns an access violation in a foreign call into an OSError) is not
+  its end.
 - No sign of life for SILENCE_LIMIT seconds while it owes the hub an answer: its process tree used no time on the
   graphics card, did no file reads or writes, took fewer than FAULT_FLOOR page faults a second (a file read through
   memory mapping, as the image engine reads its weights, or a PC that swaps, shows only there) and used the processor
@@ -15,7 +19,7 @@ leaves its GPU thread waiting for good while its HTTP thread still answers the h
   the hub's to it is open, and for ASKED_WINDOW seconds after one ended (the hub polls a working tool every second
   or so: Pixal3D's batch, the bake), which also covers a start (the hub asks for its health every second). A worker
   the hub gives commands on its stdin (adapters/omnitexture.py Worker: Omni-Texture's, the detail pass) owes one
-  while a command is out (guard).
+  while a command is out (Worker._call).
 
 The silence watch runs on Windows only (SUPPORTED): there each process's time on the graphics card can be read. For
 a tool that uses the card the clock runs only once that time was seen to grow for its processes (Silence.needs_card):
@@ -35,7 +39,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Collection, Mapping
 
 import httpx
 
@@ -44,7 +48,10 @@ from . import vram, winproc
 log = logging.getLogger(__name__)
 
 SUPPORTED = os.name == "nt"
-FATAL = "Fatal Python error: "
+# The lines faulthandler begins with: a fatal error, which always ends in an abort, and a fatal Windows exception,
+# which may be caught; each is followed by the stack of every thread, headed by the thread's number (_THREAD).
+FATAL, FATAL_EXCEPTION = "Fatal Python error: ", "Windows fatal exception: "
+_THREAD = re.compile(r"(?:Current thread|Thread) 0x([0-9a-fA-F]+) ")
 SILENCE_LIMIT = 90.0        # seconds without a sign of life while an answer is owed: the tool is stopped
 SAMPLE_INTERVAL = 5.0       # seconds between two looks at a tool that owes an answer
 ASKED_WINDOW = 15.0         # seconds after a request ended in which the tool still owes the next one
@@ -59,15 +66,55 @@ CRASHED, SILENT = "crashed", "silent"
 @dataclass(frozen=True)
 class Fault:
     kind: str               # CRASHED | SILENT
-    detail: str = ""        # a crash's last words, from its log (a silence has none: its log tells nothing of it)
+    # A crash's last words, cause first: the lines that ended its log (procman.error_block), joined by " | " (a silence
+    # has none: its log tells nothing of it)
+    detail: str = ""
+
+    @property
+    def cause(self) -> str:
+        return self.detail.split(" | ", 1)[0]
 
     def out_of_memory(self) -> bool:
-        """Whether a crash's last words say it ran out of memory (words for the artist only: the run's log may hold
-        such a line it recovered from, long before it crashed)."""
+        """Whether a crash's last words say it ran out of memory (lines it printed and recovered from before are not
+        among them)."""
         return bool(_OUT_OF_MEMORY.search(self.detail))
 
 
-_OUT_OF_MEMORY = re.compile(r"out of memory|ran out of", re.IGNORECASE)
+_OUT_OF_MEMORY = re.compile(r"out of (?:\w+ )?memory|MemoryError|cannot allocate memory|not enough memory|"
+                            r"paging file is too small", re.IGNORECASE)
+
+
+def silent_words(who: str, seconds: float) -> str:
+    """What the artist reads of a tool or worker stopped for its silence (its own advice follows)."""
+    return (f"{who} stopped answering: it showed no sign of work (processor, graphics card, disk or memory) for "
+            f"{seconds:.0f} s while Spellcast3D waited for it, so it was stopped")
+
+
+def fatal_line(line: str) -> bool:
+    """Whether a console line is faulthandler's first of a dying Python (FATAL or FATAL_EXCEPTION)."""
+    return line.startswith((FATAL, FATAL_EXCEPTION))
+
+
+class FatalLines:
+    """A fatal line a process tree printed, as its console is read (`seen` feeds it every line, from one thread):
+    the line, when it came (time.monotonic()), and the threads whose stacks followed it."""
+
+    def __init__(self, line: str) -> None:
+        self.line, self.at = line, time.monotonic()
+        self.threads: list[int] = []
+
+    @property
+    def abort(self) -> bool:
+        return self.line.startswith(FATAL)
+
+    @staticmethod
+    def seen(last: FatalLines | None, line: str) -> FatalLines | None:
+        """The fatal line to keep after `line` (the one before: `last`)."""
+        if fatal_line(line):
+            return FatalLines(line)
+        if last is not None and (match := _THREAD.match(line)):
+            last.threads.append(int(match.group(1), 16))
+        return last
 
 
 # ---- what the hub has asked the tools ---------------------------------------------------------------
@@ -222,19 +269,3 @@ def trace(name: str, seconds: float, clock: Silence) -> None:
         log.debug("watch %s: %.0f s without a sign of life (since the last look: processor %.3f s, %d file reads and "
                   "writes, %d page faults, graphics card %.1f ms)", name, seconds, clock.done.cpu, clock.done.io,
                   clock.done.faults, clock.done.gpu / 1e4)
-
-
-def guard(tree: Callable[[], Collection[int]], done: threading.Event, silent: Callable[[float], None],
-          clock: Silence, name: str = "") -> None:
-    """Watch a process tree that owes an answer until `done` is set (a thread's target): `silent(seconds)`, once,
-    when it showed no sign of life for SILENCE_LIMIT seconds. `tree`: its processes now; `clock`: the process's own
-    for its life (it keeps whether its work on the card was seen). Nothing where SUPPORTED is not."""
-    if not SUPPORTED:
-        return
-    clock.look(False, None, time.monotonic())       # (counted from this answer's start)
-    while not done.wait(SAMPLE_INTERVAL):
-        seconds = clock.look(True, signs(tree()), time.monotonic())
-        trace(name, seconds, clock)
-        if seconds >= SILENCE_LIMIT:
-            silent(seconds)
-            return

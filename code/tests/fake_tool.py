@@ -55,16 +55,21 @@ Like stable-diffusion.cpp it draws every picture first and decodes them all at t
 per picture to draw, and POST /spellcast/cancel meanwhile keeps none (the kind "cancelled"); "FAKE_LONG_DECODE" takes
 1.5 seconds per picture to decode, and a cancel then keeps the pictures decoded so far (with the warning "Stopped after
 N of M pictures."). GET /spellcast/progress follows it; GET /fake/qwen lists those requests. "FAKE_FATAL" prints a
-CUDA error and faulthandler's "Fatal Python error: Aborted", then leaves the request unanswered while the process stays
---linger seconds (a driver tearing down a faulted context); "FAKE_FREEZE" leaves it unanswered for good while the
-process idles and its progress still answers (a GPU thread waiting on a card that stopped answering); "FAKE_FATAL_ONCE"
-and "FAKE_FREEZE_ONCE" do so only the first time for a prop. "FAKE_REFUSAL" first prints the engine's "out of memory"
-error lines of a refusal it recovers from, and goes on.
+CUDA error inside ggml as the engine does, faulthandler's "Fatal Python error: Aborted" and the stacks of its threads,
+then leaves the request unanswered while the process stays --linger seconds (its abort held up); "FAKE_ABORT" prints
+the error and aborts for real, held at its end --linger seconds by exit_holder.py (a driver tearing down a faulted
+context); "FAKE_FREEZE" leaves it unanswered for good while the process idles and its progress still answers (a GPU
+thread waiting on a card that stopped answering); "FAKE_FATAL_ONCE" and "FAKE_FREEZE_ONCE" do so only the first time
+for a prop. "FAKE_REFUSAL" first prints the engine's "out of memory" error lines of a refusal it recovers from, and
+goes on. GET /fake/helper-aborts and /fake/helper-faults start a process (its console this one's) that aborts, or dies
+of an access violation, and answer its exit code; GET /fake/survive takes an access violation in a ctypes call and
+goes on.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import faulthandler
 import json
 import os
@@ -92,6 +97,16 @@ def tiny_png(rgba: bool, shade: int) -> bytes:
     rows = b"".join(b"\0" + first + pixel for first in (clear, pixel))
     header = struct.pack(">IIBBBBB", 2, 2, 8, 6 if rgba else 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def print_cuda_error() -> None:
+    """The lines the image engine prints for a CUDA error inside ggml, before ggml aborts (the folders of a build
+    machine in them)."""
+    where = r"D:\a\build\sdcpp\ggml\src\ggml-cuda\ggml-cuda.cu"
+    print("[sd.cpp ERROR] ggml - CUDA error: an illegal memory access was encountered\n"
+          f"[sd.cpp ERROR] ggml -   current device: 0, in function ggml_backend_cuda_synchronize at {where}:3349\n"
+          "[sd.cpp ERROR] ggml -   cudaStreamSynchronize(cuda_ctx->stream())\n"
+          f"{where}:113: CUDA error", flush=True)
 
 
 def faults_now(mark: str, prompt: str, out_dir: Path) -> bool:
@@ -572,17 +587,27 @@ def main() -> None:
         if "FAKE_REFUSAL" in prompt:       # a refusal the engine recovers from, as under a strict memory policy
             print("[sd.cpp ERROR] ggml_cuda - cudaMalloc failed: out of memory", flush=True)
             print("[sd.cpp ERROR] ggml_cuda - failed during workspace capacity check", flush=True)
+            print("[sd.cpp WARNING] model manager cannot make enough memory available on CUDA0: need 3127.18 MB",
+                  flush=True)                       # (and it goes on, with less on the card)
         if faults_now("FAKE_FATAL", prompt, out_dir):
-            # A CUDA error with faulthandler on: the fatal line, then the process stays while the driver tears its
-            # context down (--linger), the request unanswered
-            print("[sd.cpp ERROR] ggml - CUDA error: an illegal memory access was encountered", flush=True)
-            print("Fatal Python error: Aborted", flush=True)
-            print("", flush=True)
+            # A CUDA error inside ggml, as the engine prints it, then faulthandler's fatal line and the stacks of
+            # this process's threads; the process stays (--linger) as if its abort were held up, the request
+            # unanswered
+            print_cuda_error()
+            print("Fatal Python error: Aborted\n", flush=True)
             time.sleep(0.3)                             # (faulthandler walks the threads' stacks after its line)
-            print("Thread 0x00001234 (most recent call first):", flush=True)
-            print('  File "fake_tool.py", line 1 in generate', flush=True)
+            faulthandler.dump_traceback(sys.stdout, all_threads=True)
+            sys.stdout.flush()
             threading.Timer(args.linger, lambda: os._exit(3)).start()
             threading.Event().wait()
+        if faults_now("FAKE_ABORT", prompt, out_dir):
+            # The same error, and a real abort, held at its end for --linger seconds (exit_holder.py) as a driver
+            # tearing down a faulted context holds it
+            holder = subprocess.Popen([sys.executable, str(Path(__file__).with_name("exit_holder.py")),
+                                       str(os.getpid()), str(args.linger)], stdout=subprocess.PIPE)
+            assert holder.stdout is not None and holder.stdout.readline().strip() == b"attached"
+            print_cuda_error()
+            os.abort()
         if faults_now("FAKE_FREEZE", prompt, out_dir):
             # The GPU thread waits for good on a card that stopped answering: no work, no answer; progress answers
             qwen_state["progress"] = {"phase": "drawing", "step": 1, "steps": 8, "fraction": 0.2,
@@ -746,6 +771,19 @@ def main() -> None:
                 self.wfile.write(data)
             elif self.path == "/fake/qwen":
                 self.answer(200, qwen_jobs)
+            elif self.path in ("/fake/helper-aborts", "/fake/helper-faults"):
+                # A process this one starts dies as Instant Meshes' bake worker could, its console this one's
+                died = "import os; os.abort()" if self.path.endswith("aborts") else "import ctypes; ctypes.string_at(0)"
+                helper = subprocess.Popen([sys.executable, "-c", died], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.DEVNULL)
+                self.answer(200, {"helper": helper.pid, "code": helper.wait()})
+            elif self.path == "/fake/survive":
+                # An access violation inside a foreign call, which ctypes turns into an OSError: faulthandler prints
+                # its fatal line and the stacks, and this process goes on
+                try:
+                    ctypes.string_at(0)
+                except OSError as e:
+                    self.answer(200, {"survived": str(e)})
             elif self.path.startswith("/echo"):
                 self.answer(200, {"path": self.path, "pid": os.getpid(), "faulthandler": faulthandler.is_enabled()})
             elif self.path == "/fake/bakes":

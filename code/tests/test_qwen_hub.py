@@ -24,7 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from spellcast import config, gpu, jobs, paths, toolwatch
+from spellcast import config, gpu, jobs, paths, procman, toolwatch
 from spellcast.adapters import IMAGE_ADAPTERS, ForgeAdapter, QwenAdapter, build_adapters, qwen
 from spellcast.adapters.base import LaunchSpec, StageContext, StageError, ToolNeedsRestart
 from spellcast.adapters.images_common import reference_files
@@ -555,17 +555,19 @@ def test_qwen_errors_cancel_and_restart(api: Any) -> None:
     job = _run(client, pid, prompt="a lamp FAKE_ERROR:The prompt is too long")
     assert job["errors"][pid] == "The prompt is too long"
     # The graphics card broke (the launcher says so): a card fault, so the prop is tried once more by a fresh
-    # Qwen-Image; when that one breaks as well, the prop fails with the common causes (and the tool is stopped after
-    # the job).
-    twice = jobs.TWICE.format(name="Qwen-Image 2.1", what=jobs.FAULTED["crashed"])
+    # Qwen-Image; when that one breaks as well, the prop fails with the card's possible causes (and the tool is stopped
+    # after the job).
+    twice = f"Qwen-Image 2.1 stopped with an error twice while making this prop. {ON_CARD} Then make it again."
     job = _run(client, pid, prompt="a lamp FAKE_RESTART")
     assert job["status"] == "error" and job["errors"][pid] == twice and job["warnings"] == {}
     _poll(client, "/api/status", lambda s: s["tools"][QWEN]["state"], {"stopped"})
 
     # A CUDA error inside ggml ends the process at once (exit code 3): the connection drops without an answer. The
-    # same: tried once more, then the prop says what to check, and the tool is started afresh by the next job.
+    # same: tried once more, then the prop says what to check, with the engine's last words, and the tool is started
+    # afresh by the next job.
     job = _run(client, pid, prompt="a lamp FAKE_CRASH")
-    assert job["status"] == "error" and job["errors"][pid] == twice
+    assert job["status"] == "error" and job["errors"][pid] == twice.replace(
+        "this prop.", "this prop (ggml abort: CUDA error (fake)).")
     _poll(client, "/api/status", lambda s: s["tools"][QWEN]["state"], {"stopped"})
 
     # stable-diffusion.cpp draws every picture first and decodes them all at the end: a cancel while drawing keeps
@@ -615,32 +617,43 @@ def _run_seen(client: TestClient, pid: str, timeout: float = 60.0, **settings: A
     raise AssertionError(f"the job did not end: {job}")
 
 
+# What the artist reads when Qwen-Image faults (jobs.py): the card's possible causes, and the engine's own words for a
+# crash (the fake prints the engine's CUDA error inside ggml)
+ON_CARD = ("It may come from the graphics card: other programs using it, an old graphics driver, or a GPU overclock or "
+           "undervolt. Restarting the computer clears a driver that stays broken.")
+CUDA = " (CUDA error: an illegal memory access was encountered)"
+
+
+@pytest.mark.skipif(not toolwatch.SUPPORTED, reason="a tool that lingers is known dead at once on Windows only")
 def test_a_qwen_that_dies_with_a_fatal_error_is_started_again_and_the_picture_made_on_the_second_try(api: Any) -> None:
-    """faulthandler's line while the process would stay half a minute (a driver tearing down a faulted context):
-    the hub takes it as dead at once, starts Qwen-Image again and draws the picture once more; the job says so while
-    it happens and warns of it afterwards. Twice: the prop fails with the common causes."""
+    """faulthandler's line while the process would stay half a minute (its abort held up): the hub takes it as dead
+    at once, starts Qwen-Image again and draws the picture once more; the job says so while it happens and warns of it
+    afterwards, with the engine's own words for the crash. Twice: the prop fails with the card's possible causes."""
     app, client, _ = api
     pid = _prop(client)
-    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["crashed"]}
     began = time.monotonic()
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL_ONCE")
     assert job["status"] == "done", job
     assert time.monotonic() - began < 25                # not the 30 s the dying process would have taken
-    assert jobs.RETRYING.format(**words) in said
-    assert job["warnings"] == {pid: jobs.RETRIED.format(**words)}
+    assert "Qwen-Image 2.1 stopped with an error. Starting it again and trying once more…" in said
+    assert job["warnings"] == {pid: f"Qwen-Image 2.1 stopped with an error while making this prop{CUDA}, so it was "
+                                    f"started again and the prop was made on the second try. {ON_CARD}"}
     assert _images(client, pid)["candidates"] == ["images/0001.png"]
     lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
     assert "Fatal Python error: Aborted" in lines
-    assert "Qwen-Image 2.1 stopped with an error ([sd.cpp ERROR] ggml - CUDA error: an illegal memory access" in lines
+    assert f"Qwen-Image 2.1 stopped with an error{CUDA}; {procman.RESTART_HOW}" in lines
 
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL")
-    assert job["status"] == "error" and job["errors"][pid] == jobs.TWICE.format(**words)
+    assert job["status"] == "error" and job["errors"][pid] == (
+        f"Qwen-Image 2.1 stopped with an error twice while making this prop{CUDA}. {ON_CARD} Then make it again.")
 
     # Started again, it cannot start: the prop says so, with the same causes to check.
     assert _run(client, pid, prompt="a lamp")["status"] == "done"
     app.state.hub.adapters[QWEN].args.append("--exit-now")      # (for its next start)
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_FATAL")
-    assert job["status"] == "error" and job["errors"][pid] == jobs.NOT_RESTARTED.format(**words)
+    assert job["status"] == "error" and job["errors"][pid] == (
+        f"Qwen-Image 2.1 stopped with an error while making this prop{CUDA}, and it could not be started again. "
+        f"{ON_CARD} Then make it again.")
 
 
 @pytest.mark.skipif(not toolwatch.SUPPORTED, reason="the silence watch runs on Windows only")
@@ -656,11 +669,12 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     card_counter_seen(monkeypatch)
     app, client, _ = api
     pid = _prop(client)
-    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["silent"]}
+    retried = (f"Qwen-Image 2.1 stopped answering while making this prop, so it was started again and the prop was "
+               f"made on the second try. {ON_CARD}")
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_FREEZE_ONCE")
     assert job["status"] == "done", job
-    assert jobs.RETRYING.format(**words) in said
-    assert job["warnings"] == {pid: jobs.RETRIED.format(**words)}
+    assert "Qwen-Image 2.1 stopped answering. Starting it again and trying once more…" in said
+    assert job["warnings"] == {pid: retried}
     lines = "\n".join(client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"])
     assert ("Qwen-Image 2.1 stopped answering: it showed no sign of work (processor, graphics card, disk or memory) "
             "for ") in lines
@@ -668,19 +682,21 @@ def test_a_qwen_that_stops_answering_is_started_again_and_the_picture_made_on_th
     # A refusal it recovered from ("out of memory" in its log), then silence: tried once more all the same
     pid = _prop(client, name="Crate")
     job, said = _run_seen(client, pid, prompt="a crate FAKE_REFUSAL FAKE_FREEZE_ONCE")
-    assert job["status"] == "done" and job["warnings"] == {pid: jobs.RETRIED.format(**words)}, job
+    assert job["status"] == "done" and job["warnings"] == {pid: retried}, job
 
 
-def test_an_old_out_of_memory_line_does_not_stop_the_second_try(api: Any) -> None:
-    """The engine's log holds "out of memory" lines of a refusal it recovered from; then it dies with its fatal line.
-    A fault is tried once more whatever the log says; only the words after a second one follow it."""
+@pytest.mark.skipif(not toolwatch.SUPPORTED, reason="a tool that lingers is known dead at once on Windows only")
+def test_an_old_out_of_memory_line_neither_stops_the_second_try_nor_names_the_crash(api: Any) -> None:
+    """The engine's log holds "out of memory" lines of a refusal it recovered from; then it dies of a CUDA error. A
+    fault is tried once more whatever the log says, and the words after a second one name the crash's own cause, with
+    no advice about memory."""
     app, client, _ = api
     pid = _prop(client)
-    words = {"name": "Qwen-Image 2.1", "what": jobs.FAULTED["crashed"]}
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_REFUSAL FAKE_FATAL_ONCE")
-    assert job["status"] == "done" and job["warnings"] == {pid: jobs.RETRIED.format(**words)}, job
+    assert job["status"] == "done" and pid in job["warnings"], job
     job, said = _run_seen(client, pid, prompt="a lamp FAKE_REFUSAL FAKE_FATAL")
-    assert job["status"] == "error" and job["errors"][pid] == jobs.TWICE_MEMORY.format(**words), job
+    assert job["status"] == "error" and job["errors"][pid] == (
+        f"Qwen-Image 2.1 stopped with an error twice while making this prop{CUDA}. {ON_CARD} Then make it again."), job
 
 
 def test_what_qwen_says_about_its_pictures_reaches_the_page(api: Any) -> None:

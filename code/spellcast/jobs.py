@@ -74,33 +74,55 @@ SHARED_CARD = ("Other programs use {others:.1f} GB of the graphics card's {total
                "whole card.")
 
 
-# A tool that faulted (procman: it crashed, or stopped answering) while it worked on a prop, in the artist's words: what
-# happened, what the job does about it, what it says afterwards, and what to check when it happens again.
+# A tool that faulted (procman: it crashed, or stopped answering) while it worked on a prop, in the artist's words
+# (fault_words): what happened ({what}; after a crash the tool's own words for it: {cause}), what the job does about
+# it, what it says afterwards, and what may help when it happens again ({advice}: _advice).
 FAULTED = {toolwatch.CRASHED: "stopped with an error", toolwatch.SILENT: "stopped answering"}
-CAUSES = ("an old graphics driver (update it), a GPU overclock or undervolt (remove it), “CUDA - Sysmem Fallback "
-          "Policy” changed in NVIDIA Control Panel (set it back to its default), or other programs that use the "
-          "graphics card (close them)")
 RETRYING = "{name} {what}. Starting it again and trying once more…"
-RETRIED = ("{name} {what} while making this prop, so it was started again and the prop was made on the second try. If "
-           "this happens often, the common causes are " + CAUSES + ".")
-TWICE = ("{name} {what} twice while making this prop. The common causes are " + CAUSES
-         + ". Check them, then make it again.")
-TWICE_MEMORY = ("{name} {what} twice while making this prop, its last words saying it ran out of memory. Close other "
-                "programs that use the graphics card or the computer's memory, or ask for less (a smaller size, fewer "
-                "variations), then make it again.")
+RETRIED = ("{name} {what} while making this prop{cause}, so it was started again and the prop was made on the second "
+           "try. {advice}")
+TWICE = "{name} {what} twice while making this prop{cause}. {advice} Then make it again."
 # A tool that stopped this many times in a job without making anything in between is not started again in it: a prop
 # that faults it twice still lets the props after it have a fresh start, a card that faults at every prop ends the job.
 MAX_STOPS = 3
-GIVEN_UP = ("{name} {what} " + str(MAX_STOPS) + " times in a row, so it was not started again for this prop. The "
-            "common causes are " + CAUSES + ". Check them, then make it again.")
+GIVEN_UP = ("{name} {what} " + str(MAX_STOPS) + " times in a row{cause}, so it was not started again for this prop. "
+            "{advice} Then make it again.")
+NOT_RESTARTED = ("{name} {what} while making this prop{cause}, and it could not be started again. {advice} Then make "
+                 "it again.")
+# A prop that failed when its tool stopped without a fault (a timeout, an answer that it must start again)
 NOT_REACHED = "{name} stopped before this prop's turn. Check its log, then run this prop again."
-NOT_RESTARTED = ("{name} {what} while making this prop, and it could not be started again. The common causes are "
-                 + CAUSES + ". Check them, then make it again.")
+BLAMED = "{name} stopped while working on this prop. Check its log (Settings > Debugging), then make this prop again."
+# What may help: for a tool on the graphics card the card's usual troubles, as possibilities; for one off it, its log;
+# where the crash's own words say it ran out of memory, less of it in use.
+ON_CARD = ("It may come from the graphics card: other programs using it, an old graphics driver, or a GPU overclock or "
+           "undervolt. Restarting the computer clears a driver that stays broken.")
+OFF_CARD = "Its log is in Settings > Debugging."
+MEMORY_ON_CARD = "Close other programs that use the graphics card or the computer's memory, or ask for less."
+MEMORY_OFF_CARD = "Close other programs that use the computer's memory, or ask for less."
 FAULT_WORD_WAIT = 2.0       # seconds the process manager's word on a dropped connection is waited for
 
 
 def fault_words(template: str, adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
-    return template.format(name=adapter.display_name, what=FAULTED.get(fault.kind, FAULTED[toolwatch.CRASHED]))
+    """One of the templates above for a fault of the adapter's tool."""
+    return template.format(name=adapter.display_name, what=FAULTED.get(fault.kind, FAULTED[toolwatch.CRASHED]),
+                           cause=f" ({fault.cause})" if fault.cause else "", advice=_advice(adapter, fault))
+
+
+def _advice(adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
+    if fault.out_of_memory():
+        return MEMORY_ON_CARD if adapter.uses_gpu else MEMORY_OFF_CARD
+    return ON_CARD if adapter.uses_gpu else OFF_CARD
+
+
+def not_made(adapter: ToolAdapter, stops: int, fault: toolwatch.Fault | None, tried: toolwatch.Fault | None) -> str:
+    """Why a prop fails that its tool was not started again for (the per-prop and the batch path): it was cut short by
+    a fault (`tried`) and the tool could not start again; the tool stopped MAX_STOPS times without making anything in
+    between, the last time by `fault`; or it stopped otherwise before the prop's turn."""
+    if tried is not None and stops < MAX_STOPS:
+        return fault_words(NOT_RESTARTED, adapter, tried)
+    if fault is not None and stops >= MAX_STOPS:
+        return fault_words(GIVEN_UP, adapter, fault)
+    return NOT_REACHED.format(name=adapter.display_name)
 
 
 def card_shared_words() -> str | None:
@@ -621,7 +643,8 @@ class JobQueue:
         # The tool must start afresh before the next prop: True, or the fault that made it so (_run_prop)
         restart: toolwatch.Fault | bool = False
         stops = 0               # how often it stopped since it last made something
-        given_up: str | None = None                     # what the props left hear once it is not started again
+        given_up = False        # it is not started again in this job: the props left fail (not_made)
+        fault: toolwatch.Fault | None = None            # the fault it last stopped by
         tried: dict[str, toolwatch.Fault] = {}          # the props a fault cut short once, and that fault
         behind: list[asyncio.Task[toolwatch.Fault | bool]] = []     # the props before, still finishing on the CPU
         task: asyncio.Task[toolwatch.Fault | bool] | None = None    # the prop on the card
@@ -636,7 +659,7 @@ class JobQueue:
                 prop_id = waiting[0]
                 if job.cancel_requested:
                     break
-                if given_up is None and (restart or not tp.alive() or tp.state != READY):
+                if not given_up and (restart or not tp.alive() or tp.state != READY):
                     restart = await settle() or restart
                     fault = restart if isinstance(restart, toolwatch.Fault) else None
                     stops += 1
@@ -648,14 +671,12 @@ class JobQueue:
                         if job.cancel_requested:
                             break
                     if started is None:
-                        given_up = (fault_words(GIVEN_UP, adapter, fault) if stops >= MAX_STOPS and fault is not None
-                                    else NOT_REACHED.format(name=adapter.display_name))
+                        given_up = True
                     else:
                         tp, restart = started, False
-                if given_up is not None:
+                if given_up:
                     waiting.popleft()
-                    job.errors[prop_id] = (fault_words(NOT_RESTARTED, adapter, tried[prop_id])
-                                           if prop_id in tried and stops < MAX_STOPS else given_up)
+                    job.errors[prop_id] = not_made(adapter, stops, fault, tried.get(prop_id))
                     job.ended[prop_id] = base.PROP_FAILED
                     job.done += 1
                     continue
@@ -678,7 +699,7 @@ class JobQueue:
                     behind.append(task)             # let go of the tool: the next prop takes the card now
                 if released.is_set() or job.ended.get(prop_id) == base.PROP_DONE:
                     stops = 0                       # the tool made something
-            restart = await settle() or restart or given_up is not None
+            restart = await settle() or restart or given_up
         except asyncio.CancelledError:          # the hub closes: no prop's task is left behind
             left = [t for t in (*behind, task) if t is not None and not t.done()]
             for t in left:
@@ -846,8 +867,7 @@ class JobQueue:
             retry = tried[stop.blame] = fault
         elif stop.blame in job.props:
             self._prop_failed(job, stop.blame, self._twice(adapter, fault) if fault is not None else
-                              f"{name} stopped while working on this prop. Check its log (Settings > Debugging), "
-                              f"then make this prop again.")
+                              BLAMED.format(name=name))
         left = [item for item in items if job.props[item.prop_id]["state"] not in ENDED]
         retrying = fault_words(RETRYING, adapter, retry) if retry is not None else None
         for item in left:
@@ -862,11 +882,8 @@ class JobQueue:
         if job.cancel_requested:
             return None, []
         if fresh is None:
-            words = (fault_words(GIVEN_UP, adapter, fault) if stops >= MAX_STOPS and fault is not None
-                     else NOT_REACHED.format(name=name))
             for item in left:
-                self._prop_failed(job, item.prop_id, fault_words(NOT_RESTARTED, adapter, retry)
-                                  if item.prop_id == stop.blame and retry is not None and stops < MAX_STOPS else words)
+                self._prop_failed(job, item.prop_id, not_made(adapter, stops, fault, tried.get(item.prop_id)))
             return None, []
         return fresh, left
 
@@ -1160,8 +1177,8 @@ class JobQueue:
 
     @staticmethod
     def _twice(adapter: ToolAdapter, fault: toolwatch.Fault) -> str:
-        """A prop's words after its second fault: the common causes, or memory where the crash's last words say so."""
-        return fault_words(TWICE_MEMORY if fault.out_of_memory() else TWICE, adapter, fault)
+        """A prop's words after its second fault."""
+        return fault_words(TWICE, adapter, fault)
 
     async def _unwrap(self, job: Job, src: Path, dst: Path, uv_leniency: float,
                       prop_id: str | None = None) -> dict[str, Any]:

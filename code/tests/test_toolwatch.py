@@ -18,7 +18,9 @@ from typing import Any
 import httpx
 import pytest
 
-from spellcast import procman, toolwatch
+from spellcast import jobs, procman, toolwatch
+from spellcast.adapters import omnitexture
+from spellcast.adapters.base import StageError
 from spellcast.procman import ERROR, READY, ProcessManager, descendants
 from spellcast.toolwatch import ASKED, Signs, Silence, lively
 from test_core import FakeAdapter, make_settings, wait_state
@@ -179,14 +181,13 @@ def test_a_slow_read_through_memory_mapping_is_a_sign_of_life(tmp_path: Path,
         assert reader.stdout.readline().strip() == b"mapped"
         pids = lambda: [reader.pid, *descendants(reader.pid)]      # noqa: E731
         first = toolwatch.signs(pids())
-        done, said = threading.Event(), []
-        watch = threading.Thread(target=toolwatch.guard, args=(pids, done, said.append, toolwatch.Silence(), "reader"))
-        watch.start()
-        time.sleep(5.0)
+        clock = toolwatch.Silence()
+        clock.look(True, first, time.monotonic())
+        for _ in range(10):
+            time.sleep(toolwatch.SAMPLE_INTERVAL)
+            assert clock.look(True, toolwatch.signs(pids()), time.monotonic()) < toolwatch.SILENCE_LIMIT, \
+                "a slow mapped read was taken for silence"
         last = toolwatch.signs(pids())
-        done.set()
-        watch.join(5)
-        assert said == [], "a slow mapped read was taken for silence"
         did = toolwatch.work(first, last)
         assert did.io == 0 and did.gpu == 0 and did.cpu < toolwatch.CPU_FLOOR * 5.0, did   # faults alone tell it
         assert did.faults > toolwatch.FAULT_FLOOR * 5.0, did
@@ -196,33 +197,184 @@ def test_a_slow_read_through_memory_mapping_is_a_sign_of_life(tmp_path: Path,
             subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
 
 
+# ---- the words of a fault ---------------------------------------------------------------------------------
+
+# The image engine's run before a CUDA error inside ggml, and the error as it prints it: a refusal it recovered from,
+# its memory manager's warnings, then five lines (the cause, the function, the call, the file, the fatal line) and
+# faulthandler's stacks. The folders are a build machine's and an artist's.
+ENGINE_ABORT = [
+    "==== 2026-12-09 01:00:00 starting Qwen-Image 2.1 on port 7776 ====",
+    "[sd.cpp ERROR] ggml_cuda - cudaMalloc failed: out of memory",
+    "[sd.cpp INFO] sampling step 3/8",
+    "[sd.cpp WARNING] model_manager.cpp:2204 - model manager cannot make enough memory available on CUDA0: need "
+    "3127.18 MB device / 9707.88 MB budget",
+    "[sd.cpp ERROR] ggml - CUDA error: an illegal memory access was encountered",
+    r"[sd.cpp ERROR] ggml -   current device: 0, in function ggml_backend_cuda_synchronize at C:\Users\Some One"
+    r"\builds\sdcpp-x\ggml\src\ggml-cuda\ggml-cuda.cu:3349",
+    "[sd.cpp ERROR] ggml -   cudaStreamSynchronize(cuda_ctx->stream())",
+    r"C:\Users\Some One\builds\sdcpp-x\ggml\src\ggml-cuda\ggml-cuda.cu:113: CUDA error",
+    "Fatal Python error: Aborted",
+    "",
+    "Thread 0x00003420 (most recent call first):",
+    r'  File "E:\AI\spellcast3d\code\spellcast\launchers\qwen_server.py", line 2808 in run',
+    "Current thread 0x00000ce4 (most recent call first):",
+    r'  File "E:\AI\spellcast3d\code\spellcast\launchers\qwen_server.py", line 1773 in generate',
+]
+
+
+def test_a_crash_is_said_by_its_cause_without_folders() -> None:
+    block = procman.error_block(ENGINE_ABORT)
+    assert block == ["CUDA error: an illegal memory access was encountered",
+                     "current device: 0, in function ggml_backend_cuda_synchronize at ggml-cuda.cu:3349",
+                     "cudaStreamSynchronize(cuda_ctx->stream())", "ggml-cuda.cu:113: CUDA error",
+                     "Fatal Python error: Aborted"]
+    fault = toolwatch.Fault(toolwatch.CRASHED, " | ".join(block))
+    assert fault.cause == "CUDA error: an illegal memory access was encountered"
+    assert not fault.out_of_memory()            # (the refusal it recovered from is not among its last words)
+    # A Python error: the exception's line, then the launcher's own hint; the folders of a path with spaces go
+    assert procman.error_block(["Traceback (most recent call last):", '  File "x.py", line 3, in f', "    load()",
+                                r"OSError: [Errno 28] No space left on device: 'C:\Users\Some One\out\a b\mesh.glb'",
+                                "[spellcast] Pixal3D could not start (the error is above)."]) == [
+        "OSError: [Errno 28] No space left on device: 'mesh.glb'", "Pixal3D could not start (the error is above)."]
+    assert procman.error_block(["/home/some.one/sc/venv/lib/x.py:12: RuntimeError: boom"]) == [
+        "x.py:12: RuntimeError: boom"]
+
+
+def test_only_a_crashs_own_words_of_memory_count() -> None:
+    def memory(words: str) -> bool:
+        return toolwatch.Fault(toolwatch.CRASHED, words).out_of_memory()
+
+    assert memory("CUDA out of memory. Tried to allocate 2.00 GiB") and memory("MemoryError")
+    assert memory("ran out of GPU memory") and memory("The paging file is too small for this operation to complete")
+    assert not memory("OSError: [Errno 28] No space left on device: ran out of disk space")
+    assert not memory("CUDA error: an illegal memory access was encountered")
+
+
+def _adapter(tool_id: str, uses_gpu: bool, name: str) -> FakeAdapter:
+    adapter = FakeAdapter(tool_id, "retopo", uses_gpu, Path("."))
+    adapter.display_name = name
+    return adapter
+
+
+def test_the_words_after_a_fault_fit_the_tool_and_the_fault() -> None:
+    """The graphics card's troubles only for a tool on the card, as possibilities, with a restart of the computer;
+    memory only where the crash's own words say so; for a tool off the card its own words and its log."""
+    imesh, qwen = _adapter("imesh", False, "Instant Meshes"), _adapter("qwen", True, "Qwen-Image 2.1")
+    crash = toolwatch.Fault(toolwatch.CRASHED, "Windows fatal exception: access violation")
+    assert jobs.JobQueue._twice(imesh, crash) == (
+        "Instant Meshes stopped with an error twice while making this prop (Windows fatal exception: access "
+        "violation). Its log is in Settings > Debugging. Then make it again.")
+    assert jobs.JobQueue._twice(qwen, toolwatch.Fault(toolwatch.CRASHED, "CUDA error: an illegal memory access was "
+                                                      "encountered | ggml-cuda.cu:113: CUDA error")) == (
+        "Qwen-Image 2.1 stopped with an error twice while making this prop (CUDA error: an illegal memory access was "
+        "encountered). It may come from the graphics card: other programs using it, an old graphics driver, or a GPU "
+        "overclock or undervolt. Restarting the computer clears a driver that stays broken. Then make it again.")
+    assert jobs.JobQueue._twice(qwen, toolwatch.Fault(toolwatch.CRASHED, "CUDA out of memory")) == (
+        "Qwen-Image 2.1 stopped with an error twice while making this prop (CUDA out of memory). Close other programs "
+        "that use the graphics card or the computer's memory, or ask for less. Then make it again.")
+    assert jobs.JobQueue._twice(imesh, toolwatch.Fault(toolwatch.CRASHED, "MemoryError")) == (
+        "Instant Meshes stopped with an error twice while making this prop (MemoryError). Close other programs that "
+        "use the computer's memory, or ask for less. Then make it again.")
+    assert jobs.JobQueue._twice(imesh, toolwatch.Fault(toolwatch.SILENT)) == (
+        "Instant Meshes stopped answering twice while making this prop. Its log is in Settings > Debugging. Then make "
+        "it again.")
+    for template in (jobs.RETRYING, jobs.RETRIED, jobs.TWICE, jobs.GIVEN_UP, jobs.NOT_RESTARTED):
+        assert "graphics" not in jobs.fault_words(template, imesh, crash)
+
+
+def test_a_prop_the_tool_was_not_started_again_for_hears_why() -> None:
+    """not_made, for the per-prop and the batch path alike."""
+    qwen = _adapter("qwen", True, "Qwen-Image 2.1")
+    crash = toolwatch.Fault(toolwatch.CRASHED)
+    assert jobs.not_made(qwen, 1, crash, crash).startswith(
+        "Qwen-Image 2.1 stopped with an error while making this prop, and it could not be started again.")
+    assert jobs.not_made(qwen, jobs.MAX_STOPS, crash, None).startswith(
+        f"Qwen-Image 2.1 stopped with an error {jobs.MAX_STOPS} times in a row, so it was not started again")
+    assert jobs.not_made(qwen, jobs.MAX_STOPS, crash, crash).startswith(f"Qwen-Image 2.1 stopped with an error "
+                                                                        f"{jobs.MAX_STOPS} times in a row")
+    assert jobs.not_made(qwen, 1, None, None) == ("Qwen-Image 2.1 stopped before this prop's turn. Check its log, then "
+                                                  "run this prop again.")
+
+
+# ---- Omni-Texture's workers -------------------------------------------------------------------------------
+
+class _Worker(omnitexture.Worker):
+    """The real Worker, running fake_worker.py."""
+    script = "fake_worker.py"
+    does = "fakes the work"
+
+    def argv(self) -> list[str]:
+        return [sys.executable, str(Path(__file__).with_name("fake_worker.py"))]
+
+
+WORKER_ENDED = "The program that fakes the work stopped {how}. Try again; the details are in code/logs/hub.log."
+
+
+def test_a_worker_answers_and_passes_on_the_artists_errors() -> None:
+    worker = _Worker()
+    try:
+        assert worker.call({"do": "echo"}) == {"ok": True}
+        with pytest.raises(StageError, match="^That mask is empty.$"):
+            worker.call({"do": "error"})
+        assert worker.call({"do": "echo"}) == {"ok": True} and worker.alive()
+    finally:
+        worker.stop()
+
+
 @windows_only
-def test_a_worker_that_owes_an_answer_and_does_nothing_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """guard (Omni-Texture's workers): a process that sleeps through its command is reported silent, once; one whose
-    answer came (done) is not."""
+def test_a_worker_that_dies_and_lingers_is_stopped_with_its_own_words(caplog: pytest.LogCaptureFixture) -> None:
+    """A real abort held at its end for half a minute: the command fails long before that, with the worker's cause
+    and none of a build machine's folders, once faulthandler's stacks are in the hub's log; the worker is killed."""
+    worker = _Worker()
+    try:
+        began = time.monotonic()
+        with caplog.at_level(logging.INFO, logger="spellcast.adapters.omnitexture"), \
+                pytest.raises(StageError) as raised:
+            worker.call({"do": "abort", "linger": 30})
+        assert time.monotonic() - began < 10
+        assert str(raised.value) == WORKER_ENDED.format(
+            how="with an error (RuntimeError: CUDA error: an illegal memory access was encountered at attn.cu:88)")
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        assert "Fatal Python error: Aborted" in logged and "(most recent call first)" in logged
+        deadline = time.monotonic() + 15
+        while worker.alive():
+            assert time.monotonic() < deadline, "the worker was not killed"
+            time.sleep(0.1)
+        with pytest.raises(StageError, match="stopped unexpectedly"):       # a command for the dead worker
+            worker.call({"do": "echo"})
+    finally:
+        worker.stop()
+
+
+@windows_only
+@pytest.mark.parametrize("do", ["helper-aborts", "survive"])
+def test_a_fatal_line_that_is_not_the_workers_end_leaves_it_alone(do: str) -> None:
+    worker = _Worker()
+    try:
+        assert worker.call({"do": do})["ok"] is True
+        time.sleep(procman.FATAL_WINDOW)
+        assert worker.call({"do": "echo"}) == {"ok": True} and worker.alive()
+    finally:
+        worker.stop()
+
+
+@windows_only
+def test_a_worker_that_owes_an_answer_and_does_nothing_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
     monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.3)
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(60)"],
-                               stdout=subprocess.PIPE)
+    worker = _Worker()
     try:
-        assert sleeper.stdout.readline().strip() == b"up"     # (its start is work)
-        time.sleep(0.5)
-        done, said = threading.Event(), []
-        watch = threading.Thread(target=toolwatch.guard, args=(
-            lambda: [sleeper.pid, *descendants(sleeper.pid)], done, said.append, toolwatch.Silence(), "sleeper"))
-        watch.start()
-        watch.join(15)
-        assert not watch.is_alive() and len(said) == 1 and said[0] >= 2.0
-        done.set()
-        quiet = threading.Thread(target=toolwatch.guard,
-                                 args=(lambda: [sleeper.pid], done, said.append, toolwatch.Silence(), "sleeper"))
-        quiet.start()
-        quiet.join(5)
-        assert not quiet.is_alive() and len(said) == 1
+        assert worker.call({"do": "echo"}) == {"ok": True}
+        with pytest.raises(StageError) as raised:
+            worker.call({"do": "sleep"})
+        assert str(raised.value).startswith("The program that fakes the work stopped answering: it showed no sign of "
+                                            "work (processor, graphics card, disk or memory) for ")
+        deadline = time.monotonic() + 15
+        while worker.alive():
+            assert time.monotonic() < deadline, "the worker was not killed"
+            time.sleep(0.1)
     finally:
-        sleeper.kill()
-        for pid in descendants(sleeper.pid):
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        worker.stop()
 
 
 # ---- the process manager's watch ------------------------------------------------------------------------
@@ -244,38 +396,77 @@ def _picture(tmp_path: Path, prompt: str) -> dict[str, Any]:
     return {"prompt": prompt, "out_dir": str(out), "batch_count": 1}
 
 
-def test_a_fatal_line_is_a_crash_at_once_whatever_the_process_still_does(tmp_path: Path) -> None:
-    """faulthandler's line: the tool is in error at once with its last words and the request waiting on it hears of
-    it (faulted); its process tree is killed STACKS_WAIT later - its threads' stacks are in its log by then - though
-    it would stay for half a minute. A restart in the meantime waits for that kill."""
+CUDA_CRASH = ("Fake qwen stopped with an error (CUDA error: an illegal memory access was encountered); "
+              + procman.RESTART_HOW)
+
+
+async def _crash_at_once(tmp_path: Path, prompt: str, linger: float = 30.0) -> None:
+    """A picture request whose tool dies of a CUDA error and lingers `linger` seconds: the tool is in error long before
+    that, with the engine's cause for words and none of a build machine's folders, the request waiting on it hears of
+    it (faulted), and its process tree is killed once faulthandler's stacks are in its log. A restart meanwhile waits
+    for that kill, and the new process starts without the fault."""
+    pm, client = await _manager(tmp_path, _fake_qwen(tmp_path, "--linger", str(linger)))
+    try:
+        tp = await pm.ensure_running("qwen")
+        proc, faulted = tp.proc, tp.faulted
+        request = asyncio.create_task(client.post(f"{tp.base_url}/spellcast/generate",
+                                                  json=_picture(tmp_path, prompt), timeout=60))
+        began = time.monotonic()
+        await asyncio.wait_for(faulted.wait(), linger / 3)
+        assert tp.state == ERROR and tp.fault.kind == toolwatch.CRASHED and tp.message == CUDA_CRASH
+        assert tp.fault.detail.startswith("CUDA error: an illegal memory access was encountered | ")
+        assert "build" not in tp.fault.detail and "build" not in tp.message
+        while proc.poll() is None:
+            assert time.monotonic() - began < linger / 2, "the process tree was not killed"
+            await asyncio.sleep(0.05)
+        with pytest.raises(httpx.HTTPError):
+            await request
+        log = (tmp_path / "logs" / "qwen.log").read_text(encoding="utf-8")
+        fatal = log.index("Fatal Python error: Aborted")
+        assert "thread 0x" in log[fatal:].lower() and "(most recent call first)" in log[fatal:]
+        await pm.stop("qwen")                       # the job runner's restart: no "could not be stopped"
+        assert pm.status("qwen")["state"] == "stopped"
+        assert (await pm.ensure_running("qwen")).fault is None
+    finally:
+        await pm.stop_all()
+        await client.aclose()
+
+
+@windows_only
+def test_a_fatal_line_printed_by_the_tools_own_thread_is_a_crash_at_once(tmp_path: Path) -> None:
+    """faulthandler's line and the stacks of the tool's threads, while its abort is held up in its process."""
+    asyncio.run(_crash_at_once(tmp_path, "a lamp FAKE_FATAL"))
+
+
+@windows_only
+def test_an_abort_held_at_its_end_is_a_crash_at_once(tmp_path: Path) -> None:
+    """A real abort, its process held at its end (exit_holder.py) as a driver tearing down a faulted context holds it:
+    Windows has set its exit status."""
+    asyncio.run(_crash_at_once(tmp_path, "a lamp FAKE_ABORT"))
+
+
+@pytest.mark.parametrize("how", ["helper-aborts", "helper-faults", "survive"])
+def test_a_fatal_line_that_is_not_the_tools_end_leaves_it_alone(tmp_path: Path, how: str,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    """A process the tool started dies with faulthandler's lines in the tool's console (Instant Meshes' bake worker
+    shares its server's), or the tool survives an access violation in a ctypes call: the tool answers for itself and
+    goes on; the hub notes the line once and leaves it alone."""
 
     async def main() -> None:
-        pm, client = await _manager(tmp_path, _fake_qwen(tmp_path, "--linger", "30"))
+        pm, client = await _manager(tmp_path, _fake_qwen(tmp_path))
         try:
             tp = await pm.ensure_running("qwen")
-            proc, faulted = tp.proc, tp.faulted
-            request = asyncio.create_task(client.post(f"{tp.base_url}/spellcast/generate",
-                                                      json=_picture(tmp_path, "a lamp FAKE_FATAL"), timeout=60))
-            began = time.monotonic()
-            await asyncio.wait_for(faulted.wait(), 10)
-            noticed = time.monotonic() - began
-            assert noticed < 2.0, noticed
-            assert tp.state == ERROR and tp.fault.kind == toolwatch.CRASHED
-            assert "illegal memory access" in tp.fault.detail and "Fatal Python error: Aborted" in tp.fault.detail
-            assert tp.message.startswith("Fake qwen stopped with an error (")
-            assert proc.poll() is None                  # (its stacks are still being written)
-            while proc.poll() is None:
-                assert time.monotonic() - began < 10, "the process tree was not killed"
-                await asyncio.sleep(0.05)
-            killed = time.monotonic() - began
-            assert procman.STACKS_WAIT <= killed < procman.STACKS_WAIT + 3, killed
-            log = (tmp_path / "logs" / "qwen.log").read_text(encoding="utf-8")
-            assert log.index("Fatal Python error: Aborted") < log.index("Thread 0x00001234 (most recent call first):")
-            with pytest.raises(httpx.HTTPError):
-                await request
-            await pm.stop("qwen")                       # the job runner's restart: no "could not be stopped"
-            assert pm.status("qwen")["state"] == "stopped"
-            assert (await pm.ensure_running("qwen")).fault is None      # a new process starts without the fault
+            proc = tp.proc
+            with caplog.at_level(logging.WARNING, logger="spellcast.procman"):
+                answer = (await client.get(f"{tp.base_url}/fake/{how}", timeout=30)).json()
+                assert answer.get("survived") or answer["code"] != 0
+                deadline = time.monotonic() + procman.FATAL_WINDOW + 10
+                while not any("but goes on" in r.getMessage() for r in caplog.records):
+                    assert time.monotonic() < deadline, "the fatal line was never weighed"
+                    await asyncio.sleep(0.1)
+            assert tp.state == READY and tp.fault is None and not tp.faulted.is_set() and tp.proc is proc
+            assert proc.poll() is None
+            assert (await client.get(f"{tp.base_url}/health")).status_code == 200
         finally:
             await pm.stop_all()
             await client.aclose()

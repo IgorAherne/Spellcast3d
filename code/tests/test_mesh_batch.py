@@ -40,10 +40,15 @@ BLAMED = "Pixal3D stopped while working on this prop. Check its log (Settings > 
 NOT_REACHED = "Pixal3D stopped before this prop's turn. Check its log, then run this prop again."
 # It crashed while it worked on that prop (a card fault): the prop's words after its second try, after a successful
 # second try (a warning), and for the props left when it kept crashing
-CRASHED = {"name": "Pixal3D", "what": jobs_mod.FAULTED["crashed"]}
-TWICE = jobs_mod.TWICE.format(**CRASHED)
-RETRIED = jobs_mod.RETRIED.format(**CRASHED)
-GIVEN_UP = jobs_mod.GIVEN_UP.format(**CRASHED)
+ON_CARD = ("It may come from the graphics card: other programs using it, an old graphics driver, or a GPU overclock or "
+           "undervolt. Restarting the computer clears a driver that stays broken.")
+CAUSE = " (crashing now: CUDA error (fake))"           # (the fake's last words)
+TWICE = f"Pixal3D stopped with an error twice while making this prop{CAUSE}. {ON_CARD} Then make it again."
+RETRIED = (f"Pixal3D stopped with an error while making this prop{CAUSE}, so it was started again and the prop was "
+           f"made on the second try. {ON_CARD}")
+GIVEN_UP = (f"Pixal3D stopped with an error 3 times in a row{CAUSE}, so it was not started again for this prop. "
+            f"{ON_CARD} Then make it again.")
+RETRYING = "Pixal3D stopped with an error. Starting it again and trying once more…"
 
 
 @pytest.fixture(autouse=True)
@@ -490,7 +495,9 @@ def test_the_prop_on_the_card_is_tried_once_more_when_pixal3d_crashes_and_fails_
         tmp_path: Path, mark: str) -> None:
     """FAKE_DIE: the process ends while that prop is worked on. FAKE_BROKEN: it says itself that it has to start
     again (its GPU context broke). A card fault: the prop is sent again with the others, and when it crashes Pixal3D
-    once more it fails with the common causes, and the others are made by a third process."""
+    once more it fails with the card's possible causes (and the process's last words, where it died), and the others
+    are made by a third process."""
+    twice = TWICE if mark == "FAKE_DIE" else TWICE.replace(CAUSE, "")
     store, ids = project(tmp_path, b"", mark.encode(), b"")
 
     async def main() -> None:
@@ -504,7 +511,7 @@ def test_the_prop_on_the_card_is_tried_once_more_when_pixal3d_crashes_and_fails_
                     first_pid = pm.get("pixal3d").proc.pid
 
             final, seen = await watch(queue, job["id"], each)
-            assert final["status"] == "error" and final["errors"] == {ids[1]: TWICE}
+            assert final["status"] == "error" and final["errors"] == {ids[1]: twice}
             assert states(final) == ["done", "failed", "done"] and final["warnings"] == {}
             assert final["progress"]["message"] == "1 of 3 props failed. Each prop shows what went wrong."
             # Started afresh twice; the others went to the new processes, into the same scratch folder.
@@ -516,7 +523,7 @@ def test_the_prop_on_the_card_is_tried_once_more_when_pixal3d_crashes_and_fails_
             assert again["batch_id"] == job["id"]
             # The first time, every prop waits again, the one on the card saying that it is tried once more; the
             # second time it has failed, and the job starts Pixal3D again for the others.
-            retrying = jobs_mod.RETRYING.format(**CRASHED)
+            retrying = RETRYING
             assert any(s["props"][ids[1]] == {"state": "waiting", "fraction": 0.0, "message": retrying}
                        and s["progress"]["message"] == retrying for s in seen)
             waiting = [s for s in seen if s["props"][ids[1]]["state"] == "failed" and s["status"] == "running"
@@ -567,7 +574,7 @@ def test_a_model_saved_just_before_pixal3d_died_is_kept_and_the_prop_after_it_is
     async def main() -> None:
         async with pixal3d_hub(tmp_path, store, "--part-seconds", "0.08") as (pm, queue, adapter):
             final, seen = await watch(queue, (await queue.submit("mesh", "P", ids))["id"])
-            retrying = jobs_mod.RETRYING.format(**CRASHED)
+            retrying = RETRYING
             again = next(i for i, s in enumerate(seen) if s["progress"]["message"] == retrying)
             before = [s for s in seen[:again] if s["status"] == "running"]
             # The bug this guards against: the last word was "the first prop is on the card, building its mesh".

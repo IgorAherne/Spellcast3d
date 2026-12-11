@@ -1165,9 +1165,12 @@ def test_job_when_the_tool_dies_mid_batch(tmp_path: Path) -> None:
             # Every start dies a second in ("crashing now: CUDA out of memory"): the first prop is tried once more
             # and fails with the words its crash's last lines choose; the second gets a fresh start, dies, and as the
             # tool stopped MAX_STOPS times without making anything, it and the third are not started again.
-            words = {"name": "Fake forge", "what": jobs_mod.FAULTED["crashed"]}
-            assert final["errors"][ids[0]] == jobs_mod.TWICE_MEMORY.format(**words)
-            assert final["errors"][ids[1]] == final["errors"][ids[2]] == jobs_mod.GIVEN_UP.format(**words)
+            memory = "Close other programs that use the graphics card or the computer's memory, or ask for less."
+            assert final["errors"][ids[0]] == ("Fake forge stopped with an error twice while making this prop "
+                                               f"(crashing now: CUDA out of memory). {memory} Then make it again.")
+            assert final["errors"][ids[1]] == final["errors"][ids[2]] == (
+                "Fake forge stopped with an error 3 times in a row (crashing now: CUDA out of memory), so it was not "
+                f"started again for this prop. {memory} Then make it again.")
             assert len(forge.calls) == 3 and _states(final) == ["failed"] * 3
             assert pm.status("forge")["state"] == "stopped"
             await queue.close()

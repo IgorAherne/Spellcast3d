@@ -72,9 +72,9 @@ if WINDOWS:
     ntdll.NtResumeProcess.restype = ctypes.c_long
 
 
-def processes() -> list[tuple[int, int]]:
-    """(pid, parent pid) of every process, from one snapshot."""
-    found: list[tuple[int, int]] = []
+def processes() -> list[tuple[int, int, str]]:
+    """(pid, parent pid, program file name) of every process, from one snapshot."""
+    found: list[tuple[int, int, str]] = []
     snapshot = k32.CreateToolhelp32Snapshot(0x2, 0)        # TH32CS_SNAPPROCESS
     if not snapshot or snapshot == wintypes.HANDLE(-1).value:
         return found
@@ -82,7 +82,7 @@ def processes() -> list[tuple[int, int]]:
         entry = ProcessEntry(dwSize=ctypes.sizeof(ProcessEntry))
         more = k32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            found.append((entry.th32ProcessID, entry.th32ParentProcessID))
+            found.append((entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile))
             more = k32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         k32.CloseHandle(snapshot)
