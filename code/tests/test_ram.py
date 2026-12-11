@@ -86,5 +86,39 @@ def test_megabytes_and_an_unreadable_machine(tmp_path: Path, monkeypatch: pytest
     assert ram.total_and_free() is None and ram.free_mb() is None and ram.total_mb() is None
 
 
+def test_a_fixed_page_file_never_grows_and_one_windows_manages_grows_as_its_drive_allows() -> None:
+    """What the page files can still grow by, added to what Windows can commit now: none for a size fixed by hand (a
+    tester's 6,000 MB), up to the maximum set for a range, and for one Windows manages up to three times the RAM, an
+    eighth of its drive and its drive's free room (less what is kept free)."""
+    def disk(size: int, free: int, drive: int):
+        return lambda path: (size, free, drive)
+
+    ram_mb = 32_694
+    assert ram.page_file_growth_mb(["C:\\pagefile.sys 6000 6000"], ram_mb, disk(6_000, 100_000, 500_000)) == 0
+    assert ram.page_file_growth_mb(["D:\\pagefile.sys 4096 16384"], ram_mb, disk(4_096, 100_000, 500_000)) == 12_288
+    assert ram.page_file_growth_mb(["D:\\pagefile.sys 4096 16384"], ram_mb, disk(4_096, 5_000, 500_000)) == \
+        5_000 - ram.DRIVE_KEPT_MB, "no further than the drive has room"
+    assert ram.page_file_growth_mb(["E:\\pagefile.sys 0 0"], ram_mb, disk(26_624, 260_000, 953_751)) == \
+        3 * ram_mb - 26_624
+    assert ram.page_file_growth_mb(["?:\\pagefile.sys"], ram_mb, disk(2_048, 260_000, 240_000)) == \
+        240_000 // 8 - 2_048, "managed on every drive: no more than an eighth of the drive"
+    assert ram.page_file_growth_mb([], ram_mb, disk(0, 0, 0)) == 0, "no page file"
+
+
+def test_what_windows_can_still_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux has no commit limit to plan for; under Windows the limit's room plus the page files' growth, and no
+    more than a test's per-process limit leaves (SPELLCAST_COMMIT_LIMIT_MB, as a job object holds a process to)."""
+    monkeypatch.setattr(ram, "os", SimpleNamespace(name="posix", environ={}))
+    assert ram.commit_free_mb() is None and ram.committed_mb() is None
+
+
+@pytest.mark.skipif(ram.os.name != "nt", reason="Windows' commit")
+def test_this_pcs_commit_can_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    own, free = ram.committed_mb(), ram.commit_free_mb()
+    assert own is not None and own > 0 and free is not None and free > 0
+    monkeypatch.setenv(ram.COMMIT_LIMIT_ENV, str(own + 500))
+    assert 0 <= ram.commit_free_mb() <= 500 + 50
+
+
 def test_omni_texture_reads_the_same_ram() -> None:
     assert omnitexture.free_ram_mb is ram.free_mb
