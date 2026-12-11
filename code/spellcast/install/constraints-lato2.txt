@@ -1,0 +1,56 @@
+# The lock of LATO.2's venv (code/venvs/lato2): the exact version of every package it may hold.
+# Read from the developers' venv (requirements-lato2.txt, the installer's PyTorch and wheels).
+# Every pip install into the venv takes this file as constraints (-c); after an install the venv must hold these
+# versions and nothing else that one of these packages requires (install/venv_locks.py).
+# Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
+# on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
+# A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
+# install made by the installer on Linux.
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+ccimport==0.4.4
+certifi==2026.7.22
+charset-normalizer==3.5.1
+click==8.5.0
+colorama==0.4.6
+cumm-cu126==0.7.11
+fastapi==0.141.1
+filelock==3.32.3
+fire==0.7.1
+flash-attn==2.8.3+cu128torch2.8 ; sys_platform == "win32"
+# (Linux: the version its wheel in linux-wheels.json declares; the file name's local label is not part of it)
+flash-attn==2.8.3 ; sys_platform == "linux"
+fsspec==2026.7.0
+h11==0.16.0
+idna==3.20
+Jinja2==3.1.6
+lark==1.3.1
+MarkupSafe==3.0.3
+mpmath==1.3.0
+networkx==3.6.1
+ninja==1.13.2
+numpy==2.2.6
+o-voxel==0.0.1
+pccm==0.4.16
+pillow==12.3.0
+pip==26.2.1
+portalocker==4.3.2
+pybind11==3.1.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+requests==2.34.2
+scipy==1.17.1
+setuptools==65.5.0 ; sys_platform == "win32"
+# (Linux, derived: the setuptools CPython 3.11.18 bundles - ensurepip - in a new venv)
+setuptools==79.0.1 ; sys_platform == "linux"
+spconv-cu126==2.3.8
+starlette==1.7.0
+sympy==1.14.0
+termcolor==3.3.0
+tqdm==4.67.1
+trimesh==4.10.1
+typing_extensions==4.16.0
+typing-inspection==0.4.4
+urllib3==2.8.0
+uvicorn==0.53.0

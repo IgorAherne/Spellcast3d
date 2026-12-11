@@ -27,7 +27,7 @@ from fastapi.testclient import TestClient
 from spellcast import installer_bg, model_downloads, paths
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
-from spellcast.install import components, models
+from spellcast.install import components, venv_locks, models
 from spellcast.install.components import InstallError
 from spellcast.installer_bg import BackgroundInstall
 from spellcast.jobs import JobError
@@ -76,7 +76,7 @@ def _no_hi3d_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _install_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pixal3D.install without its downloads, links, copies and calibration: its commands alone are recorded."""
-    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache", "_pip_tested_versions",
+    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache",
                  "_calibrate"):
         monkeypatch.setattr(components.Pixal3D, name, lambda self, *args, **kwargs: None)
     monkeypatch.setattr(components, "share_torch_files", lambda ctx, venv_id: None)
@@ -530,17 +530,18 @@ def test_hi3d_packages_are_the_tested_ones_installed_with_pixal3d(monkeypatch: p
     pins = components.HI3D_PACKAGES
     assert "spconv-cu126==2.3.8" in pins and "cumm-cu126==0.7.11" in pins and "pyfqmr==0.5.0" in pins
     assert not [pin for pin in pins if pin.startswith("spconv-cu120")]          # it crashes under numpy 2
-    tested = components.PIXAL3D_CONSTRAINTS.read_text(encoding="utf-8").splitlines()
-    assert set(pins) <= set(tested), "constraints-pixal3d.txt has the same versions"
+    lock = venv_locks.read_lock(venv_locks.lock_file("pixal3d"))
+    assert {venv_locks.key(pin.split("==")[0]): pin.split("==")[1] for pin in pins}.items() <= lock.items()
     pixal = components.Pixal3D()
     assert pixal.inputs()["hi3d"] == " ".join(pins)          # a new pin installs Pixal3D again
-    # installed --no-deps after install.py and gradio, then imported, before Pixal3D's own check
+    # installed --no-deps after Pixal3D's own packages, then imported, before Pixal3D's own check
     _install_quietly(monkeypatch)
     ctx = _RecordingCtx()
     pixal.install(ctx)
-    gradio = next(i for i, c in enumerate(ctx.commands) if components.PIXAL3D_GRADIO[0] in c)
+    spaces = next(i for i, c in enumerate(ctx.commands) if components.PIXAL3D_SPACES in c)
     hi3d = next(i for i, c in enumerate(ctx.commands) if pins[0] in c)
-    assert gradio < hi3d and ctx.commands[hi3d][-len(pins) - 1:] == ["--no-deps", *pins]
+    locked = venv_locks.pip_options("pixal3d")
+    assert spaces < hi3d and ctx.commands[hi3d][-len(pins) - 1 - len(locked):] == ["--no-deps", *pins, *locked]
     assert "import spconv.pytorch, pyfqmr" in ctx.commands[hi3d + 1][-1]
     assert "Pixal3D packages OK" in ctx.commands[-1][-1] and "spconv" not in ctx.commands[-1][-1]
 

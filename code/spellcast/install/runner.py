@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, TextIO
 
 from .. import certs, lifeline, paths
+from . import venv_locks
 from .progress import Measure, Progress
 
 LOG_ROTATE_BYTES = 20_000_000
@@ -217,8 +218,10 @@ class Ctx:
         return res.returncode == 0
 
     def pip(self, venv_id: str, *args: str, fail: str) -> None:
+        """`pip install` into the venv, held to its lock (venv_locks.pip_options)."""
         py = paths.venv_python(venv_id)
-        self.run([str(py), "-m", "pip", "install", "--progress-bar", "raw", *args],
+        locked = venv_locks.pip_options(venv_id)
+        self.run([str(py), "-m", "pip", "install", "--progress-bar", "raw", *args, *locked],
                  cwd=paths.venv_dir(venv_id), env=self.env(venv_id), fail=fail)
 
     def _stream(self, argv: list[str], cwd: Path, env: dict[str, str]) -> int:

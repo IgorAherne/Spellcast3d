@@ -31,7 +31,7 @@ import pytest
 
 from spellcast import config, gpu, paths
 from spellcast.gpu import GpuInfo
-from spellcast.install import components, models, preflight, progress, sdcpp, state, venvs
+from spellcast.install import components, models, preflight, progress, sdcpp, state, venv_locks, venvs
 from spellcast.install import main as install_main
 from spellcast.install.main import Pending
 from spellcast.install.runner import Ctx, InstallError, Output
@@ -423,7 +423,8 @@ def test_qwen_installs_its_packages_runtime_and_models_and_checks_the_gpu(small_
     q.prepare(ctx)
     q.install(ctx)
     pip, verify = ctx.commands[0][0], ctx.commands[-1]
-    assert pip[pip.index("install") + 1:] == ["--progress-bar", "raw", "-r", str(folder / "requirements-qwen.txt")]
+    assert pip[pip.index("install") + 1:] == ["--progress-bar", "raw", "-r", str(folder / "requirements-qwen.txt"),
+                                              *venv_locks.pip_options("qwen")]
     assert not any("torch" in " ".join(argv) for argv, _cwd in ctx.commands)      # no PyTorch anywhere
     assert steps == ["models"]
     for name, data in {**small_runtime["runtime"], **small_runtime["cuda"]}.items():
@@ -461,10 +462,10 @@ class _Disk:
 
 
 def _pip(pin: str) -> list[str]:
-    """The profiler step's pip command for one pin (code\\venvs where the test has it)."""
+    """The profiler step's pip command for one pin (code\\venvs where the test has it), held to Qwen's lock."""
     torch = ["--index-url", components.TORCH_INDEX] if pin == components.TORCH[0] else []
-    return [str(paths.venv_python("qwen")), "-m", "pip", "install", "--progress-bar", "raw", pin, "-c",
-            str(_qwen().requirements_file()), *torch]
+    return [str(paths.venv_python("qwen")), "-m", "pip", "install", "--progress-bar", "raw", pin, *torch,
+            *venv_locks.pip_options("qwen")]
 
 
 @pytest.fixture

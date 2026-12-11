@@ -28,7 +28,7 @@ from starlette.websockets import WebSocketDisconnect
 from spellcast import config, forge_config, gpu, paths
 from spellcast.adapters import forge, imesh, lato2, pixal3d, triflow
 from spellcast.adapters.base import StageContext, StageError
-from spellcast.install import components, models, preflight, progress, state, venvs
+from spellcast.install import components, venv_locks, models, preflight, progress, state, venvs
 from spellcast.install import main as install_main
 from spellcast.install.main import Pending
 from spellcast.install.runner import Ctx, InstallError, Output
@@ -89,7 +89,9 @@ def test_recipe_changes_only_its_own_fingerprint(monkeypatch: pytest.MonkeyPatch
     # An empty recipe adds nothing: the fingerprints of existing installs did not change with the key.
     assert before[paths.IMESH] == state.fingerprint({
         "component": imesh_c.id, "installer": components.INSTALLER_VERSION,
-        "python": f"{sys.version_info[0]}.{sys.version_info[1]}", "pip": venvs.PIP_VERSION, **imesh_c.inputs()})
+        "python": f"{sys.version_info[0]}.{sys.version_info[1]}", "pip": venvs.PIP_VERSION,
+        "lock": state.file_sha256(venv_locks.lock_file(paths.IMESH)),
+        "build lock": state.file_sha256(venv_locks.BUILD_LOCK), **imesh_c.inputs()})
     monkeypatch.setattr(imesh_c, "recipe", "2")
     after = {c.id: c.fingerprint() for c in components.COMPONENTS}
     assert [k for k in before if before[k] != after[k]] == [paths.IMESH]
@@ -154,44 +156,32 @@ class _RecordingCtx(Ctx):
             raise InstallError(fail)
 
 
-def test_pixal3d_constraints_keep_pixal3d_pins_and_fall_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(paths, "INSTALL_TMP", tmp_path)
-    monkeypatch.setattr(paths, "VENVS", tmp_path / "venvs")
-    ctx = _RecordingCtx()
-    components.Pixal3D()._pip_tested_versions(ctx, ("scipy", "Pandas==9.9.9", "nest_asyncio"))
-    written = (tmp_path / "constraints-pixal3d.txt").read_text(encoding="utf-8").splitlines()
-    assert "scipy==1.17.1" in written and "nest-asyncio==1.6.0" in written
-    assert not [line for line in written if line.lower().startswith("pandas")]   # install.py's own pin wins
-    assert ctx.commands[-1][-2:] == ["-c", str(tmp_path / "constraints-pixal3d.txt")]
-    ctx = _RecordingCtx()
-    ctx.fail_first = True     # the tested versions no longer fit: installed with Pixal3D's pins alone
-    assert components.Pixal3D()._pip_tested_versions(ctx, ("scipy",)) is None
-    assert "-c" in ctx.commands[0] and "-c" not in ctx.commands[1]
-
-
-def test_pixal3ds_own_pip_calls_take_the_tested_versions(layout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """install.py's own pip calls (its unpinned dependencies: utils3d pulled moderngl 5.13.0 / glcontext 3.1.0 where
-    the tested venv has 5.12.0 / 3.0.0) take the constraints file - SPELLCAST_PIP_CONSTRAINT, which install.py adds
-    as -c (its pip runs --isolated, deaf to PIP_CONSTRAINT) - where the tested versions served install.py's general
-    packages; not where those fell back to Pixal3D's own pins."""
-    monkeypatch.setattr(paths, "INSTALL_TMP", layout / "tmp")
+def test_pixal3ds_pip_calls_take_its_lock_and_no_fallback(layout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every pip call into Pixal3D's venv takes its lock, install.py's own too - SPELLCAST_PIP_CONSTRAINT, which
+    install.py adds as -c (its pip runs --isolated, deaf to PIP_CONSTRAINT): its unpinned dependencies (utils3d pulled
+    moderngl 5.13.0 / glcontext 3.1.0 where the tested venv has 5.12.0 / 3.0.0) stay at the tested versions. A pin of
+    install.py's that the lock does not hold stops the install before any package moves."""
     monkeypatch.setattr(components.Pixal3D, "missing_files", lambda self: [])
     for name in ("_make_copies", "_link_user_hf_cache", "_calibrate", "_verify", "_hi3d_packages"):
         monkeypatch.setattr(components.Pixal3D, name, lambda self, *args, **kwargs: None)
     monkeypatch.setattr(components, "share_torch_files", lambda ctx, venv_id: None)
-    monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.10.1"), ()))
-
-    def install_py_env() -> dict[str, str]:
-        ctx = _RecordingCtx()
+    monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.10.1", "gradio==6.14.0"), ()))
+    ctx = _RecordingCtx()
+    components.Pixal3D().install(ctx)
+    lock = str(venv_locks.lock_file("pixal3d"))
+    pips = [cmd for cmd in ctx.commands if cmd[1:4] == ["-m", "pip", "install"]]
+    locked = venv_locks.pip_options("pixal3d")
+    assert locked == ["-c", lock, "--build-constraint", str(venv_locks.BUILD_LOCK), "--no-warn-conflicts"]
+    assert pips and all(cmd[-len(locked):] == locked for cmd in pips)
+    env = next(env for cmd, env in zip(ctx.commands, ctx.envs) if cmd[-2:] == ["install.py", "--no-pillow-simd"])
+    assert env["SPELLCAST_PIP_CONSTRAINT"] == lock
+    assert env["SPELLCAST_PIP_BUILD_CONSTRAINT"] == str(venv_locks.BUILD_LOCK)
+    assert {"moderngl": "5.12.0", "glcontext": "3.0.0"}.items() <= venv_locks.read_lock(Path(lock)).items()
+    monkeypatch.setattr(components, "_pixal3d_pip_pins", lambda: (("scipy", "trimesh==4.11.0"), ()))
+    ctx = _RecordingCtx()
+    with pytest.raises(InstallError, match=r"trimesh==4\.11\.0 \(the lock: 4\.10\.1\)"):
         components.Pixal3D().install(ctx)
-        return next(env for cmd, env in zip(ctx.commands, ctx.envs) if cmd[-2:] == ["install.py", "--no-pillow-simd"])
-
-    written = Path(install_py_env()["SPELLCAST_PIP_CONSTRAINT"]).read_text(encoding="utf-8").splitlines()
-    assert "moderngl==5.12.0" in written and "glcontext==3.0.0" in written
-    assert not [line for line in written if line.startswith("trimesh")]               # install.py's own pin wins
-    # the tested versions did not fit (Pixal3D's pins alone served): install.py goes without them too
-    monkeypatch.setattr(components.Pixal3D, "_pip_tested_versions", lambda self, ctx, general: None)
-    assert "SPELLCAST_PIP_CONSTRAINT" not in install_py_env()
+    assert not [cmd for cmd in ctx.commands if cmd[1:4] == ["-m", "pip", "install"] and "scipy" in cmd]
 
 
 # ---- runner / main ---------------------------------------------------------------------------------
@@ -568,7 +558,7 @@ def test_pixal3d_copies_its_flow_models_after_the_download_and_never_fails_for_t
 
     # where: after the models are downloaded (also by a repair), before the installation is checked
     order: list[str] = []
-    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache", "_pip_tested_versions",
+    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache",
                  "_verify"):
         monkeypatch.setattr(components.Pixal3D, name,
                             lambda self, *args, _name=name, **kwargs: order.append(_name))
@@ -1244,7 +1234,7 @@ def test_pixal3d_calibrates_last_and_a_failed_calibration_is_only_a_warning(
     assert components.PIXAL3D_CALIBRATION_FAILED in capsys.readouterr().out
 
     order: list[str] = []
-    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache", "_pip_tested_versions",
+    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache",
                  "_verify", "_calibrate"):
         monkeypatch.setattr(components.Pixal3D, name,
                             lambda self, *args, _name=name, **kwargs: order.append(_name))

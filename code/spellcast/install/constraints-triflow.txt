@@ -1,0 +1,162 @@
+# The lock of TriFlow's venv (code/venvs/triflow): the exact version of every package it may hold.
+# Read from the developers' venv (requirements-triflow*.txt, the installer's PyTorch and wheels).
+# Every pip install into the venv takes this file as constraints (-c); after an install the venv must hold these
+# versions and nothing else that one of these packages requires (install/venv_locks.py).
+# Not here: torch, torchvision and torchaudio (install/components.py TorchBuild pins them, per system and card), and
+# on Linux NVIDIA's CUDA packages and triton, which that PyTorch pins exactly itself.
+# A line marked sys_platform is that system's alone, and says from what. Linux's lines are checked against a fresh
+# install made by the installer on Linux.
+accelerate==1.14.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+antlr4-python3-runtime==4.9.3
+anyio==4.15.1
+asttokens==3.0.2
+attrs==26.1.0
+blinker==1.9.0
+ccimport==0.4.4
+certifi==2026.7.22
+charset-normalizer==3.5.1
+click==8.5.0
+cloudpickle==3.1.2
+colorama==0.4.6
+coloredlogs==15.0.1
+comm==0.2.3
+ConfigArgParse==1.7.5
+contourpy==1.3.3
+cumm-cu126==0.7.11
+cycler==0.12.1
+dash==3.2.0
+easydict==1.13
+einops==0.8.2
+executing==2.2.1
+fastapi==0.141.1
+fastjsonschema==2.22.2
+filelock==3.32.3
+fire==0.7.1
+flash-attn==2.8.3+cu128torch2.8 ; sys_platform == "win32"
+# (Linux: the version its wheel in linux-wheels.json declares; the file name's local label is not part of it)
+flash-attn==2.8.3 ; sys_platform == "linux"
+Flask==3.1.3
+flatbuffers==25.12.19
+fonttools==4.66.0
+freetype-py==2.5.1
+fsspec==2026.7.0
+glcontext==3.0.0
+h11==0.16.0
+huggingface_hub==0.36.2
+humanfriendly==10.0
+hydra-core==1.3.2
+idna==3.20
+ImageIO==2.37.4
+importlib_metadata==9.0.1
+ipython==9.17.1
+ipython_pygments_lexers==1.1.1
+ipywidgets==8.1.8
+itsdangerous==2.2.0
+jedi==0.20.0
+Jinja2==3.1.6
+joblib==1.6.0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+jupyter_core==5.9.1
+jupyterlab_widgets==3.0.17
+kiwisolver==1.5.1
+lark==1.3.1
+lazy-loader==0.6
+llvmlite==0.49.0
+MarkupSafe==3.0.3
+matplotlib==3.10.9
+matplotlib-inline==0.2.2
+meshiki==0.0.7
+meshlib==3.1.1.211
+moderngl==5.12.0
+mpmath==1.3.0
+narwhals==2.26.0
+nbformat==5.10.4
+nest-asyncio==1.6.0
+networkx==3.6.1
+ninja==1.13.2
+numba==0.67.0
+numpy==2.2.6
+omegaconf==2.3.0
+onnxruntime==1.23.2
+open3d==0.19.0
+opencv-python-headless==4.12.0.88
+packaging==26.3
+pandas==2.3.3
+parso==0.8.7
+pccm==0.4.16
+pillow==12.3.0
+pip==26.2.1
+platformdirs==4.11.14
+plotly==6.3.1
+plyfile==1.1.3
+pooch==1.9.0
+portalocker==4.4.0
+prompt_toolkit==3.0.53
+protobuf==7.36.2
+psutil==7.2.2
+pure_eval==0.2.4
+pybind11==3.1.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+pyfqmr-triflow==0.5.0+triflow
+pyglet==1.5.31
+Pygments==2.21.0
+PyMatting==1.1.16
+PyMCubes==0.1.6
+PyOpenGL==3.1.0
+pyparsing==3.3.3
+pyreadline3==3.5.6 ; sys_platform == "win32"
+pyrender==0.1.45
+python-dateutil==2.9.0.post0
+pytz==2026.4
+PyYAML==6.0.3
+referencing==0.37.0
+regex==2026.9.10
+rembg==2.0.65
+requests==2.34.2
+retrying==1.4.2
+rootpath==0.1.1
+rpds-py==2026.6.3
+safetensors==0.7.0
+scikit-image==0.25.2
+scikit-learn==1.7.2
+scipy==1.15.3
+setuptools==65.5.0 ; sys_platform == "win32"
+# (Linux, derived: the setuptools CPython 3.11.18 bundles - ensurepip - in a new venv)
+setuptools==79.0.1 ; sys_platform == "linux"
+six==1.17.0
+spconv-cu126==2.3.8
+stack-data==0.6.3
+starlette==1.7.0
+sympy==1.14.0
+termcolor==3.3.0
+threadpoolctl==3.7.0
+tifffile==2026.3.3
+tokenizers==0.22.2
+torchsparse==2.1.0+cu128torch2.8
+tqdm==4.67.3
+traitlets==5.16.1
+transformers==4.57.3
+trimesh==4.11.2
+triton-windows==3.4.0.post21 ; sys_platform == "win32"
+typing_extensions==4.16.0
+typing-inspection==0.4.4
+tzdata==2026.4
+urllib3==2.8.0
+utils3d==0.0.2
+uvicorn==0.53.0
+wcwidth==0.9.1
+Werkzeug==3.1.8
+widgetsnbextension==4.0.16
+zipp==4.1.0
+# (Linux, derived: huggingface_hub's dependency there; the version Pixal3D's venv has, components.HF_XET)
+hf-xet==1.6.0 ; sys_platform == "linux"
+# (Linux, derived: ipython's dependency there and pexpect's; their newest releases)
+pexpect==4.9.0 ; sys_platform == "linux"
+ptyprocess==0.7.0 ; sys_platform == "linux"
+# (Linux: open3d's dependencies there)
+addict==2.4.0 ; sys_platform == "linux"
+pyquaternion==0.9.9 ; sys_platform == "linux"

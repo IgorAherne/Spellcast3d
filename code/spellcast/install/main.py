@@ -494,6 +494,7 @@ def _install_one(ctx: Ctx, c: Component, report: preflight.Report, args: argpars
             ctx.step("Preparing its Python environment", until=0.0)
             venvs.ensure(ctx, c.id, c.title, fresh=c.id in args.reinstall)
             c.install(ctx)
+            c.check_packages(ctx)
     except InstallError as e:
         out.line(f"{'Would fail' if ctx.dry_run else 'FAILED'}: {e.reason}")
         return _record(ctx, c, state.FAILED, e.reason)
