@@ -1058,8 +1058,8 @@ def test_the_commit_words_say_how_much_spellcast3d_can_use(monkeypatch: pytest.M
     monkeypatch.setattr(ram, "commit_free_mb", lambda: free[0], raising=False)
     monkeypatch.setattr(ram, "committed_mb", lambda pid=None: 3_000 if pid == os.getpid() else 0, raising=False)
     words = COMMIT_SHORT_WORDS()
-    assert words == jobs_mod.COMMIT_SHORT.format(have=12_000 / 1024, need=16) and "11.7 GB" in words
-    free[0] = 12_288 + jobs_mod.COMMIT_SPARE_MB - 3_000
+    assert words == jobs_mod.COMMIT_SHORT.format(have=12_000 / 1024, need=18) and "11.7 GB" in words
+    free[0] = 12_288 + 6_144 - 3_000
     assert COMMIT_SHORT_WORDS() is None, "the hub's own commit counts as what Spellcast3D can use"
     free[0] = None
     assert COMMIT_SHORT_WORDS() is None, "no commit limit: nothing to say"

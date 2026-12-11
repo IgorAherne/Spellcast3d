@@ -115,7 +115,7 @@ def card_shared_words() -> str | None:
 # A GPU job's warning when Windows can let Spellcast3D commit less than its card's size and COMMIT_SPARE_MB (the image
 # engine's own share and margin, spellcast/ram.py): the engine then holds less of the card than it has (slower), and
 # a tool that cannot plan for it may fail to allocate.
-COMMIT_SPARE_MB = 4096
+COMMIT_SPARE_MB = 6144
 COMMIT_SHORT = ("Windows can let Spellcast3D use only {have:.1f} GB of memory (its RAM and page file together, beyond "
                 "what other programs hold), less than the {need:.0f} GB the graphics card's work needs, so this may "
                 "run slower or fail. A page file that Windows manages, or a larger one, gives it room (System > "

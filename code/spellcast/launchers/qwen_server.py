@@ -772,11 +772,12 @@ def budget_mb(free_mb: int, max_vram: str | None, margin_mb: int) -> int:
 # not, page-locking goes first (the text encoder's weights, then the diffusion weights': their copy to the card then
 # takes ~1 s more per new description and per picture, see PIN_ENV), then the budget comes down. Decided at the start
 # (page-locking cannot change later: the engine reads it once) and looked at again before each request, with the card.
-# MEASURED (RTX 3060, the engine of release 1.1.2, a fresh engine for a 1024x1024 picture with one 1024x1024 example
-# picture, both weight sets page-locked): its commit peaked at 21,707 MB - 9,184 MB page-locked, its 10,224 MB budget
-# and 2,299 MB of its own (Python, the CUDA context and libraries, the request's pictures). Held to 0.5 GB less, it
-# failed to allocate twice per picture and drew without its prefix cache (52 s instead of 31-35 s).
-ENGINE_COMMIT_MB = 2_304
+# MEASURED (RTX 3060, the engine of release 1.1.2 at its 10,224 MB budget): its commit peaked at 21,707 MB for a
+# 1024x1024 picture with one example picture, both weight sets page-locked (9,184 MB), so 2,299 MB of its own (Python,
+# the CUDA context and libraries, the request's pictures); and at 18,545 MB for an Omni-Texture job (2048 x 2048
+# sheets, the albedo add-on), the diffusion weights page-locked (4,005 MB), so 4,316 MB of its own. Held to 0.5-1.5 GB
+# less, it failed to allocate and drew without its prefix cache, or aborted at the decode.
+ENGINE_COMMIT_MB = 4_608
 COMMIT_MARGIN_MB = 1_024
 # Page-locking gives way in this order (PIN_ENV's values).
 PIN_LADDER = (PIN_TEXT_PARAMS, PIN_PARAMS, None)

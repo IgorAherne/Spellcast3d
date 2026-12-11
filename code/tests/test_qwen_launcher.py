@@ -232,8 +232,8 @@ def test_the_budget_also_fits_what_windows_can_still_commit(monkeypatch: pytest.
     assert made == [], "plenty to commit"
     commit[0] = 4_000
     engine.fit_card()
-    # 12,000 committed + 4,000 still free - 4,005 page-locked - 2,304 of the engine's own - 1,024 to spare
-    assert engine.placement["budget_mb"] == 8_667 and made[0] == "freed"
+    # 12,000 committed + 4,000 still free - 4,005 page-locked - 4,608 of the engine's own - 1,024 to spare
+    assert engine.placement["budget_mb"] == 6_363 and made[0] == "freed"
     assert "Windows has little memory left to commit" in capsys.readouterr().out
     commit[0] = None                    # Linux: no such limit, the card alone
     engine.fit_card()
@@ -1225,7 +1225,7 @@ def _start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, commit_mb: int | Non
     (None, "diffusion,text_encoder", 9_976),        # Linux: no commit limit, the card alone decides
     (40_000, "diffusion,text_encoder", 9_976),      # a page file Windows manages: plenty
     (20_000, "diffusion", 9_976),                   # the text encoder's weights give way first ...
-    (13_000, None, 9_732),                          # ... then the diffusion weights', then the budget
+    (13_000, None, 7_428),                          # ... then the diffusion weights', then the budget
 ])
 def test_the_start_fits_what_windows_can_still_commit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                                                       commit_mb: int | None, pinned: str | None, budget: int) -> None:
@@ -1245,10 +1245,10 @@ def test_the_start_fits_what_windows_can_still_commit(monkeypatch: pytest.Monkey
 def test_page_locking_the_user_set_stays_and_the_budget_gives_way(monkeypatch: pytest.MonkeyPatch,
                                                                    tmp_path: Path) -> None:
     """SD_PIN_PARAMS set outside is never changed: where it and the card's budget do not fit what Windows can still
-    commit, the budget alone comes down - 20,000 MB free + 60 committed - 10,020 page-locked - 2,304 of the engine's
+    commit, the budget alone comes down - 20,000 MB free + 60 committed - 10,020 page-locked - 4,608 of the engine's
     own - 1,024 to spare."""
     placement, at_load, _ = _start(monkeypatch, tmp_path, 20_000, preset="diffusion,text_encoder")
-    assert at_load == "diffusion,text_encoder" and placement["budget_mb"] == 6_712
+    assert at_load == "diffusion,text_encoder" and placement["budget_mb"] == 4_408
 
 
 # ---- the checks of a request -------------------------------------------------------------------------------------
