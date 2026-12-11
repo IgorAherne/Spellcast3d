@@ -1158,8 +1158,8 @@ class _Started(Exception):
     """main() got as far as making the engine: its placement and the page-locking as the DLL was loaded with them."""
 
 
-def _start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, commit_mb: int | None,
-           room: int = 11_000) -> tuple[dict[str, Any], str | None, str]:
+def _start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, commit_mb: int | None, room: int = 11_000,
+           preset: str | None = None) -> tuple[dict[str, Any], str | None, str]:
     """main() on an RTX 3060 whose card has `room` MB free for it, a PC with 32 GB of RAM (20 GB free) that can
     still commit `commit_mb` MB (None: no such limit), the shipped model files (their sizes) - up to the engine's
     making -> (its placement, SD_PIN_PARAMS as the DLL was loaded, what it printed)."""
@@ -1172,6 +1172,8 @@ def _start(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, commit_mb: int | Non
     monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items()
                                         if k not in (server.PIN_ENV, server.KEEP_ENV, server.PASS_ENV,
                                                      server.MATMUL_ENV, server.LORA_TYPE_ENV)})
+    if preset is not None:
+        os.environ[server.PIN_ENV] = preset
     monkeypatch.setattr(sys, "argv", ["qwen_server.py", "--sdcpp", str(tmp_path), "--models", str(tmp_path),
                                       "--port", "1"])
     monkeypatch.setattr(server, "file_mb", lambda path: sizes.get(path.name, 0), raising=False)
@@ -1238,6 +1240,15 @@ def test_the_start_fits_what_windows_can_still_commit(monkeypatch: pytest.Monkey
     if commit_mb is not None and commit_mb < 40_000:
         assert "Windows cannot commit that much more" in printed
     assert ("cut from 9,976 MB" in printed) == (budget < 9_976)
+
+
+def test_page_locking_the_user_set_stays_and_the_budget_gives_way(monkeypatch: pytest.MonkeyPatch,
+                                                                   tmp_path: Path) -> None:
+    """SD_PIN_PARAMS set outside is never changed: where it and the card's budget do not fit what Windows can still
+    commit, the budget alone comes down - 20,000 MB free + 60 committed - 10,020 page-locked - 2,304 of the engine's
+    own - 1,024 to spare."""
+    placement, at_load, _ = _start(monkeypatch, tmp_path, 20_000, preset="diffusion,text_encoder")
+    assert at_load == "diffusion,text_encoder" and placement["budget_mb"] == 6_712
 
 
 # ---- the checks of a request -------------------------------------------------------------------------------------

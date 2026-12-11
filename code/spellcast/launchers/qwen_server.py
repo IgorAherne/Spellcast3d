@@ -797,11 +797,11 @@ def commit_cap(commit_mb: int | None, own_mb: int | None, locked: int) -> int | 
 
 
 def commit_plan(commit_mb: int | None, own_mb: int | None, budget: int, pins: str | None,
-                sizes: Mapping[str, int]) -> tuple[str | None, int]:
+                sizes: Mapping[str, int], unpin: bool = True) -> tuple[str | None, int]:
     """The page-locked weights and the budget that fit what this process may commit (commit_cap; see ENGINE_COMMIT_MB):
-    page-locking gives way first (PIN_LADDER; a value set outside the ladder, the user's own, never changes), then the
-    budget comes down, to LEAST_BUDGET_MB at the least."""
-    ladder = PIN_LADDER[PIN_LADDER.index(pins):] if pins in PIN_LADDER else (pins,)
+    page-locking gives way first (PIN_LADDER), then the budget comes down, to LEAST_BUDGET_MB at the least. unpin
+    False: the page-locking stays as it is (the DLL is loaded with it, or the user set it); only the budget gives."""
+    ladder = PIN_LADDER[PIN_LADDER.index(pins):] if unpin and pins in PIN_LADDER else (pins,)
     for kept in ladder:
         cap = commit_cap(commit_mb, own_mb, locked_mb(kept, sizes))
         if cap is None or budget <= cap:
@@ -3654,7 +3654,7 @@ def main() -> int:
     card_budget = placement["budget_mb"]
     pinned = os.environ.get(PIN_ENV) or None
     if placement["name"] == "offload":      # the budget beside what the engine page-locks now (commit_plan)
-        _, budget = commit_plan(plan["commit_mb"], plan["own_mb"], card_budget, pinned, plan["sizes"])
+        _, budget = commit_plan(plan["commit_mb"], plan["own_mb"], card_budget, pinned, plan["sizes"], unpin=False)
         placement.update(budget_mb=budget, max_vram=gib(budget))
     placement["locked_mb"] = locked_mb(pinned, plan["sizes"])
     placement["eager_load"] = args.eager_load == "on"
