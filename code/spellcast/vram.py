@@ -17,8 +17,8 @@ from dataclasses import dataclass
 
 MIB = 2 ** 20
 # Kept free beside what a tool plans for: about half for what the image engine holds beyond its budget (its CUDA
-# context and libraries: up to ~450 MB measured on an RTX 3060), about half for what the desktop and a browser grow by
-# while a picture is made (a browser's share moved by ~0.9 GB within minutes on the same PC).
+# context and libraries, some hundreds of MB), about half for what the desktop and a browser grow by while a picture
+# is made (a browser's share can move by most of a GB within minutes).
 MARGIN_MB = 1024
 # Other programs holding more than this when a GPU job starts: the artist is told the job may run slower. A Windows
 # desktop on a 4K screen with a browser open holds 1.0-2.4 GB of the card by itself.

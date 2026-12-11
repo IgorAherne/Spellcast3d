@@ -3741,4 +3741,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import _stacks          # launchers/: the hub may ask for its threads' stacks (spellcast/toolwatch.py)
+    _stacks.answer_requests()
     sys.exit(main())
