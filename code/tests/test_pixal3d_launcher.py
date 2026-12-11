@@ -889,6 +889,9 @@ class Staged:
         payload: Any = None
         geometry: str = "pixal3d"
         refine_passes: tuple[int, ...] = ()
+        refine_from_back: bool = False
+        refine_keep_unseen: bool = False
+        refine_stages: tuple[int, ...] = ()
 
     @dataclasses.dataclass
     class Prepared:
@@ -968,7 +971,8 @@ class FakeEngine:
 
     script[prop id] makes a prop special: {"fail": (part, kind, detail)} fails it there, {"raise": (part,
     exception)} lets the exception escape run(), {"spill": (part, ...)} lifts the memory limit for those parts,
-    {"draws": [...]} are the sparse structures its draws give. at[(part, prop id)] is called when that prop
+    {"draws": [...]} are the sparse structures its draws give, {"notes": {...}} what the engine's parts noted of the
+    prop for finish (a refiner's "keep_unseen", "direct3d"). at[(part, prop id)] is called when that prop
     begins that part (a test waits there, or cancels); watch() after every event. checkpoints: the props a
     stopped process had sampled, which a resumed run only finishes."""
 
@@ -1073,7 +1077,7 @@ class FakeEngine:
         for step in (1, 2, 3):      # shape decode, texture decode, holes
             tell("step", part, prop.id, step, 3)
         mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {}, False)
-        outcome = self.hooks.finish(prop, mesh, notes)
+        outcome = self.hooks.finish(prop, mesh, {**notes, **plan.get("notes", {})})
         if isinstance(outcome, Staged.FinishSteps):     # the engine's runner: every step, then the result
             for _kind, fn in outcome.steps:
                 fn(outcome.state)
@@ -3197,3 +3201,22 @@ def test_a_refinement_that_could_not_keep_its_unseen_side_says_so_and_that_it_re
     assert broken["unseen"] == "redraw" and broken["warning"] == "What the picture does not show could not be kept " \
         "this time, so it was redrawn."
     assert made(None)["warning"] is None
+
+
+def test_a_batch_hands_the_hub_what_a_refinement_did_beside_its_warning(rig: Rig) -> None:
+    """The batch's record of a refined prop carries the facts finish's result adds for the hub - the unseen side
+    redrawn, the stages Direct3D-V3 ran - with the warning that says so: the hub records the pass by them."""
+    model = rig.root / "P" / "props" / "p_a" / "mesh" / "mesh.glb"
+    item = rig.prop("p_a", resolution=1536, geometry="direct3d", refine_stages=[1536], refine_keep_unseen=True,
+                    refine_from=str(model))
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"glTF")
+    retreat = {"from": 1536, "to": 1024, "by": "card", "why": "Direct3D-V3's 1536 level did not fit."}
+    rig.engine.script = {"p_a": {"notes": {
+        "keep_unseen": {"kept": False, "by": "error", "error": "RuntimeError: open", "seconds": 12.7},
+        "direct3d": {"stages": [1024], "asked": [1536], "retreat": retreat}}}}
+    assert rig.post([item]).status_code == 202
+    result = rig.ended()["items"]["p_a"]["result"]
+    assert result["warning"] == ("Refined at the 1024 grid: Direct3D-V3's 1536 level did not fit. What the picture "
+                                 "does not show could not be kept this time, so it was redrawn.")
+    assert result["unseen"] == "redraw" and result["refine_stages"] == [1024]

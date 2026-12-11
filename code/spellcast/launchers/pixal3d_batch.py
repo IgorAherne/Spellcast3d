@@ -613,7 +613,12 @@ class Batch:
             "resolution": result.get("resolution") or item.resolution,
             "slow": list(result.get("slow") or item.slow), "resumed": bool(result.get("resumed") or item.resumed),
             # (said only of a model made without its texture: pixal3d_glb's result)
-            **({"textured": False} if result.get("textured") is False else {})}
+            **({"textured": False} if result.get("textured") is False else {}),
+            # (said only of a refinement, for the hub's record of its pass: BatchHooks.finish's result - the unseen
+            # side redrawn where it could not be kept, the stages Direct3D-V3 ran)
+            **({"unseen": "redraw"} if result.get("unseen") == "redraw" else {}),
+            **({"refine_stages": list(result["refine_stages"])} if isinstance(result.get("refine_stages"), list)
+               else {})}
         self.finished = {"id": item.id, "result": dict(item.result)}
         if self.current == item.id:
             self.current = None
