@@ -35,6 +35,13 @@ def test_a_process_may_plan_for_what_the_card_has_free_and_what_it_holds_less_th
     assert vram.room_mb() is None
 
 
+def test_an_own_figure_beyond_what_the_card_uses_does_not_inflate_the_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows' per-process counter read 67,270 MiB for one process on a card where NVML counted 796 MiB used: what a
+    process holds is never more than the card's whole use, so its room is never more than the card's size."""
+    _card(monkeypatch, free=11_491, used=796, held={os.getpid(): 67_270})
+    assert vram.room_mb(margin_mb=0) == 11_491 + 796 == 12_287
+
+
 def test_other_programs_hold_what_the_card_uses_beyond_ours(monkeypatch: pytest.MonkeyPatch) -> None:
     asked = _card(monkeypatch, free=7_000, used=5_288, held={11: 2_000, 12: 300, 99: 9_999})
     assert vram.others_mb([11, 12], "GPU-1") == (5_288 - 2_300, 12_288) and asked == ["GPU-1"]

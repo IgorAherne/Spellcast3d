@@ -1025,6 +1025,44 @@ def test_a_job_that_runs_prop_by_prop_says_where_each_prop_is() -> None:
 
 
 CARD_SHARED_WORDS = jobs_mod.card_shared_words      # (tests put their own in its place: conftest)
+COMMIT_SHORT_WORDS = getattr(jobs_mod, "commit_short_words", None)       # (the same)
+
+
+def test_a_gpu_job_on_a_pc_short_of_commit_says_so_for_each_prop(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows having little memory left to commit as a GPU job starts (a small fixed page file): every prop of the
+    job carries that, beside the shared card's words; a tool without the card says nothing of it."""
+    store, ids = _project_with_props(tmp_path, 1)
+    monkeypatch.setattr(jobs_mod, "card_shared_words", lambda: "The card is shared.")
+    monkeypatch.setattr(jobs_mod, "commit_short_words", lambda: "Windows is short.", raising=False)
+
+    async def run(uses_gpu: bool) -> dict[str, Any]:
+        forge = FakeAdapter("forge", "images", uses_gpu, tmp_path)
+        async with manager(tmp_path, {"forge": forge}) as pm:
+            queue = JobQueue(pm, store, pm.settings, {"forge": forge}, pm.client)
+            queue.start()
+            return await _wait_job(queue, (await queue.submit("images", "Demo", ids))["id"])
+
+    assert asyncio.run(run(True))["warnings"] == {ids[0]: "The card is shared. Windows is short."}
+    assert asyncio.run(run(False))["warnings"] == {}
+
+
+def test_the_commit_words_say_how_much_spellcast3d_can_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Said when what Windows can still commit, with what the hub and its tools hold already, is under the tools'
+    card's size and jobs.COMMIT_SPARE_MB; never on Linux (no such limit) or where the card cannot be read."""
+    from spellcast import gpu, ram, vram
+
+    free = [9_000]
+    monkeypatch.setattr(gpu, "nvml_card", lambda: "GPU-1234")
+    monkeypatch.setattr(vram, "card", lambda which=None: vram.CardMemory(12_288, 1_000, 11_288))
+    monkeypatch.setattr(ram, "commit_free_mb", lambda: free[0], raising=False)
+    monkeypatch.setattr(ram, "committed_mb", lambda pid=None: 3_000 if pid == os.getpid() else 0, raising=False)
+    words = COMMIT_SHORT_WORDS()
+    assert words == jobs_mod.COMMIT_SHORT.format(have=12_000 / 1024, need=18) and "11.7 GB" in words
+    free[0] = 12_288 + 6_144 - 3_000
+    assert COMMIT_SHORT_WORDS() is None, "the hub's own commit counts as what Spellcast3D can use"
+    free[0] = None
+    assert COMMIT_SHORT_WORDS() is None, "no commit limit: nothing to say"
 
 
 def test_a_gpu_job_on_a_card_other_programs_fill_says_so_for_each_prop(tmp_path: Path,

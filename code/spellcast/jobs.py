@@ -57,7 +57,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 import httpx
 
-from . import gpu, paths, toolwatch, vram
+from . import gpu, paths, ram, toolwatch, vram
 from .adapters import base
 from .adapters.base import (AfterContext, BatchContext, BatchItem, StageContext, StageError, ToolAdapter,
                             ToolNeedsRestart)
@@ -132,6 +132,29 @@ def card_shared_words() -> str | None:
     if found is None or found[0] <= vram.SHARED_WARN_MB:
         return None
     return SHARED_CARD.format(others=found[0] / 1024, total=found[1] / 1024)
+
+
+# A GPU job's warning when Windows can let Spellcast3D commit less than its card's size and COMMIT_SPARE_MB (the image
+# engine's own share and margin, spellcast/ram.py): the engine then holds less of the card than it has (slower), and
+# a tool that cannot plan for it may fail to allocate.
+COMMIT_SPARE_MB = 6144
+COMMIT_SHORT = ("Windows can let Spellcast3D use only {have:.1f} GB of memory (its RAM and page file together, beyond "
+                "what other programs hold), less than the {need:.0f} GB the graphics card's work needs, so this may "
+                "run slower or fail. A page file that Windows manages, or a larger one, gives it room (System > "
+                "About > Advanced system settings > Performance > Virtual memory).")
+
+
+def commit_short_words() -> str | None:
+    """COMMIT_SHORT as Windows' commit is now (what it can still commit, and what Spellcast3D's processes hold
+    already), or None: enough, or it cannot be told (Linux has no such limit)."""
+    which = gpu.nvml_card()
+    memory = vram.card(which) if which is not None else None
+    free = ram.commit_free_mb() if memory is not None else None
+    if free is None:
+        return None
+    have = free + sum(ram.committed_mb(pid) or 0 for pid in (os.getpid(), *descendants(os.getpid())))
+    need = memory.total_mb + COMMIT_SPARE_MB
+    return COMMIT_SHORT.format(have=have / 1024, need=need / 1024) if have < need else None
 
 JOB_HISTORY = 50
 IDLE_POLL = 1.0     # seconds between looks at the queued jobs while some wait for an installation
@@ -590,9 +613,9 @@ class JobQueue:
             return
         batch = job.stage in adapter.batch_stages
         if adapter.uses_gpu:        # (read while the job still starts: once it runs, its props are at work)
-            shared = await asyncio.to_thread(card_shared_words)
-            for prop_id in job.prop_ids if shared else ():
-                job.warn(prop_id, shared)
+            for words in (await asyncio.to_thread(card_shared_words), await asyncio.to_thread(commit_short_words)):
+                for prop_id in job.prop_ids if words else ():
+                    job.warn(prop_id, words)
         job.status = RUNNING
         after = False
         over = None if batch else await self._ahead(job, adapter)
