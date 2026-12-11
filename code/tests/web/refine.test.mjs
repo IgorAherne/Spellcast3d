@@ -686,7 +686,7 @@ test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each 
   assert.equal(seg('Way').parentNode.parentNode.hidden, false);
   assert.equal(choice('Way', 'Faithful').classList.contains('on'), true, 'Faithful at first');
   assert.match(v.host.textContent, /Direct3D-V3 refines the shape by these pictures:/);
-  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).map((chip) => chip.textContent).join(), 'Powered by Direct3D-V3');
+  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).length, 0, 'no credit chip for Direct3D-V3');
   // its download on the way: a refinement waits
   v.go.click();
   await settle();

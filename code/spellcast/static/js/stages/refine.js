@@ -35,7 +35,7 @@ import {
   jobState, modelHeld, stageJob, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
-import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing, poweredByDirect3d } from './direct3d.js';
+import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
   REFINE_SIDES, frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy,
@@ -400,8 +400,8 @@ function buildProp(prop) {
   });
   const textureField = rowField('Texture from', textureFrom, SIDES.paler);
   const [, paler] = textureField.children;
-  // The project's refiner, Direct3D-V3's way and the unseen side, with the credit of the refiner picked and what its
-  // download needs.
+  // The project's refiner, Direct3D-V3's way and the unseen side, with Hi3D's credit while it is picked (its licence
+  // asks for it) and what the refiner's download needs.
   const refiner = segmented(REFINER_CHOICES, refinerOf(), (v) => attempt(() => pickRefine({ refiner: v })));
   refiner.setAttribute('aria-label', 'Refiner');
   const way = segmented(WAYS, 'faithful', (v) => attempt(() => pickRefine({ way: v })));
@@ -411,12 +411,11 @@ function buildProp(prop) {
   const unseen = segmented(UNSEEN_CHOICES, unseenOf(), (v) => attempt(() => setRefine({ unseen: v })));
   unseen.setAttribute('aria-label', 'Unseen side');
   const hi3dCredit = poweredByHi3d();
-  const direct3dCredit = poweredByDirect3d();
   const download = hi3dDownloadNote(() => render(),
     () => (refinerOf() === 'direct3d' ? downloadMissing(boldOf()) : downloadHi3d()));
   const general = h('div', { class: 'ot-general' }, h('div', { class: 'ot-general-title' }, GENERAL),
     h('div', { class: 'hint' }, GENERAL_HINT), rowField('Refiner', refiner), wayField, rowField('Unseen side', unseen),
-    hi3dCredit, direct3dCredit, download);
+    hi3dCredit, download);
   const el = h('div', { class: 'sv sv-refine' }, h('div', { class: 'sv-media' }, pane.el),
     h('div', { class: 'sv-side' },
       h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, bare, facts, general),
@@ -456,7 +455,6 @@ function buildProp(prop) {
       boldHint.hidden = !boldOf();
       unseen.set(unseenOf());
       hi3dCredit.hidden = by !== 'hi3d';
-      direct3dCredit.hidden = by !== 'direct3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));
       one.hidden = unsupported();
