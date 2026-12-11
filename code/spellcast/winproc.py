@@ -19,6 +19,7 @@ STILL_ACTIVE = 259                  # GetExitCodeProcess's "no exit status yet"
 QUERY_LIMITED_INFORMATION = 0x1000
 _QUERY_INFORMATION, _VM_READ = 0x0400, 0x0010
 _THREAD_QUERY_LIMITED_INFORMATION = 0x0800
+_EVENT_MODIFY_STATE = 0x0002
 # What a dump keeps (MINIDUMP_TYPE): every thread's stack and registers with the list of loaded modules
 # (MiniDumpNormal), and each thread's processor time (MiniDumpWithThreadInfo): a few MB, whatever the process holds.
 _DUMP_STACKS = 0x00000000 | 0x00001000
@@ -64,7 +65,9 @@ if WINDOWS:
              wintypes.BOOL),
             ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
             ("GetConsoleProcessList", [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD], wintypes.DWORD),
-            ("SetErrorMode", [wintypes.UINT], wintypes.UINT)):
+            ("SetErrorMode", [wintypes.UINT], wintypes.UINT),
+            ("OpenEventW", [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR], wintypes.HANDLE),
+            ("SetEvent", [wintypes.HANDLE], wintypes.BOOL)):
         _function = getattr(k32, _name)
         _function.argtypes, _function.restype = _args, _result
     ntdll = ctypes.WinDLL("ntdll")
@@ -128,6 +131,20 @@ def thread_process(tid: int) -> int | None:
         return k32.GetProcessIdOfThread(handle) or None
     finally:
         k32.CloseHandle(handle)
+
+
+def ask_for_stacks(pid: int) -> bool:
+    """Ask a tool's interpreter to print the stacks of its Python threads into its console (launchers/_stacks.py)
+    -> whether it could be asked: it answers that way, and still runs."""
+    if not WINDOWS:
+        return False
+    event = k32.OpenEventW(_EVENT_MODIFY_STATE, False, f"Local\\spellcast-stacks-{pid}")
+    if not event:
+        return False
+    try:
+        return bool(k32.SetEvent(event))
+    finally:
+        k32.CloseHandle(event)
 
 
 _dbghelp_lock = threading.Lock()        # (dbghelp's functions are not safe to call from two threads at once)

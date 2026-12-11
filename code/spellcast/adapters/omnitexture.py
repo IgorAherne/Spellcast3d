@@ -367,6 +367,7 @@ class Worker:
         self._lines.clear()                              # (its words for an end are this command's)
         self._fatal = None
         quoted = True                                    # an end is said in its own words (not after a timeout)
+        card_idle_noted = False
         next_look = began + toolwatch.SAMPLE_INTERVAL
         try:
             self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
@@ -399,9 +400,13 @@ class Worker:
                 pid = self.proc.pid
                 silent = self.clock.look(True, toolwatch.signs([pid, *procman.descendants(pid)]), now)
                 toolwatch.trace(self.script, silent, self.clock)
+                idle, cpu = self.clock.card_idle(now)
+                if idle >= toolwatch.SILENCE_LIMIT and silent < toolwatch.SILENCE_LIMIT and not card_idle_noted:
+                    card_idle_noted = True          # (procman._look: the same for the tools)
+                    self._evidence(f"used no time on the graphics card for {idle:.0f} s while Spellcast3D waited for "
+                                   f"it, its processor {cpu:.0f} s; it was NOT stopped")
                 if silent >= toolwatch.SILENCE_LIMIT:
-                    log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", self.script,
-                                silent)
+                    self._evidence(f"showed no sign of life for {silent:.0f} s while Spellcast3D waited for it")
                     self.stop()
                     raise StageError(f"{toolwatch.silent_words(f'The program that {self.does}', silent)}. Try again; "
                                      "the details are in code/logs/hub.log.")
@@ -410,6 +415,10 @@ class Worker:
         how = f"with an error ({block[0]})" if block else "unexpectedly"
         raise StageError(f"The program that {self.does} stopped {how}. Try again; the details are in "
                          "code/logs/hub.log.")
+
+    def _evidence(self, why: str) -> None:
+        toolwatch.keep_evidence(self.script, why, self.clock, self.interpreter.found(), paths.LOGS,
+                                Path(self.script).stem)
 
     def alive(self) -> bool:
         return self.proc.poll() is None

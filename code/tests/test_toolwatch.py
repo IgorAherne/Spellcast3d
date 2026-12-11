@@ -20,7 +20,7 @@ import pytest
 
 from spellcast import jobs, procman, toolwatch
 from spellcast.adapters import omnitexture
-from spellcast.adapters.base import StageError
+from spellcast.adapters.base import StageError, ToolNeedsRestart
 from spellcast.procman import ERROR, READY, ProcessManager, descendants
 from spellcast.toolwatch import ASKED, Signs, Silence, lively
 from test_core import FakeAdapter, make_settings, wait_state
@@ -61,36 +61,80 @@ def card_counter_seen(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(toolwatch, "Silence", seen)
 
 
+def _looks(clock: Silence, signs: dict[int, Signs], start: float, end: float) -> float:
+    """Looks SAMPLE_INTERVAL apart from `start` to `end` with the same signs -> the silence at the last."""
+    silent, now = 0.0, start
+    while now <= end:
+        silent = clock.look(True, signs, now)
+        now += toolwatch.SAMPLE_INTERVAL
+    return silent
+
+
 def test_a_tool_on_the_card_is_watched_only_once_its_work_there_was_seen() -> None:
     """Where the counter of the card's work never moves for a tool (blind to it), its silence never counts; once it
     moved, the clock runs as for any tool, for the life of the clock."""
     idle = {7: Signs(cpu=1.0, io=0, gpu=0)}
-    blind = Silence(needs_card=True)
-    for now in range(0, 300, 5):
-        assert blind.look(True, idle, float(now)) == 0.0
+    assert _looks(Silence(needs_card=True), idle, 0.0, 300.0) == 0.0
     seen = Silence(needs_card=True)
     seen.look(True, idle, 0.0)
     assert seen.look(True, {7: Signs(cpu=1.0, io=0, gpu=10)}, 5.0) == 0.0 and seen.card_seen
-    assert seen.look(True, {7: Signs(cpu=1.0, io=0, gpu=10)}, 100.0) == 95.0
+    assert _looks(seen, {7: Signs(cpu=1.0, io=0, gpu=10)}, 10.0, 100.0) == 95.0
     assert seen.look(False, None, 105.0) == 0.0 and seen.card_seen          # kept when nothing is owed
-    seen.look(True, idle, 110.0)
-    assert seen.look(True, idle, 210.0) == 100.0
-    plain = Silence()                                   # a tool off the card needs no such proof
-    plain.look(True, idle, 0.0)
-    assert plain.look(True, idle, 100.0) == 100.0
+    assert _looks(seen, idle, 110.0, 210.0) == 100.0
+    assert _looks(Silence(), idle, 0.0, 100.0) == 100.0                     # a tool off the card needs no proof
 
 
 def test_the_silence_clock_runs_only_while_an_answer_is_owed() -> None:
     signs = {7: Signs(cpu=1.0, io=0, gpu=0)}
     clock = Silence()
-    assert clock.look(True, signs, 100.0) == 0.0
-    assert clock.look(True, signs, 105.0) == 5.0
-    assert clock.look(True, signs, 190.0) == 90.0
+    assert _looks(clock, signs, 100.0, 190.0) == 90.0
     assert clock.look(False, None, 195.0) == 0.0         # nothing owed: it starts again
     assert clock.look(True, signs, 200.0) == 0.0
     assert clock.look(True, {7: Signs(cpu=1.0, io=0, gpu=1)}, 205.0) == 0.0        # it worked: from now
-    assert clock.look(True, {7: Signs(cpu=1.0, io=0, gpu=1)}, 250.0) == 45.0
+    assert _looks(clock, {7: Signs(cpu=1.0, io=0, gpu=1)}, 210.0, 250.0) == 45.0
     assert clock.look(True, None, 255.0) == 0.0          # nothing can be told: never silent
+
+
+def test_a_look_that_comes_late_starts_the_clock_again() -> None:
+    """The PC slept, or the hub stood still: nothing was seen in between, so none of it is silence."""
+    signs = {7: Signs(cpu=1.0, io=0, gpu=0)}
+    clock = Silence()
+    assert _looks(clock, signs, 0.0, 60.0) == 60.0
+    assert clock.look(True, signs, 60.0 + 3601) == 0.0 and clock.done is None
+    assert _looks(clock, signs, 3666.0, 3661.0 + toolwatch.SILENCE_LIMIT) == toolwatch.SILENCE_LIMIT
+    on_time = Silence()                                  # a look a little late still counts
+    on_time.look(True, signs, 0.0)
+    assert on_time.look(True, signs, toolwatch.LATE_LOOK * toolwatch.SAMPLE_INTERVAL) == \
+        toolwatch.LATE_LOOK * toolwatch.SAMPLE_INTERVAL
+
+
+def test_a_tool_on_the_card_that_shows_life_only_on_the_processor_is_told_apart() -> None:
+    """A card that stopped answering while a thread spins on it: the processor keeps the silence clock at 0, and
+    card_idle says how long the tool has done nothing on the card, and what the processor did meanwhile; the last
+    looks' figures are there for the log."""
+    clock = Silence(needs_card=True)
+    clock.look(True, {7: Signs(cpu=0.0, io=0, gpu=0)}, 0.0)
+    clock.look(True, {7: Signs(cpu=5.0, io=0, gpu=100)}, 5.0)          # its work on the card seen
+    now, cpu = 5.0, 5.0
+    while now < 5.0 + toolwatch.SILENCE_LIMIT:
+        now, cpu = now + toolwatch.SAMPLE_INTERVAL, cpu + toolwatch.SAMPLE_INTERVAL
+        assert clock.look(True, {7: Signs(cpu=cpu, io=0, gpu=100)}, now) == 0.0
+    assert clock.card_idle(now) == (toolwatch.SILENCE_LIMIT, cpu - 5.0)
+    assert clock.figures().count("graphics card 0 ms") == toolwatch.HISTORY_LOOKS
+    clock.look(True, {7: Signs(cpu=cpu, io=0, gpu=101)}, now + toolwatch.SAMPLE_INTERVAL)
+    assert clock.card_idle(now + toolwatch.SAMPLE_INTERVAL) == (0.0, 0.0)
+    assert Silence().card_idle(0.0) == (0.0, 0.0)
+
+
+def test_the_watchs_limits_hold_together() -> None:
+    """The real values the other tests patch, in the relations the watch relies on."""
+    assert toolwatch.SILENCE_LIMIT >= 10 * toolwatch.SAMPLE_INTERVAL          # many looks before a stop
+    assert toolwatch.LATE_LOOK * toolwatch.SAMPLE_INTERVAL < toolwatch.SILENCE_LIMIT / 3
+    assert toolwatch.ASKED_WINDOW >= 2 * toolwatch.SAMPLE_INTERVAL            # a polled tool owes between looks
+    assert toolwatch.HISTORY_LOOKS * toolwatch.SAMPLE_INTERVAL >= 30
+    assert 0 < toolwatch.CPU_FLOOR <= 0.05 and 0 < toolwatch.FAULT_FLOOR <= 10
+    assert procman.EXIT_POLL_INTERVAL < procman.FATAL_WINDOW and procman.STACKS_WAIT < procman.FATAL_WINDOW
+    assert procman.EVIDENCE_TIMEOUT < procman.ENDING_WAIT
 
 
 def test_a_tool_owes_an_answer_while_asked_and_a_while_after() -> None:
@@ -359,16 +403,24 @@ def test_a_fatal_line_that_is_not_the_workers_end_leaves_it_alone(do: str) -> No
 
 
 @windows_only
-def test_a_worker_that_owes_an_answer_and_does_nothing_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_worker_that_owes_an_answer_and_does_nothing_is_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  caplog: pytest.LogCaptureFixture) -> None:
+    """Stopped, once its evidence is kept: the last looks' figures and its threads' Python stacks in the hub's log, a
+    dump of where its threads stand in logs/dumps."""
     monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
     monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.3)
+    monkeypatch.setattr(omnitexture.paths, "LOGS", tmp_path)
     worker = _Worker()
     try:
         assert worker.call({"do": "echo"}) == {"ok": True}
-        with pytest.raises(StageError) as raised:
+        with caplog.at_level(logging.INFO), pytest.raises(StageError) as raised:
             worker.call({"do": "sleep"})
         assert str(raised.value).startswith("The program that fakes the work stopped answering: it showed no sign of "
                                             "work (processor, graphics card, disk or memory) for ")
+        said = "\n".join(r.getMessage() for r in caplog.records)
+        assert "fake_worker.py showed no sign of life for " in said and "the last looks, oldest first: " in said
+        assert "(most recent call first)" in said and "fake_worker.py" in said
+        assert len(list((tmp_path / toolwatch.DUMPS).glob("fake_worker-*.dmp"))) == 1
         deadline = time.monotonic() + 15
         while worker.alive():
             assert time.monotonic() < deadline, "the worker was not killed"
@@ -573,3 +625,255 @@ def test_the_tools_are_started_with_faulthandler(tmp_path: Path) -> None:
             await client.aclose()
 
     asyncio.run(main())
+
+
+@windows_only
+def test_a_tool_is_watched_only_while_it_starts_or_is_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool in any other state (in error, being stopped) is not watched however long its request stays open; once
+    ready again, the same silence stops it."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.3)
+    monkeypatch.setattr(toolwatch, "FAULT_FLOOR", 50.0)     # (the fake's own polls fault a few pages)
+    looks: list[bool] = []
+    real = toolwatch.Silence
+
+    def counted(needs_card: bool = False) -> toolwatch.Silence:
+        clock = real(needs_card)
+        clock.card_seen = True
+        look = clock.look
+        clock.look = lambda owed, found, now: (looks.append(owed), look(owed, found, now))[1]  # type: ignore
+        return clock
+
+    monkeypatch.setattr(toolwatch, "Silence", counted)
+
+    async def main() -> None:
+        pm, client = await _manager(tmp_path, _fake_qwen(tmp_path))
+        try:
+            tp = await pm.ensure_running("qwen")
+            request = asyncio.create_task(client.post(f"{tp.base_url}/spellcast/generate",
+                                                      json=_picture(tmp_path, "a lamp FAKE_FREEZE"), timeout=60))
+            tp.state = ERROR
+            looks.clear()
+            while looks.count(False) < 3 * toolwatch.SILENCE_LIMIT / toolwatch.SAMPLE_INTERVAL:
+                await asyncio.sleep(0.1)
+            assert tp.fault is None and tp.alive()
+            tp.state = READY
+            await asyncio.wait_for(tp.faulted.wait(), 30)
+            assert tp.fault.kind == toolwatch.SILENT
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        finally:
+            await pm.stop_all()
+            await client.aclose()
+
+    asyncio.run(main())
+
+
+class _Ending:
+    """A tool's process that a kill does not end at once (its driver still holds it): poll() says it runs until
+    `ended` is set; kill() is accepted, or refused (`refused`)."""
+
+    def __init__(self, ended: threading.Event, refused: bool = False) -> None:
+        self.pid, self.args, self.ended, self.refused = 2 ** 31 - 5, ["tool"], ended, refused
+
+    def poll(self) -> int | None:
+        return 1 if self.ended.is_set() else None
+
+    def kill(self) -> None:
+        if self.refused:
+            raise PermissionError("Access is denied")
+
+    def send_signal(self, sig: int) -> None:
+        pass
+
+
+def _ending_tool(tmp_path: Path, proc: _Ending, monkeypatch: pytest.MonkeyPatch) -> tuple[ProcessManager, Any]:
+    monkeypatch.setattr(procman, "kill_tree", lambda pid: None)
+    monkeypatch.setattr(procman, "BREAK_WAIT", 0.2)
+    monkeypatch.setattr(procman, "KILL_WAIT", 0.2, raising=False)   # (the 5 s a kill was given before)
+    pm = ProcessManager({"qwen": _fake_qwen(tmp_path)}, make_settings(tmp_path), httpx.AsyncClient(),
+                        logs_dir=tmp_path / "logs")
+    tp = pm.get("qwen")
+    tp.proc, tp.state = proc, READY
+    return pm, tp
+
+
+def test_a_stop_waits_for_a_killed_tool_that_is_still_being_ended(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Killed, it does not end at once (a driver tearing down a graphics-card context holds it): the stop waits for
+    it, and the tool is stopped, not "could not be stopped". A kill the system refuses is "could not be stopped"."""
+    ended = threading.Event()
+    pm, tp = _ending_tool(tmp_path, _Ending(ended), monkeypatch)
+
+    async def main() -> None:
+        stop = pm.request_stop("qwen")
+        await asyncio.sleep(1.0)                        # (well past a kill's former 5 + 5 s, here patched to 0.2)
+        assert not stop.done() and tp.state == procman.STOPPING
+        ended.set()
+        await asyncio.wait_for(stop, 5)
+        assert tp.state == procman.STOPPED and tp.proc is None
+
+        refused = threading.Event()
+        tp.proc, tp.state = _Ending(refused, refused=True), READY
+        await asyncio.wait_for(pm.stop("qwen"), 5)
+        assert tp.state == ERROR and tp.message.startswith("Fake qwen could not be stopped.")
+        refused.set()
+
+    asyncio.run(main())
+
+
+def test_a_stop_waits_for_the_faulted_tools_evidence_and_kill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The job runner's restart after a silence (procman.stop) waits until the tool's evidence is kept and its tree
+    killed; whoever waited on the tool heard of the fault at once."""
+    ended, kept = threading.Event(), []
+    pm, tp = _ending_tool(tmp_path, _Ending(ended), monkeypatch)
+
+    def keep(*args: Any) -> None:
+        time.sleep(0.5)
+        kept.append(args[1])
+
+    monkeypatch.setattr(toolwatch, "keep_evidence", keep)
+    monkeypatch.setattr(procman, "kill_tree", lambda pid: (kept.append("killed"), ended.set()))
+
+    async def main() -> None:
+        proc = tp.proc
+        pm._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT), "silent", evidence=("showed no sign", Silence()))
+        assert tp.faulted.is_set() and tp.state == ERROR and kept == []
+        await asyncio.wait_for(pm.stop("qwen"), 10)
+        assert kept == ["showed no sign", "killed"] and tp.state == procman.STOPPED
+
+    asyncio.run(main())
+
+
+@windows_only
+def test_a_silent_tools_evidence_is_kept_before_it_is_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                            caplog: pytest.LogCaptureFixture) -> None:
+    """The last looks' figures in the hub's log at a level written by default, a small dump of where its threads
+    stand in logs/dumps, and the stacks of its Python threads in its own log; then it is killed, and the fault it
+    was stopped for stays its own once its process ended."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 3.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    monkeypatch.setattr(toolwatch, "FAULT_FLOOR", 50.0)
+    card_counter_seen(monkeypatch)
+
+    async def main() -> None:
+        pm, client = await _manager(tmp_path, _fake_qwen(tmp_path))
+        try:
+            tp = await pm.ensure_running("qwen")
+            proc = tp.proc
+            request = asyncio.create_task(client.post(f"{tp.base_url}/spellcast/generate",
+                                                      json=_picture(tmp_path, "a lamp FAKE_FREEZE"), timeout=60))
+            with caplog.at_level(logging.WARNING):
+                await asyncio.wait_for(tp.faulted.wait(), 30)
+                await asyncio.wait_for(tp.kill_task, 60)
+            await asyncio.to_thread(proc.wait, 30)          # (killed)
+            await asyncio.wait_for(tp.monitor_task, 10)
+            assert tp.fault.kind == toolwatch.SILENT and tp.message.startswith("Fake qwen stopped answering")
+            said = "\n".join(r.getMessage() for r in caplog.records)
+            assert "Fake qwen showed no sign of life for " in said and "the last looks, oldest first: " in said
+            dumps = list((tmp_path / "logs" / toolwatch.DUMPS).glob("qwen-*.dmp"))
+            # (one, or two where a loaded PC kept the processor above its floor: the card's idle time is noted too)
+            assert dumps and all(0 < dump.stat().st_size < 50e6 for dump in dumps)
+            log = (tmp_path / "logs" / "qwen.log").read_text(encoding="utf-8")
+            assert "(most recent call first)" in log and "fake_tool.py" in log
+            await asyncio.gather(request, return_exceptions=True)
+        finally:
+            await pm.stop_all()
+            await client.aclose()
+
+    asyncio.run(main())
+
+
+def test_only_the_newest_dumps_are_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / toolwatch.DUMPS
+    folder.mkdir()
+    for n in range(toolwatch.KEPT_DUMPS + 2):
+        (folder / f"old-{n}.dmp").write_bytes(b"x")
+        os.utime(folder / f"old-{n}.dmp", (1000 + n, 1000 + n))
+    monkeypatch.setattr(toolwatch.winproc, "write_dump", lambda pid, path: (path.write_bytes(b"dump"), True)[1])
+    kept = toolwatch.keep_dump(tmp_path, "qwen", 1234)
+    assert kept is not None and kept.read_bytes() == b"dump"
+    left = sorted(f.name for f in folder.glob("*.dmp"))
+    assert len(left) == toolwatch.KEPT_DUMPS and kept.name in left and "old-0.dmp" not in left
+
+
+# ---- the job runner's side ---------------------------------------------------------------------------------
+
+def test_a_prop_whose_tool_faulted_hears_of_it_though_its_request_stays_open() -> None:
+    """_unless_faulted: a tool found dead whose connection stays open (a killed process's socket outliving it, or a
+    tool that stopped answering) fails the prop's work at once; a prop that let go of the tool finishes its own."""
+
+    class Tool:
+        message = "Fake qwen stopped answering"
+
+    async def main() -> None:
+        faulted, never, cancelled = asyncio.Event(), asyncio.Event(), []
+
+        async def work() -> None:
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        waiting = asyncio.ensure_future(jobs.JobQueue._unless_faulted(Tool(), faulted, work(), None))
+        await asyncio.sleep(0.05)
+        faulted.set()
+        with pytest.raises(ToolNeedsRestart) as raised:
+            await asyncio.wait_for(waiting, 5)
+        assert raised.value.crash and str(raised.value) == Tool.message and cancelled == [True]
+
+        faulted, released, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        released.set()
+
+        async def rest() -> str:
+            await done.wait()
+            return "made"
+
+        finishing = asyncio.ensure_future(jobs.JobQueue._unless_faulted(Tool(), faulted, rest(), released))
+        faulted.set()
+        await asyncio.sleep(0.1)
+        assert not finishing.done()
+        done.set()
+        assert await asyncio.wait_for(finishing, 5) == "made"
+
+    asyncio.run(main())
+
+
+class _Proc:
+    def __init__(self, code: int | None) -> None:
+        self.code = code
+
+    def poll(self) -> int | None:
+        return self.code
+
+
+def test_what_the_job_runner_takes_for_a_fault(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_fault_of: the process manager's fault, an exit, or a crash the tool or its connection says; not after a cancel
+    or once the prop let go of the tool, and not for a process that lives on and said nothing of a crash."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(jobs, "FAULT_WORD_WAIT", 0.2)
+    silent = toolwatch.Fault(toolwatch.SILENT)
+
+    def fault_of(error: Exception, code: int | None = None, fault: toolwatch.Fault | None = None,
+                 cancelled: bool = False, let_go: bool = False) -> toolwatch.Fault | None:
+        proc = _Proc(code)
+        tp = SimpleNamespace(proc=proc, fault=fault)
+        released = asyncio.Event()
+        if let_go:
+            released.set()
+
+        async def main() -> toolwatch.Fault | None:
+            return await jobs.JobQueue._fault_of(None, SimpleNamespace(cancel_requested=cancelled), tp, proc, error,
+                                                 released)
+
+        return asyncio.run(main())
+
+    assert fault_of(StageError("timed out"), fault=silent) is silent
+    assert fault_of(StageError("connection dropped"), code=3).kind == toolwatch.CRASHED      # it exited
+    assert fault_of(ToolNeedsRestart("restart", crash=True)).kind == toolwatch.CRASHED
+    assert fault_of(StageError("timed out")) is None                   # it lives on, nothing said it crashed
+    assert fault_of(ToolNeedsRestart("busy")) is None
+    assert fault_of(StageError("x"), code=3, fault=silent, cancelled=True) is None
+    assert fault_of(StageError("x"), code=3, fault=silent, let_go=True) is None
+

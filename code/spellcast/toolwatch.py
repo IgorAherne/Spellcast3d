@@ -33,12 +33,15 @@ second, so it is never taken for dead.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import logging
 import os
 import re
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Collection, Mapping
 
 import httpx
@@ -55,6 +58,10 @@ _THREAD = re.compile(r"(?:Current thread|Thread) 0x([0-9a-fA-F]+) ")
 SILENCE_LIMIT = 90.0        # seconds without a sign of life while an answer is owed: the tool is stopped
 SAMPLE_INTERVAL = 5.0       # seconds between two looks at a tool that owes an answer
 ASKED_WINDOW = 15.0         # seconds after a request ended in which the tool still owes the next one
+LATE_LOOK = 3.0             # a look this many SAMPLE_INTERVALs after the one before came late (Silence)
+HISTORY_LOOKS = 6           # looks whose figures go into the log when a tool is stopped or looks stuck
+STACKS_WAIT = 1.0           # seconds a dying or asked Python is given to print its threads' stacks
+DUMPS, KEPT_DUMPS = "dumps", 5      # the logs folder's folder of the watch's dumps (keep_dump), how many stay
 CPU_FLOOR = 0.02            # share of one core that counts as work (a polled HTTP thread: < 0.01 measured)
 FAULT_FLOOR = 5.0           # page faults a second that count as work (a polled HTTP thread: < 0.5 measured; a file
                             # read through mapping at 1 MB/s: ~250, one per 4 KB page)
@@ -234,33 +241,65 @@ def lively(before: Mapping[int, Signs], after: Mapping[int, Signs], seconds: flo
 
 class Silence:
     """How long one process tree has owed an answer without a sign of life, from the looks it is given. `done`: what
-    it did between the last two looks (None after the first), for the log.
+    it did between the last two looks (None after the first); `history`: that of the last few looks, for the log.
 
     `needs_card`: a tool that uses the graphics card; for it the clock runs only once its time there has been SEEN
     to grow (`card_seen`, kept for the life of the clock): where Windows' counter does not see a tool's work on the
-    card, a phase that works there alone would look silent, so such a tool is never taken for dead."""
+    card, a phase that works there alone would look silent, so such a tool is never taken for dead. For such a tool
+    `card_idle()` says how long it has owed an answer without time on the card, and what its processor did meanwhile:
+    a card that stopped answering while a thread waits on it spinning a core shows only there.
+
+    A look that comes much later than SAMPLE_INTERVAL (LATE_LOOK: the PC slept, or the hub stood still) starts the
+    clocks again: nothing was seen in between."""
 
     def __init__(self, needs_card: bool = False) -> None:
         self._last: tuple[float, Mapping[int, Signs]] | None = None
         self._since: float | None = None
         self.done: Signs | None = None
+        self.history: collections.deque[tuple[float, Signs]] = collections.deque(maxlen=HISTORY_LOOKS)
         self.needs_card = needs_card
         self.card_seen = False
+        self._card_idle: tuple[float, float] | None = None     # (since when, processor seconds since)
 
     def look(self, owed: bool, found: Mapping[int, Signs] | None, now: float) -> float:
         """One more look (`found`: signs(); None, or nothing owed: the clock starts again) -> seconds of silence."""
         self.done = None
+        if self._last is not None and now - self._last[0] > LATE_LOOK * SAMPLE_INTERVAL:
+            self._last = None
         if not owed or not found:
-            self._last = self._since = None
+            self._last = self._since = self._card_idle = None
+            self.history.clear()
             return 0.0
-        if self._last is not None:
+        if self._last is None:
+            self._since, self._card_idle = now, None
+            self.history.clear()
+        else:
+            seconds = now - self._last[0]
             self.done = work(self._last[1], found)
+            self.history.append((seconds, self.done))
             self.card_seen = self.card_seen or self.done.gpu > 0
-        unproven = self.needs_card and not self.card_seen
-        if self._last is None or unproven or lively(self._last[1], found, now - self._last[0]):
-            self._since = now
+            if self.needs_card and self.card_seen and self.done.gpu == 0:
+                since, cpu = self._card_idle or (self._last[0], 0.0)
+                self._card_idle = (since, cpu + self.done.cpu)
+            else:
+                self._card_idle = None
+            if (self.needs_card and not self.card_seen) or lively(self._last[1], found, seconds):
+                self._since = now
         self._last = (now, found)
         return now - (self._since if self._since is not None else now)
+
+    def card_idle(self, now: float) -> tuple[float, float]:
+        """(Seconds the tool has owed an answer without time on the graphics card since its work there was seen,
+        processor seconds it used meanwhile); (0, 0) for a tool off the card."""
+        if self._card_idle is None:
+            return 0.0, 0.0
+        return now - self._card_idle[0], self._card_idle[1]
+
+    def figures(self) -> str:
+        """The last looks' figures, oldest first, for the log."""
+        return "; ".join(f"{seconds:.0f} s: processor {done.cpu:.2f} s, {done.io} file reads and writes, {done.faults} "
+                         f"page faults, graphics card {done.gpu / 1e4:.0f} ms" for seconds, done in self.history) \
+            or "none yet"
 
 
 def trace(name: str, seconds: float, clock: Silence) -> None:
@@ -269,3 +308,36 @@ def trace(name: str, seconds: float, clock: Silence) -> None:
         log.debug("watch %s: %.0f s without a sign of life (since the last look: processor %.3f s, %d file reads and "
                   "writes, %d page faults, graphics card %.1f ms)", name, seconds, clock.done.cpu, clock.done.io,
                   clock.done.faults, clock.done.gpu / 1e4)
+
+
+def keep_evidence(name: str, why: str, clock: Silence, pid: int | None, logs_dir: Path, tag: str) -> None:
+    """What a tool or worker was doing when the watch stops it or finds it stuck, for whoever reads its report: the
+    last looks' figures in the hub's log, a dump of where its interpreter's threads stand (keep_dump), and the stacks
+    of its Python threads in its console, where it can still print them (launchers/_stacks.py). `why`: what it did
+    not do, after its name; `tag`: its name in the dump's file name."""
+    log.warning("%s %s; the last looks, oldest first: %s", name, why, clock.figures())
+    if pid is None or not SUPPORTED:
+        return
+    keep_dump(logs_dir, tag, pid)
+    if winproc.ask_for_stacks(pid):
+        time.sleep(STACKS_WAIT)
+
+
+def keep_dump(logs_dir: Path, tag: str, pid: int) -> Path | None:
+    """A dump of where a process's threads stand (winproc.write_dump), in the logs folder's DUMPS, of which the newest
+    KEPT_DUMPS stay -> its path, or None when it could not be written."""
+    folder = logs_dir / DUMPS
+    path = folder / f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}-{pid}.dmp"
+    began = time.monotonic()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    if not winproc.write_dump(pid, path):
+        return None
+    log.warning("A dump of where the threads of %s (pid %s) stand is in %s (%.1f MB, written in %.1f s)", tag, pid,
+                path, path.stat().st_size / 1e6, time.monotonic() - began)
+    for old in sorted(folder.glob("*.dmp"), key=lambda f: f.stat().st_mtime)[:-KEPT_DUMPS]:
+        with contextlib.suppress(OSError):
+            old.unlink()
+    return path

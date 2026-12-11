@@ -839,4 +839,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "spellcast" / "launchers"))
+    import _stacks          # as the launchers: the hub may ask for its threads' stacks
+    _stacks.answer_requests()
     main()

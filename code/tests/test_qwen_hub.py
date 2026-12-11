@@ -699,6 +699,46 @@ def test_an_old_out_of_memory_line_neither_stops_the_second_try_nor_names_the_cr
         f"Qwen-Image 2.1 stopped with an error twice while making this prop{CUDA}. {ON_CARD} Then make it again."), job
 
 
+@pytest.mark.skipif(not toolwatch.SUPPORTED, reason="a tool that lingers is known dead at once on Windows only")
+def test_props_that_each_fault_once_are_all_made(api: Any) -> None:
+    """Every prop's first try faults and its second makes it: a tool that made something since its last stop is
+    started again however many faults the job has seen; only MAX_STOPS in a row give up."""
+    app, client, _ = api
+    pids = [_prop(client, name=f"Lamp {n}") for n in range(jobs.MAX_STOPS + 1)]
+    for pid in pids:
+        assert client.patch(f"/api/projects/Demo/props/{pid}",
+                            json={"images": {"settings": {"prompt": "a lamp FAKE_FATAL_ONCE"}}}).status_code == 200
+    job = client.post("/api/jobs", json={"stage": "images", "project": "Demo", "prop_ids": pids}).json()
+    job = _poll(client, f"/api/jobs/{job['id']}", lambda j: j["status"], {"done", "error", "cancelled"}, timeout=180)
+    assert job["status"] == "done" and job["errors"] == {} and set(job["warnings"]) == set(pids), job
+
+
+@pytest.mark.skipif(not toolwatch.SUPPORTED, reason="the silence watch runs on Windows only")
+def test_a_cancelled_job_does_not_try_a_faulted_prop_again(api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The artist cancels while Qwen-Image stands still; it is then stopped for its silence: the job ends cancelled,
+    and nothing starts Qwen-Image again for that prop."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 5.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    monkeypatch.setattr(toolwatch, "FAULT_FLOOR", 50.0)
+    card_counter_seen(monkeypatch)
+    app, client, _ = api
+    pid = _prop(client)
+    client.patch(f"/api/projects/Demo/props/{pid}", json={"images": {"settings": {"prompt": "a lamp FAKE_FREEZE"}}})
+    job = client.post("/api/jobs", json={"stage": "images", "project": "Demo", "prop_ids": [pid]}).json()
+    _poll(client, f"/api/jobs/{job['id']}", lambda j: "Drawing" in j["progress"]["message"], {True}, timeout=30)
+    starts = len(_starts(client))
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    job = _poll(client, f"/api/jobs/{job['id']}", lambda j: j["status"], {"done", "error", "cancelled"}, timeout=60)
+    assert job["status"] == "cancelled" and job["errors"] == {} and job["warnings"] == {}, job
+    assert len(_starts(client)) == starts
+
+
+def _starts(client: TestClient) -> list[str]:
+    """The starts of Qwen-Image in its log."""
+    lines = client.get(f"/api/tools/{QWEN}/log?tail=2000").json()["lines"]
+    return [line for line in lines if line.startswith("==== ") and " starting " in line]
+
+
 def test_what_qwen_says_about_its_pictures_reaches_the_page(api: Any) -> None:
     """A launcher warning (e.g. "this took longer: fewer example pictures are faster") is kept with the job for the
     page; the job's progress ends as "Done."."""

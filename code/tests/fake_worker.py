@@ -23,6 +23,10 @@ def answer(body: dict) -> None:
     print(json.dumps(body), flush=True)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "spellcast" / "launchers"))
+import _stacks  # noqa: E402  (as the workers: the hub may ask for its threads' stacks)
+
+_stacks.answer_requests()
 for line in sys.stdin:
     command = json.loads(line)
     do = command.get("do")

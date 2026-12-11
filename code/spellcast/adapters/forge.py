@@ -53,6 +53,7 @@ class ForgeAdapter(ToolAdapter):
     role = "image generator"
     stage = "images"
     uses_gpu = True
+    stopped_when_silent = False      # its silences are noted, never stopped (ToolAdapter.stopped_when_silent)
     ui_path = "/"
 
     # ---- process lifecycle ----------------------------------------------
