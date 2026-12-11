@@ -178,11 +178,20 @@ def held_mb(pids: Collection[int], which: str | None = None) -> int | None:
     return sum(held.get(pid, 0) for pid in pids)
 
 
+def own_mb(memory: CardMemory | None = None) -> int | None:
+    """MiB of its card this process holds, never more than the driver counts as used on the whole card (`memory`:
+    card(), read now when not given): Windows' per-process figure can be far off (a process read 67,270 MiB on a card
+    where 796 MiB were used). None where it cannot be told."""
+    memory = memory or card()
+    own = held_mb([os.getpid()]) if memory is not None else None
+    return None if own is None else min(own, memory.used_mb)
+
+
 def room_mb(margin_mb: int = MARGIN_MB) -> int | None:
     """MiB this process may plan to hold on its card: what the card has free, what the process holds already, less
     the margin. None where either cannot be told."""
     memory = card()
-    own = held_mb([os.getpid()]) if memory is not None else None
+    own = own_mb(memory) if memory is not None else None
     return None if own is None else memory.free_mb + own - margin_mb
 
 
