@@ -27,6 +27,10 @@ run-browser\run-spellcast3d.bat
 - `spellcast3d-config.ini` is git-ignored: the installer makes it from
   `code/spellcast/config-template.ini`, and a release build puts it into the zip.
 - The submodules are shallow. To work on a tool's history: `git -C code/<tool> fetch --unshallow`.
+- `git submodule update` alone first clones each fork's default branch, which can hold much the app never
+  reads (Direct3D-V3's: ~500 MB of demo files). Run `python code\install.py --clone-new-submodules` (Python
+  3.11) before it, as `tools\update.bat`, the installer and `prepare_release.py build` do: each submodule
+  not cloned yet is then cloned from the branch `.gitmodules` names for it (else its pinned commit) only.
 - **TriFlow must stay byte-identical to its commits** (its licence, ADPNCL 1.0, section 3.4, asks that
   every change is documented and sent to the Contributor). That is why it is checked out with
   `core.autocrlf=false`, level by level, as above. Change it only in its own repository, in a commit, with

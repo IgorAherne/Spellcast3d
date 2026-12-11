@@ -1,4 +1,12 @@
-"""TriFlow's nested git submodules, and the check that its files are exactly those of its commits. STDLIB ONLY.
+"""How the tools' git submodules are fetched; TriFlow's nested ones, and the check that its files are exactly those
+of its commits. STDLIB ONLY.
+
+update_submodules() fetches a submodule for the installer, tools/update.bat and update.sh (install.py
+--clone-new-submodules) and prepare_release.py alike: one that is not cloned yet is cloned first from its pinned line
+only (clone_pinned_line), never from its remote's default branch, which may hold far more (Direct3D-V3's: ~500 MB of
+demo files the pinned branch leaves out). `git submodule update --init --depth 1` follows as it always did: it
+fetches the pinned commit when that is not the branch's tip, and it is all that runs when that clone is not
+possible (an old git, a branch the remote does not have, a refused download) or the submodule is cloned already.
 
 TriFlow (code/triflow) is licensed under the ADPNCL 1.0, which asks that any changed or added source file be
 documented and sent to AUDI AG. Spellcast3D therefore changes nothing in its tree and adds nothing to it:
@@ -19,8 +27,11 @@ preflight says when the folder's path is too long for them (a failure there stop
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -52,6 +63,119 @@ TRIFLOW_GIT_DEEPEST = (".git\\modules\\triflow\\modules\\third_party\\TRELLIS\\m
 TRIFLOW_MAX_ROOT_LEN = 259 - 1 - len(TRIFLOW_GIT_DEEPEST)      # 94
 
 Run = Callable[[list[str], Path], None]      # (argv, working folder): runs a command that changes something
+Say = Callable[[str], None]                  # tells a line to the console and the log
+_NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+
+
+def update_submodules(git: str, repo: Path, subs: list[str], run: Run, say: Say, config: tuple[str, ...] = (),
+                      dry_run: bool = False) -> None:
+    """Check out the submodules `subs` of `repo` at the commits it pins: `git submodule update --init --depth 1`
+    with each one named, never --recursive; config: `git -c` settings for every command (core.autocrlf).
+
+    One that is not cloned yet is cloned first from its pinned line (clone_pinned_line; `say` is told how); that
+    command then fetches and checks out the pinned commit when it is not the branch's tip.
+    dry_run: only that command (for printing; nothing is cloned)."""
+    if not dry_run:
+        for sub in subs:
+            said = clone_pinned_line(git, repo, sub, config)
+            if said:
+                say(said)
+    run([git, *_config_args(config), "-C", str(repo), "submodule", "update", "--init", "--depth", "1", "--", *subs],
+        repo)
+
+
+def clone_pinned_line(git: str, repo: Path, sub: str, config: tuple[str, ...] = ()) -> str | None:
+    """Clone the submodule `sub` of `repo` with only its pinned line, at depth 1: the branch .gitmodules names for
+    it, else the commit `repo` pins. Its git data goes where git keeps a submodule's (absorbgitdirs), so `git
+    submodule update` takes the clone for its own; the pinned commit is checked out here when the clone holds it
+    (git would see it checked out already), else by `git submodule update`, which fetches it. `config`: `git -c`
+    settings for each command, as for that one (core.autocrlf for the checkout).
+
+    None when `sub` is cloned already (its git data is there) or its folder is not empty: left to `git submodule
+    update`, as before. Otherwise what was done, for the log; what failed is undone, so that `git submodule
+    update` clones it as before (from the remote's default branch)."""
+    where = repo / sub
+    if (where / ".git").exists() or (where.is_dir() and any(where.iterdir())):
+        return None
+    name = _submodule_name(git, repo, sub)
+    if name is None:
+        return f"{sub}: not named in .gitmodules, so git's own clone follows"
+    asked = _git(git, repo, "rev-parse", "--git-path", f"modules/{name}")
+    if asked.returncode != 0:
+        return f"{sub}: {_said(asked)}, so git's own clone follows"
+    gitdir = repo / asked.stdout.decode("utf-8", "surrogateescape").strip()
+    if gitdir.exists():
+        return None
+    branch = _git(git, repo, "config", *_gitmodules(repo), f"submodule.{name}.branch").stdout.decode().strip()
+    pinned = pinned_commit(git, repo, sub)
+    if branch:
+        line, source = f"its branch {branch}", ["--branch", branch]
+    elif pinned:
+        line, source = f"its pinned commit {pinned[:7]}", ["--revision", pinned]
+    else:
+        return f"{sub}: .gitmodules names no branch and nothing is pinned, so git's own clone follows"
+    why = _clone_absorbed(git, repo, sub, name, source, pinned, config)
+    if why is None:
+        return f"{sub}: cloned from {line} only (depth 1), not from its remote's default branch"
+    for made in [*(where.iterdir() if where.is_dir() else ()), gitdir]:      # (the folder was empty)
+        with contextlib.suppress(OSError):          # (what stays in the way, git's own clone names)
+            _remove(made)
+    return f"{sub}: could not be cloned from {line} ({why}), so git's own clone follows"
+
+
+def _clone_absorbed(git: str, repo: Path, sub: str, name: str, source: list[str], pinned: str | None,
+                    config: tuple[str, ...]) -> str | None:
+    """clone_pinned_line's commands: None when they did it, else git's own word for why not."""
+    c = _config_args(config)
+    where = repo / sub
+    done = _git(git, repo, *c, "submodule", "init", "--", sub)
+    if done.returncode == 0:
+        url = _git(git, repo, "config", "--get", f"submodule.{name}.url").stdout.decode().strip()
+        done = _git(git, repo, *c, "clone", "--no-checkout", "--depth", "1", *source, "--", url, str(where))
+    if done.returncode == 0:
+        done = _git(git, repo, *c, "submodule", "absorbgitdirs", "--", sub)
+    if done.returncode == 0 and pinned and _git(git, where, "cat-file", "-e", f"{pinned}^{{commit}}").returncode == 0:
+        done = _git(git, where, *c, "checkout", "-q", pinned)
+    return None if done.returncode == 0 else _said(done)
+
+
+def _said(done: subprocess.CompletedProcess[bytes]) -> str:
+    """git's own word for why the command failed: its last "fatal:" or "error:" line, else its last line."""
+    lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+    return next((s for s in reversed(lines) if s.startswith(("fatal:", "error:"))),
+                lines[-1] if lines else f"exit code {done.returncode}")
+
+
+def _submodule_name(git: str, repo: Path, sub: str) -> str | None:
+    """The name .gitmodules gives the submodule at path `sub` of `repo` (git keeps its data under it)."""
+    listed = _git(git, repo, "config", "-z", *_gitmodules(repo), "--get-regexp", r"^submodule\..*\.path$")
+    for record in listed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        key, _, path = record.partition("\n")
+        if path == sub:
+            return key[len("submodule."):-len(".path")]
+    return None
+
+
+def _gitmodules(repo: Path) -> list[str]:
+    """Where `git config` reads `repo`'s .gitmodules, as git does: the file, else the index's copy (a release's
+    sparse checkout leaves the file out of the folder)."""
+    return ["-f", ".gitmodules"] if (repo / ".gitmodules").is_file() else ["--blob", ":.gitmodules"]
+
+
+def _config_args(config: tuple[str, ...]) -> list[str]:
+    return [arg for setting in config for arg in ("-c", setting)]
+
+
+def _remove(path: Path) -> None:
+    """Delete a file or folder git wrote (git makes its object files read-only)."""
+    def writable_again(func: Callable[[str], None], p: str, _exc: object) -> None:
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, onerror=writable_again)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
 
 
 def triflow_nested_dirs(triflow: Path | None = None) -> list[Path]:
@@ -99,25 +223,29 @@ def triflow_checkout_work(git: str | None, triflow: Path | None = None) -> list[
     return work
 
 
-def init_triflow(git: str, run: Run, triflow: Path | None = None, everything: bool = False) -> None:
+def init_triflow(git: str, run: Run, triflow: Path | None = None, dry_run: bool = False, say: Say = print) -> None:
     """Check out TriFlow's nested submodules byte-identically (see the module docstring).
 
-    Level by level, only the checkouts that are missing or not at the commit their parent pins (everything=True:
-    all of them, e.g. for a dry run that only prints the commands). code/triflow itself must be checked out.
+    Level by level, only the checkouts that are missing or not at the commit their parent pins (dry_run: every
+    command, for printing). code/triflow itself must be checked out. `say`: update_submodules'.
     """
     base = triflow or paths.TRIFLOW_DIR
     run([git, "-C", str(base), "config", "core.autocrlf", "false"], base)
     for level, subs in TRIFLOW_NESTED:
         repo = base / level if level else base
-        todo = list(subs) if everything else _checkouts_to_do(git, repo, level, subs)
+        todo = list(subs) if dry_run else _checkouts_to_do(git, repo, level, subs)
         if todo:
-            # Never --recursive: each level is named explicitly. --depth 1: only the pinned commit (TRELLIS'
-            # whole history is 1.1 GB).
-            run([git, "-c", "core.autocrlf=false", "-C", str(repo), "submodule", "update", "--init", "--depth", "1",
-                 "--", *todo], repo)
+            # Each level named explicitly. --depth 1: only the pinned commit (TRELLIS' whole history is 1.1 GB).
+            update_submodules(git, repo, todo, run, say, ("core.autocrlf=false",), dry_run)
         for sub in subs:
-            if everything or (repo / sub / ".git").exists():
+            if dry_run or (repo / sub / ".git").exists():
                 run([git, "-C", str(repo / sub), "config", "core.autocrlf", "false"], repo)
+
+
+def submodule_paths(git: str, repo: Path) -> list[str]:
+    """The paths of `repo`'s submodules (the gitlinks in its index)."""
+    listed = _git(git, repo, "ls-files", "-s", "-z").stdout.decode("utf-8", "surrogateescape")
+    return [path for meta, _, path in (r.partition("\t") for r in listed.split("\0")) if meta.startswith("160000 ")]
 
 
 def pinned_commit(git: str, repo: Path, sub: str) -> str | None:
@@ -140,10 +268,11 @@ def git_refusal(git: str, repo: Path) -> str | None:
 
 
 def _git(git: str, repo: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[bytes]:
+    # Hidden, so never waiting for a password (a remote that asks for one fails at once).
     return subprocess.run([git, "-C", str(repo), *args],
                           input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"),
                           capture_output=True, stdin=None if stdin is not None else subprocess.DEVNULL,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                          env={**os.environ, **_NO_PROMPT}, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def git_blob_sha1(data: bytes) -> str:

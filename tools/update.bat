@@ -41,6 +41,10 @@ rem Remember each tool's installed commit as a ref: git offers only refs to the 
 rem "what I have", and the pinned commit otherwise sits on a detached HEAD, so Forge's
 rem next update would download ~12 MB again instead of the few changed files.
 "%GIT%" -C "%ROOT%" submodule foreach --quiet "git update-ref refs/spellcast/installed HEAD"
+rem A tool that is new in this version is cloned from its pinned line only, not from the
+rem default branch of its repository, which can hold far more. The steps below then check it
+rem out at its pinned commit as any tool, and clone themselves what this could not.
+"%PY%" "%ROOT%\code\install.py" --clone-new-submodules
 rem TriFlow first: its licence asks that its files stay exactly as committed, so git must not
 rem change their line endings there (core.autocrlf=false). Its own nested parts (TRELLIS with
 rem its FlexiCubes, Direct3D-S2, pyfqmr-triflow) are checked out by install.py below, which

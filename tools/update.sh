@@ -59,6 +59,9 @@ update() {
             code=1
         else
             git -C "$ROOT" submodule foreach --quiet "git update-ref refs/spellcast/installed HEAD"
+            # A tool new in this version is cloned from its pinned line only, not from its repository's default
+            # branch, which can hold far more; the commands below check it out and clone what this could not.
+            "$PY" "$ROOT/code/install.py" --clone-new-submodules
             git -c core.autocrlf=false -C "$ROOT" submodule update --init --depth 1 -- code/triflow || triflow_failed=1
             [ -e "$ROOT/code/triflow/.git" ] && git -C "$ROOT/code/triflow" config core.autocrlf false
             [ -n "$triflow_failed" ] && skip_triflow=(-c submodule.triflow.update=none)

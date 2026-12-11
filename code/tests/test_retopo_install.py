@@ -955,7 +955,7 @@ def test_a_download_with_git_is_tried_again_and_its_failure_carries_gits_word(tm
     monkeypatch.setattr(type(triflow), "submodule", tmp_path / "triflow")
     (tmp_path / "triflow" / ".git").mkdir(parents=True)
     monkeypatch.setattr(submodules, "init_triflow",
-                        lambda git, run, everything=False: [run([git, "-C", "x", "config", "core.autocrlf", "false"], tmp_path),
+                        lambda git, run, dry_run=False, say=None: [run([git, "-C", "x", "config", "core.autocrlf", "false"], tmp_path),
                                                             run([git, "-C", "x", "submodule", "update", "--init", "y"], tmp_path)])
     monkeypatch.setattr(type(triflow), "_check_untouched", lambda self, ctx, git: None)
     monkeypatch.setattr(submodules, "triflow_missing", lambda triflow=None: [])
