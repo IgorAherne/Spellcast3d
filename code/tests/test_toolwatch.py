@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -313,6 +314,40 @@ def test_a_tool_that_owes_an_answer_and_does_nothing_is_stopped(tmp_path: Path,
             while proc.poll() is None:
                 assert time.monotonic() - began < 20, "the process tree was not killed"
                 await asyncio.sleep(0.1)
+        finally:
+            await pm.stop_all()
+            await client.aclose()
+
+    asyncio.run(main())
+
+
+@windows_only
+def test_a_tool_the_watch_only_observes_is_noted_once_and_never_stopped(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch,
+                                                                        caplog: pytest.LogCaptureFixture) -> None:
+    """stopped_when_silent False: the same silence is looked at, but past the limit the hub only writes one line, with
+    the last look's figures; no fault, no kill, and the request goes on waiting for its own answer or timeout."""
+    monkeypatch.setattr(toolwatch, "SILENCE_LIMIT", 2.0)
+    monkeypatch.setattr(toolwatch, "SAMPLE_INTERVAL", 0.5)
+    card_counter_seen(monkeypatch)
+    adapter = _fake_qwen(tmp_path)
+    adapter.stopped_when_silent = False
+
+    async def main() -> None:
+        pm, client = await _manager(tmp_path, adapter)
+        try:
+            tp = await pm.ensure_running("qwen")
+            request = asyncio.create_task(client.post(f"{tp.base_url}/spellcast/generate",
+                                                      json=_picture(tmp_path, "a lamp FAKE_FREEZE"), timeout=60))
+            with caplog.at_level(logging.WARNING, logger="spellcast.procman"):
+                await asyncio.sleep(7.0)                # past the limit twice over
+            assert tp.state == READY and tp.fault is None and not tp.faulted.is_set() and tp.alive()
+            assert not request.done()
+            noted = [r.getMessage() for r in caplog.records if "the watch only observes it" in r.getMessage()]
+            assert len(noted) == 1, noted
+            assert noted[0].startswith("Fake qwen showed no sign of work for ") and "page faults" in noted[0]
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
         finally:
             await pm.stop_all()
             await client.aclose()

@@ -19,7 +19,8 @@ leaves its GPU thread waiting for good while its HTTP thread still answers the h
 
 The silence watch runs on Windows only (SUPPORTED): there each process's time on the graphics card can be read. For
 a tool that uses the card the clock runs only once that time was seen to grow for its processes (Silence.needs_card):
-a counter blind to its work never gets it stopped. Linux
+a counter blind to its work never gets it stopped. A tool whose adapter says it is not stopped when silent
+(ToolAdapter.stopped_when_silent) is watched all the same, and its silence only noted in the log. Linux
 has no such counter here, and CUDA may spin a core while it waits on a dead card, so processor time proves nothing
 there; the tools' own timeouts stand. A tool that runs slowly because other programs took the graphics card's memory
 (its weights then cross the PCIe bus: the card at a few per cent, the processor near idle) still uses the card every

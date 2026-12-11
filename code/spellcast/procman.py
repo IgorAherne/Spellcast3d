@@ -445,6 +445,7 @@ class ToolProcess:
         self.fault: toolwatch.Fault | None = None
         self.faulted = asyncio.Event()
         self.kill_task: asyncio.Task[None] | None = None    # the faulted process's tree being killed
+        self.silence_noted = False      # a silence of a tool the watch only observes is in the log (procman._look)
 
     @property
     def name(self) -> str:
@@ -972,7 +973,7 @@ class ProcessManager:
                             f"{paths.LAUNCHER} again to repair the installation.", 503) from e
         assert proc.stdout is not None
         tp.proc, tp.port, tp.gpu_claimed = proc, port, False
-        tp.fault, tp.faulted = None, asyncio.Event()
+        tp.fault, tp.faulted, tp.silence_noted = None, asyncio.Event(), False
         loop = asyncio.get_running_loop()
 
         def dying() -> None:                    # (the pump's thread)
@@ -1033,16 +1034,26 @@ class ProcessManager:
 
     async def _look(self, tp: ToolProcess, proc: subprocess.Popen[bytes], silence: toolwatch.Silence) -> None:
         """One look of the watch: a tool that has owed an answer for SILENCE_LIMIT seconds without a sign of life
-        is a fault."""
+        is a fault - or, one the watch only observes (ToolAdapter.stopped_when_silent), a line in the log."""
         owed = tp.state in (STARTING, READY) and toolwatch.ASKED.owed(tp.port)
         found = await asyncio.to_thread(lambda: toolwatch.signs([proc.pid, *descendants(proc.pid)])) if owed else None
         silent = silence.look(owed, found, time.monotonic())
         toolwatch.trace(tp.tool_id, silent, silence)
-        if silent >= toolwatch.SILENCE_LIMIT and tp.proc is proc:
-            log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
-            self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT),
-                        f"{tp.name} stopped answering: it showed no sign of work (processor, graphics card, disk or "
-                        f"memory) for {silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
+        if silent < toolwatch.SILENCE_LIMIT or tp.proc is not proc:
+            return
+        if not tp.adapter.stopped_when_silent:          # watched, not stopped: the log says so, once per process
+            if not tp.silence_noted:
+                tp.silence_noted = True
+                done = silence.done or toolwatch.Signs(cpu=0.0, io=0, gpu=0)
+                log.warning("%s showed no sign of work for %.0f s while Spellcast3D waited for it (last look: "
+                            "processor %.3f s, %d file reads and writes, %d page faults, graphics card %.1f ms); it was "
+                            "NOT stopped: the watch only observes it", tp.name, silent, done.cpu, done.io, done.faults,
+                            done.gpu / 1e4)
+            return
+        log.warning("%s showed no sign of life for %.0f s while Spellcast3D waited for it", tp.name, silent)
+        self._fault(tp, proc, toolwatch.Fault(toolwatch.SILENT),
+                    f"{tp.name} stopped answering: it showed no sign of work (processor, graphics card, disk or "
+                    f"memory) for {silent:.0f} s while Spellcast3D waited for it, so it was stopped; {RESTART_HOW}")
 
     def _crashed(self, tp: ToolProcess, proc: subprocess.Popen[bytes]) -> None:
         """The tool printed toolwatch.FATAL: it is dead, whatever its process still does. (Its last four meaningful

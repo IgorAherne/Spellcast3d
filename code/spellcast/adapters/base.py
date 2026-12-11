@@ -190,6 +190,10 @@ class ToolAdapter(abc.ABC):
     # may start early, beside the GPU tool that holds the card, and takes the card at its first job
     # (ProcessManager.claim_gpu).
     gpu_at_start: bool = True
+    # Whether the hub stops the tool when it shows no sign of work for toolwatch.SILENCE_LIMIT seconds while it owes an
+    # answer (procman's watch). False: the watch only notes it in the log, once per process, and the tool's own
+    # timeouts stand - for a tool whose healthy work the watch has not been measured on yet.
+    stopped_when_silent: bool = True
     ui_path: str = "/"      # native UI path relative to base_url (the iframe target)
     # A license the artist must know about when picking the tool, shown by the page (/api/status tools):
     # {"name": "ADPNCL 1.0", "url": "https://...", "noncommercial": True}; "research": True flags a research licence

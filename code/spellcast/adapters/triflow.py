@@ -106,6 +106,7 @@ class TriflowAdapter(ToolAdapter):
     role = "retopology tool"
     stage = "retopo"
     uses_gpu = True
+    stopped_when_silent = False      # (not measured under the watch yet: it only notes a silence)
     ui_path = "/spellcast/health"      # no page of its own
     license = {"name": "ADPNCL 1.0 (non-commercial)", "url": LICENSE_URL, "noncommercial": True,
                "links": [{"label": "MeshLib terms", "url": MESHLIB_LICENSE_URL}]}
