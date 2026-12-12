@@ -370,7 +370,8 @@ def test_launch_spec_and_licence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert args == {"--port": "7776", "--projects-root": str(paths.PROJECTS), "--models": str(paths.MODELS_QWEN),
                     "--albedo": str(paths.MODELS_ALBEDO),
                     "--flux3-models": str(paths.MODELS_FLUX3), "--sdcpp": str(sdcpp), "--quality": "Q5_K_M",
-                    "--text-encoder": config.qwen_text_encoder(), "--first-model": "turbo", "--matmul": "mmq"}
+                    "--text-encoder": config.qwen_text_encoder(), "--first-model": "turbo", "--matmul": "mmq",
+                    "--first-stage": "images"}
     assert spec.cwd == sdcpp and spec.env["PATH"].split(os.pathsep)[0] == str(sdcpp)    # its DLLs load
     assert spec.env["VIRTUAL_ENV"] == str(paths.venv_dir(QWEN)) and spec.ready_timeout >= 600
     assert adapter.license == LICENSE and adapter.uses_gpu and adapter.role == "image generator"
@@ -457,6 +458,33 @@ def test_faster_image_generation_starts_the_launcher_on_the_int8_matmuls(tmp_pat
     launcher = (paths.LAUNCHERS / "qwen_server.py").read_text(encoding="utf-8")
     choices = re.search(r"^MATMULS = (\(.*\))$", launcher, re.MULTILINE)
     assert choices and set(ast.literal_eval(choices.group(1))) == {"mmq", "int8"}       # what the launcher takes
+
+
+def test_only_a_start_for_omnitexture_asks_the_launcher_to_warm_up(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """--first-stage: the stage the start is for (aim's "stage", an arrival's or a job's; none: Images). The launcher
+    warms itself up for Omni-Texture alone (qwen_server.build_app's `warm`); the start after takes Images' again."""
+    sdcpp = tmp_path / "sdcpp"
+    sdcpp.mkdir()
+    monkeypatch.setattr(paths, "QWEN_SDCPP", sdcpp)
+    adapter = QwenAdapter()
+
+    def stage(wish: dict[str, Any] | None = None) -> str:
+        if wish is not None:
+            adapter.aim(wish)
+        argv = adapter.launch_spec(7776, {}).argv
+        return argv[argv.index("--first-stage") + 1]
+
+    assert stage() == "images"
+    assert stage({"stage": "omnitexture"}) == "omnitexture"
+    assert stage() == "images", "that start alone"
+    assert stage({"stage": "omnitexture", "model": "turbo", "displace": True}) == "omnitexture"
+    for wish in ({"stage": "images"}, {"stage": "mesh"}, {}, {"model": "full"}):
+        assert stage(wish) == "images", wish
+    launcher = (paths.LAUNCHERS / "qwen_server.py").read_text(encoding="utf-8")
+    choices = re.search(r'"--first-stage", choices=(\(.*?\))', launcher)
+    assert choices and set(ast.literal_eval(choices.group(1))) == {"images", "omnitexture"}   # what the launcher takes
+    assert 'warm=args.first_stage == "omnitexture"' in launcher
 
 
 def test_a_profiling_switch_starts_the_profiled_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

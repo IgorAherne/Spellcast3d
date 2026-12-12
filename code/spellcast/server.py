@@ -978,9 +978,10 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
         its work (procman.warm). The body, when there is one, is the wish: {"model"} names the image generator's
         model the artist has picked (the start loads it first; a start that loads another is dropped for it), and
         {"displace": true} lets the start take the card from a tool that idles on it (an arrival through the call to
-        action asks so, and Images and Retopo at every arrival; else only when that displaces nothing). A tool that takes the graphics card at start is left alone while jobs wait or
-        run: their own tools come first. Never refuses a tool that cannot start now (404 only for one that does not
-        exist) and does not wait for it: the tool's status, with "warmed" (whether a start began)."""
+        action asks so, and Images and Retopo at every arrival; else only when that displaces nothing). A tool that
+        takes the graphics card at start is left alone while jobs wait or run: their own tools come first. Never
+        refuses a tool that cannot start now (404 only for one that does not exist) and does not wait for it: the
+        tool's status, with "warmed" (whether a start began)."""
         adapter = hub.procman.get(tool).adapter
         wish = body or {}
         jobs_first = adapter.uses_gpu and adapter.gpu_at_start and bool(hub.jobs.active_projects())

@@ -1520,6 +1520,131 @@ def test_routes(root: Path, fake_pictures: list[Path]) -> None:
     assert client.get("/spellcast/health").json()["loading"] is True
 
 
+def test_a_process_started_for_omnitexture_warms_up_on_its_gpu_thread_behind_the_load(
+        root: Path, fake_pictures: list[Path]) -> None:
+    """build_app(warm=True), as --first-stage omnitexture asks: QwenEngine.warm_omnitexture on the GPU thread once the
+    load queued there before it is over; a request waits behind it there. Nothing for another stage, for an engine
+    without it, nor after a load that failed; and the hub cannot ask for it (no route)."""
+    class Warming(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.warmed: list[bool] = []
+
+        def warm_omnitexture(self, albedo: bool = True) -> float:
+            self.warmed.append(albedo)
+            return 1.5
+
+    engine, gpu, loading = Warming(), server.GpuWorker(), threading.Event()
+    engine.ready = False
+
+    def load() -> None:
+        loading.wait(10)
+        engine.ready = True
+
+    gpu.submit(load)
+    client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, warm=True))
+    assert engine.warmed == [], "not before the model is loaded"
+    loading.set()
+    gpu.run(lambda: None)
+    assert engine.warmed == [True]
+    r = client.post("/spellcast/generate", json=_request(root, seed=3).model_dump())
+    assert r.status_code == 200 and engine.calls == [("a wooden treasure chest", 3, 0)]
+    assert client.post("/spellcast/warm_up", json={}).status_code == 404
+    for other, warm in ((Warming(), False), (FakeEngine(), True)):
+        idle = server.GpuWorker()
+        server.build_app(other, idle, server.Progress(), root, {}, warm=warm)
+        idle.run(lambda: None)
+        assert getattr(other, "warmed", []) == []
+    failed, idle = Warming(), server.GpuWorker()
+    failed.ready = False                                    # its load failed: the process is ending
+    server.build_app(failed, idle, server.Progress(), root, {}, warm=True)
+    idle.run(lambda: None)
+    assert failed.warmed == []
+    given = ["--sdcpp", "x", "--models", "y", "--port", "1"]
+    assert server.parse_args(given).first_stage == "images"
+    assert server.parse_args([*given, "--first-stage", "omnitexture"]).first_stage == "omnitexture"
+
+
+@pytest.mark.parametrize("cuda", [False, True])
+def test_a_warm_up_that_breaks_cuda_ends_the_process_before_any_view(root: Path, fake_pictures: list[Path],
+                                                                     cuda: bool) -> None:
+    """A warm-up's error is checked as a request's is: CUDA that no longer works makes Qwen-Image not ready and ends
+    the process (the hub starts it afresh before the job, rather than losing its first prop); with CUDA working it
+    stays, and the first view pays the first use."""
+    class Failing(FakeEngine):
+        def warm_omnitexture(self, albedo: bool = True) -> float:
+            raise server.GenerationFailed("[ERROR] CUDA error: an illegal memory access was encountered")
+
+    exits: list[bool] = []
+    engine, gpu = Failing(), server.GpuWorker()
+    client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, cuda_works=lambda: cuda,
+                                         exit_later=lambda: exits.append(True), warm=True))
+    gpu.run(lambda: None)                                   # the warm-up has run
+    assert client.get("/spellcast/health").json()["ready"] is cuda
+    assert exits == ([] if cuda else [True])
+    r = client.post("/spellcast/generate", json=_request(root).model_dump())
+    if cuda:
+        assert r.status_code == 200
+    else:
+        assert r.status_code == 503 and r.json()["kind"] == "restart"
+
+
+def test_a_cancel_that_stops_the_warm_up_is_no_failure(root: Path, fake_pictures: list[Path],
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    """A request's cancel that reaches the warm-up ahead of it (the engine's one cancel flag) stops the warm-up: no
+    traceback, no "failed" in the log, and Qwen-Image stays ready."""
+    class Stopped(FakeEngine):
+        def warm_omnitexture(self, albedo: bool = True) -> float:
+            raise server.Cancelled()
+
+    engine, gpu = Stopped(), server.GpuWorker()
+    client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, cuda_works=lambda: False,
+                                         exit_later=lambda: pytest.fail("no exit"), warm=True))
+    gpu.run(lambda: None)
+    out = capsys.readouterr()
+    assert "Traceback" not in out.out + out.err and "failed" not in out.out + out.err
+    assert "warm-up stopped" in out.out and client.get("/spellcast/health").json()["ready"] is True
+
+
+def test_the_warm_up_draws_a_small_view_and_its_albedo_once_before_any_request(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """QwenEngine.warm_omnitexture: one WARM_SIDE picture as an Omni-Texture view asks for one (two example pictures,
+    a start picture, a mask) with the loaded model, then an albedo (only with the add-on), once per process; never
+    after a request (that paid the first use), nor with FLUX.3 loaded. Pillow is a fake here."""
+    class Picture:
+        def __init__(self, mode: str, size: tuple[int, int], colour: Any = 0) -> None:
+            self.mode, self.size = mode, size
+
+        def paste(self, colour: Any, box: Any) -> None:
+            pass
+
+    pil = type(sys)("PIL")
+    pil.Image = types.SimpleNamespace(new=Picture)
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    asked: list[Any] = []
+
+    def make(model: str = "turbo", albedo: bool = True) -> Any:
+        engine = server.QwenEngine.__new__(server.QwenEngine)
+        engine.ctx, engine.model = 1, model
+        engine.albedo_files = {"lora": Path("l")} if albedo else None
+        engine.generate = lambda req, seed, refs, init=None, mask=None: asked.append(
+            ("generate", req.model, req.width, req.height, seed, [r.mode for r in refs], init.mode, mask.mode))
+        engine.albedo = lambda picture: asked.append(("albedo", picture.size))
+        return engine
+
+    engine = make()
+    assert isinstance(engine.warm_omnitexture(), float)
+    side = server.WARM_SIDE
+    assert asked == [("generate", "turbo", side, side, 0, ["RGBA", "RGBA"], "RGB", "L"), ("albedo", (side, side))]
+    assert engine.warm_omnitexture() is None and len(asked) == 2 and not engine.served       # once per process
+    asked.clear()
+    used = make("full", albedo=False)
+    used.served = True                                      # a request came first
+    assert used.warm_omnitexture() is None and asked == []
+    assert make("full", albedo=False).warm_omnitexture() is not None and [a[0] for a in asked] == ["generate"]
+    assert make("flux3").warm_omnitexture() is None
+
+
 class _ContextLib:
     """The DLL's context calls as QwenEngine's load, free and use_model make them: the denoiser each new context was
     made with, and the contexts freed. A denoiser whose name is in `fail_for` makes no context (new_sd_ctx NULL)."""

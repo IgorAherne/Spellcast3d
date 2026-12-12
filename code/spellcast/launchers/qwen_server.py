@@ -302,6 +302,10 @@ READ_CHUNK = 16 << 20
 # The components SD_PIN_PARAMS names and the files (model_sets' keys) they are read from, in the engine's own order
 # (its model_loader's: the denoiser, the text encoder, its vision part, the VAE).
 PINNED_FILES = (("diffusion", "diffusion"), ("text_encoder", "llm"), ("text_encoder", "vision"))
+# The warm-up (QwenEngine.warm_omnitexture): a picture this small, with two example pictures, a start picture and a
+# mask, and the albedo of one, so the first use of every part of an Omni-Texture view is paid before its first view
+WARM_SIDE = 256
+WARM_PROMPT = "A plain grey test card."
 FLUX3_REFERENCES_FULL_SIZE = 2    # FLUX.3 example pictures at the engine's full size; more share that many's pixels
 OPAQUE_ALPHA = 250                 # the model's alpha on an opaque picture is 253-255, not exactly 255
 # A picture has a see-through part when more than CUTOUT_SHARE of its pixels are below SEE_THROUGH_ALPHA. Ten
@@ -1942,6 +1946,7 @@ class QwenEngine:
             if out:
                 lib.free_sd_images(out, count.value)
         del keep
+        self.served = True
         if self.progress.cancel.is_set() and not pictures:
             raise Cancelled()       # pictures finished before the cancel (during the decode at the end) are kept
         if not pictures or (not ok and not self.progress.cancel.is_set()):
@@ -1980,10 +1985,46 @@ class QwenEngine:
         try:
             img = out[0]
             mode = "RGBA" if img.channel == 4 else "RGB"
+            self.served = True
             return Image.frombytes(mode, (img.width, img.height),
                                    ctypes.string_at(img.data, img.width * img.height * img.channel)).convert("RGB")
         finally:
             lib.free_sd_images(out, 1)
+
+    served = False                  # a picture or an albedo was made: the first use is paid (warm_omnitexture)
+    warm_seconds: float | None = None
+
+    def warm_omnitexture(self, albedo: bool = True) -> float | None:
+        """Pay the first use of an Omni-Texture view before the first view asks for one (the process was started for
+        Omni-Texture: build_app's `warm`): a WARM_SIDE picture drawn from two example pictures, a start picture and a
+        mask as a view's, then an albedo (the add-on's files read, its weights staged), so the first view of the job
+        runs as fast as the others. What it leaves in the engine's caches is keyed by its own pictures and words,
+        which no request has; the albedo's decode remembers the tiles of the last size only, and a view's is another.
+        -> its seconds, or None when a request came first (it paid that) or FLUX.3 is the model loaded."""
+        from PIL import Image
+
+        if self.served or self.warm_seconds is not None or not self.ctx or self.model not in QWEN_MODELS:
+            return None
+        self.warm_seconds = 0.0
+        started = time.monotonic()
+        side, middle = WARM_SIDE, (WARM_SIDE // 4, WARM_SIDE // 4, 3 * WARM_SIDE // 4, 3 * WARM_SIDE // 4)
+        grey = Image.new("RGBA", (side, side), (128, 128, 128, 255))
+        marked = Image.new("RGBA", (side, side), (0, 0, 0, 255))
+        marked.paste((255, 255, 255, 255), middle)
+        start = Image.new("RGB", (side, side), (96, 96, 96))
+        mask = Image.new("L", (side, side), 0)
+        mask.paste(255, middle)
+        req = GenerateRequest(prompt=WARM_PROMPT, width=side, height=side, model=self.model, steps=1,
+                              cfg_scale=CFG_SCALE, seed=0, transparent=False, first_block_cache=False, out_dir=".",
+                              strength=0.9)
+        try:
+            self.generate(req, 0, [grey, marked], init=start, mask=mask)
+            if albedo and self.albedo_files:
+                self.albedo(start)
+        finally:
+            self.served = False
+            self.warm_seconds = round(time.monotonic() - started, 1)
+        return self.warm_seconds
 
 
 # ---- pictures in and out (Pillow) ----------------------------------------------------------------------------------
@@ -3104,11 +3145,12 @@ def request_words(req: GenerateRequest, seed: int, capability: tuple[int, int]) 
 
 def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Path | None,
               info: dict[str, Any], cuda_works: Callable[[], bool] | None = None,
-              exit_later: Callable[[], None] | None = None) -> FastAPI:
+              exit_later: Callable[[], None] | None = None, warm: bool = False) -> FastAPI:
     """The /spellcast/* routes around `engine` (a QwenEngine, or anything with .ready, .loading, .has_vision, .lib,
     .generate(req, seed, references) and .cancel()). cuda_works(): whether CUDA still works after a failure (default:
     yes). exit_later(): what ends this process a moment after an answer that says CUDA broke (default: os._exit(3) a
-    second later)."""
+    second later). warm: the process was started for Omni-Texture (--first-stage), so the first use of a view is paid
+    now on the GPU thread, behind the model's load (warm_up)."""
     app = FastAPI(title="Qwen-Image 2.1 for Spellcast3D", docs_url=None, redoc_url=None, openapi_url=None)
     working = threading.Lock()      # one request at a time: a second one is refused, never queued behind the first
     state = {"broken": False}       # CUDA broke: no more pictures; the process exits
@@ -3347,6 +3389,38 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
         exit_later()
         return error_response(500, BROKEN + " " + again, "restart")
 
+    def warm_up() -> None:
+        """The first use of an Omni-Texture view paid on the GPU thread (QwenEngine.warm_omnitexture), once the load
+        queued there before it is over: a request that comes meanwhile waits behind it (never "busy"), and one
+        served before it makes it needless."""
+        warm_omnitexture = getattr(engine, "warm_omnitexture", None)
+        if warm_omnitexture is None or state["broken"] or not engine.ready:
+            return
+        try:
+            seconds = warm_omnitexture()
+        except Cancelled:       # the cancel of a request waiting behind it (which stops that one too)
+            print("[spellcast] The warm-up stopped: the pictures waiting behind it were cancelled.", flush=True)
+            return
+        except Exception:
+            traceback.print_exc()
+            # As failed() does for a request (on the GPU thread already: cuda_works directly)
+            if not (engine.ready and cuda_works()):
+                state["broken"] = True
+                engine.ready = False
+                print("[spellcast] The graphics card does not answer Qwen-Image any more after the warm-up's "
+                      "error: it stops now, and the hub starts it again for the next pictures.", flush=True)
+                exit_later()
+                return
+            print("[spellcast] The warm-up failed (above); the first view pays its first use instead.", flush=True)
+            return
+        finally:
+            progress.stop()
+        if seconds is not None:
+            print(f"[spellcast] Warmed up for Omni-Texture in {seconds:.1f} s (a {WARM_SIDE}x{WARM_SIDE} picture "
+                  "and its albedo): the first view starts as fast as the others.", flush=True)
+
+    if warm:
+        gpu.submit(warm_up)
     return app
 
 
@@ -3371,6 +3445,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--first-model", choices=MODELS, default=None,
                    help="the model loaded first, when its files are there and this engine draws it: the one the artist "
                         "has picked, so no other is loaded before it (default: the Turbo)")
+    p.add_argument("--first-stage", choices=("images", "omnitexture"), default="images",
+                   help="the stage the hub started it for: for omnitexture the first use of a view is paid once the "
+                        "model is loaded (QwenEngine.warm_omnitexture), so the job's first view runs as fast as the "
+                        "others")
     p.add_argument("--text-encoder", default=manifest.DEFAULT_TEXT_ENCODER,
                    help=f"the text encoder's size: {', '.join(manifest.QWEN_TEXT_ENCODERS)} (a bigger one in --models "
                         "is read in its place when this one is not there)")
@@ -3643,7 +3721,8 @@ def main() -> int:
     info = {"gpu": device["name"], "vram_mb": device["total_mb"], "placement": placement["name"], "quality": quality,
             "sheet_side": sheet_side(placement["picture_mb"]),
             "sdcpp": sdcpp.PINNED_TAG if sdcpp.is_pinned(lib) else sdcpp.commit(lib)}
-    app = build_app(engine, gpu, progress, projects_root, info, cuda_works=cuda.works)
+    app = build_app(engine, gpu, progress, projects_root, info, cuda_works=cuda.works,
+                    warm=args.first_stage == "omnitexture")
     code = 0
     try:
         uvicorn.run(LoopbackGuard(app) if is_loopback(args.host) else app, host=args.host, port=args.port,
