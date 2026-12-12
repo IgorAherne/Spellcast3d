@@ -33,16 +33,18 @@ export const toolOf = (stage, box) => (stage === 'retopo' ? retopoMethod(box) : 
 
 /**
  * What the page asks of the hub as the artist arrives at a stage, or picks something else there (POST .../warm).
- * `wish`: the stage's, {tool, model?, stage?, displace?} or null; `tools`: the hub's status of each. -> {tool, wish}
- * to send, or null: a tool that cannot run here is not asked, and one that runs already only when the wish names a
- * model or a stage (it may hold another model, or the image generator another stage's arithmetic: the hub then
- * starts it anew for the wish).
+ * `wish`: the stage's, {tool, model?, stage?, displace?} or null; `tools`: the hub's status of each; `onward`: the
+ * artist pressed the call to action into the stage, so its tool takes the card from a tool idling on it (displace;
+ * any other arrival only where the stage's wish says so). -> {tool, wish} to send, or null: a tool that cannot run
+ * here is not asked, and one that runs already only when the wish names a model or a stage (it may hold another
+ * model, or the image generator another stage's arithmetic: the hub then starts it anew for the wish).
  */
-export function warmAsk(tools, wish) {
+export function warmAsk(tools, wish, onward = false) {
   const { tool, ...rest } = wish || {};
   const st = tool ? tools?.[tool] : null;
   if (!st?.installed || !st.supported) return null;
-  return st.state === 'stopped' || rest.model || rest.stage ? { tool, wish: rest } : null;
+  if (st.state !== 'stopped' && !rest.model && !rest.stage) return null;
+  return { tool, wish: onward ? { ...rest, displace: true } : rest };
 }
 
 /**

@@ -56,10 +56,6 @@ the alternative, cannot stop a picture it has started). Routes for the hub (adap
                                view's at 3/4 of its sides: lighting_off); health says "albedo"
                                when the add-on is there and the engine build runs it; errors as for generate, never
                                "cancelled": the pass runs to its end (seconds) and reports no progress
-    POST /spellcast/warm_up    {albedo} -> {"queued"}: once per process, before any request, a small picture and its
-                               albedo on the GPU thread, so an Omni-Texture job's first view does not pay the first use
-                               (the hub asks when it started this process early for Omni-Texture); a request that
-                               comes meanwhile waits for it
     POST /spellcast/cancel     {} stop the running picture within one step (kind "cancelled")
     POST /spellcast/shutdown   {} graceful stop, as CTRL_BREAK
 Paths (out_dir, ref_images, picture, out) must lie inside --projects-root when it is given.
@@ -306,10 +302,6 @@ READ_CHUNK = 16 << 20
 # The components SD_PIN_PARAMS names and the files (model_sets' keys) they are read from, in the engine's own order
 # (its model_loader's: the denoiser, the text encoder, its vision part, the VAE).
 PINNED_FILES = (("diffusion", "diffusion"), ("text_encoder", "llm"), ("text_encoder", "vision"))
-# The warm-up (QwenEngine.warm_omnitexture): a picture this small, with two example pictures, a start picture and a
-# mask, and the albedo of one, so the first use of every part of an Omni-Texture view is paid before its first view
-WARM_SIDE = 256
-WARM_PROMPT = "A plain grey test card."
 FLUX3_REFERENCES_FULL_SIZE = 2    # FLUX.3 example pictures at the engine's full size; more share that many's pixels
 OPAQUE_ALPHA = 250                 # the model's alpha on an opaque picture is 253-255, not exactly 255
 # A picture has a see-through part when more than CUTOUT_SHARE of its pixels are below SEE_THROUGH_ALPHA. Ten
@@ -1950,7 +1942,6 @@ class QwenEngine:
             if out:
                 lib.free_sd_images(out, count.value)
         del keep
-        self.served = True
         if self.progress.cancel.is_set() and not pictures:
             raise Cancelled()       # pictures finished before the cancel (during the decode at the end) are kept
         if not pictures or (not ok and not self.progress.cancel.is_set()):
@@ -1989,46 +1980,10 @@ class QwenEngine:
         try:
             img = out[0]
             mode = "RGBA" if img.channel == 4 else "RGB"
-            self.served = True
             return Image.frombytes(mode, (img.width, img.height),
                                    ctypes.string_at(img.data, img.width * img.height * img.channel)).convert("RGB")
         finally:
             lib.free_sd_images(out, 1)
-
-    served = False                  # a picture or an albedo was made: the first use is paid (warm_omnitexture)
-    warm_seconds: float | None = None
-
-    def warm_omnitexture(self, albedo: bool = True) -> float | None:
-        """Pay the first use of an Omni-Texture view now, while nobody waits (the hub asks when it started this process
-        early for Omni-Texture): a WARM_SIDE picture drawn from two example pictures, a start picture and a mask as a
-        view's, then an albedo (the add-on's files read, its weights staged), so the first view of the job runs as
-        fast as the others. What it leaves in the engine's caches is keyed by its own pictures and words, which no
-        request has; the albedo's decode remembers the tiles of the last size only, and a view's is another.
-        -> its seconds, or None when a request came first (it paid that) or FLUX.3 is the model loaded."""
-        from PIL import Image
-
-        if self.served or self.warm_seconds is not None or not self.ctx or self.model not in QWEN_MODELS:
-            return None
-        self.warm_seconds = 0.0
-        started = time.monotonic()
-        side, middle = WARM_SIDE, (WARM_SIDE // 4, WARM_SIDE // 4, 3 * WARM_SIDE // 4, 3 * WARM_SIDE // 4)
-        grey = Image.new("RGBA", (side, side), (128, 128, 128, 255))
-        marked = Image.new("RGBA", (side, side), (0, 0, 0, 255))
-        marked.paste((255, 255, 255, 255), middle)
-        start = Image.new("RGB", (side, side), (96, 96, 96))
-        mask = Image.new("L", (side, side), 0)
-        mask.paste(255, middle)
-        req = GenerateRequest(prompt=WARM_PROMPT, width=side, height=side, model=self.model, steps=1,
-                              cfg_scale=CFG_SCALE, seed=0, transparent=False, first_block_cache=False, out_dir=".",
-                              strength=0.9)
-        try:
-            self.generate(req, 0, [grey, marked], init=start, mask=mask)
-            if albedo and self.albedo_files:
-                self.albedo(start)
-        finally:
-            self.served = False
-            self.warm_seconds = round(time.monotonic() - started, 1)
-        return self.warm_seconds
 
 
 # ---- pictures in and out (Pillow) ----------------------------------------------------------------------------------
@@ -3377,44 +3332,6 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
             return failed(failure, "Try again.")
         print(f"[spellcast] The albedo of {Path(req.picture).name} in {seconds:.1f} s.", flush=True)
         return JSONResponse({"image": str(Path(req.out)), "seconds": round(seconds, 1)})
-
-    @app.post("/spellcast/warm_up")
-    def warm_up(body: dict[str, Any] = Body(...)) -> JSONResponse:
-        """The first use of an Omni-Texture view paid now (QwenEngine.warm_omnitexture), on the GPU thread: a request
-        that comes meanwhile waits for it there (never "busy"); one under way already makes it needless.
-        -> {"queued"}."""
-        warm = getattr(engine, "warm_omnitexture", None)
-        if warm is None or state["broken"] or not engine.ready or working.locked():
-            return JSONResponse({"queued": False})
-        albedo = body.get("albedo") is not False
-
-        def work() -> None:
-            try:
-                seconds = warm(albedo)
-            except Cancelled:       # the cancel of a request waiting behind it (which stops that one too)
-                print("[spellcast] The warm-up stopped: the pictures waiting behind it were cancelled.", flush=True)
-                return
-            except Exception:
-                traceback.print_exc()
-                # As failed() does for a request (on the GPU thread already: cuda_works directly)
-                if not (engine.ready and cuda_works()):
-                    state["broken"] = True
-                    engine.ready = False
-                    print("[spellcast] The graphics card does not answer Qwen-Image any more after the warm-up's "
-                          "error: it stops now, and the hub starts it again for the next pictures.", flush=True)
-                    exit_later()
-                    return
-                print("[spellcast] The warm-up failed (above); the first view pays its first use instead.",
-                      flush=True)
-                return
-            finally:
-                progress.stop()
-            if seconds is not None:
-                print(f"[spellcast] Warmed up for Omni-Texture in {seconds:.1f} s (a {WARM_SIDE}x{WARM_SIDE} picture "
-                      "and its albedo): the first view starts as fast as the others.", flush=True)
-
-        gpu.submit(work)
-        return JSONResponse({"queued": True})
 
     def failed(failure: JSONResponse, again: str) -> JSONResponse:
         """A request's failure answer. A CUDA error can leave the GPU context unusable, and a model switch that could

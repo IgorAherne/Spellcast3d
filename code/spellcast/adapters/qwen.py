@@ -373,7 +373,7 @@ class QwenAdapter(ToolAdapter):
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
         global _holding, _matmul
-        # this start alone loads the model an early start asked for: a later one (a job's, a hand-off's) the Turbo;
+        # this start alone loads the model an early start asked for: a later one (a job's) the Turbo;
         # and it takes the arithmetic of the stage it was asked for (Images' when none was)
         _holding, self.first_model = self.first_model or DEFAULT_MODEL, None
         _matmul, self.first_stage = matmul_arg(settings, self.first_stage), "images"
@@ -421,23 +421,11 @@ class QwenAdapter(ToolAdapter):
         except httpx.HTTPError:
             pass
 
-    async def warm_up(self, client: httpx.AsyncClient, base_url: str, stage: str) -> None:
-        """Started early for `stage` (the job runner's hand-off, once ready): for Omni-Texture, have Qwen-Image draw
-        a small picture and its albedo now (POST /spellcast/warm_up), so that the first view of the job does not pay
-        the add-on's loading and the first use of the engine's graphs. Never raises: it only saves time."""
-        if stage != "omnitexture":
-            return
-        try:
-            await client.post(f"{base_url}/spellcast/warm_up", json={"albedo": True}, timeout=10.0)
-        except httpx.HTTPError:
-            pass
-
     def prop_order(self, stage: str, props: list[dict[str, Any]], running: bool = True) -> list[str]:
         """The order a job takes its props in: Omni-Texture's grouped by the Qwen-Image model each one draws with
         (the launcher holds one model and switches at every change), the one the launcher holds first, so the model
         is switched at most once: while it runs (`running`) the one it holds (_holding), else the Turbo, which a
-        job's start loads and the hand-off's warm-up warms. The artist's order within a group, and for the other
-        stages."""
+        job's start loads. The artist's order within a group, and for the other stages."""
         ids = [str(prop["id"]) for prop in props]
         if stage != "omnitexture":
             return ids

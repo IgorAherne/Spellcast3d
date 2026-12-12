@@ -844,7 +844,7 @@ class ProcessManager:
         card only at its first job always, one that takes it at start only while no other GPU tool holds the card or
         is busy (whatever gpu_exclusive says: such a start never puts a second tool on the card). With `displace`
         also while another GPU tool holds the card without a job on it: that one is stopped for this one as a start
-        would (the job runner's hand-off between stages, jobs.NEXT_STAGE; the page's arrival at Images). Never while
+        would (warm: the page's arrival at a stage through the call to action, and at Images or Retopo). Never while
         a GPU tool is busy with a job. The start is for `wish` (ToolAdapter.aim; none: the tool's default).
         While the background installer still has the tool (install_wait: it installs it, has not said yet whether it
         does, or measures the card for a GPU tool) the start waits for it, then is decided by these same rules; a

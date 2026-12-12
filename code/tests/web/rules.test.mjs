@@ -524,6 +524,22 @@ test('the early start asks for a stopped tool, and for a running one only when t
   assert.equal(warmAsk(undefined, { tool: 'qwen' }), null, 'before the hub has answered');
 });
 
+test('the call to action lets the tool of the stage it leads into take the card; another arrival as the stage wishes', () => {
+  const tools = {
+    qwen: { installed: true, supported: true, state: 'stopped' },
+    pixal3d: { installed: true, supported: true, state: 'ready' },
+    triflow: { installed: true, supported: true, state: 'stopped' },
+  };
+  const omni = { tool: 'qwen', stage: 'omnitexture' };
+  assert.deepEqual(warmAsk(tools, omni, true), { tool: 'qwen', wish: { stage: 'omnitexture', displace: true } });
+  assert.deepEqual(warmAsk(tools, omni), { tool: 'qwen', wish: { stage: 'omnitexture' } },
+    'a click in the header, or the page opening there: only when that displaces nothing');
+  assert.deepEqual(warmAsk(tools, { tool: 'triflow', displace: true }), { tool: 'triflow', wish: { displace: true } },
+    'a stage whose own wish displaces (Retopo) does so at every arrival');
+  assert.equal(warmAsk(tools, { tool: 'pixal3d' }, true), null, 'running already (3D-Refine after a 3D job): nothing to ask');
+  assert.equal(warmAsk(tools, null, true), null, 'no wish (Omni-Texture with no chosen prop waiting): nothing loads');
+});
+
 test('going on to Retopo or to the bake never starts an Omni-Texture: only its own button paints', () => {
   // The artist chose props and moved on without pressing "Omni-Texture the chosen": nothing is painted for them.
   const boxes = [

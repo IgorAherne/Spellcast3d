@@ -408,7 +408,7 @@ def test_an_early_start_loads_the_model_the_artist_picked(tmp_path: Path, monkey
     adapter.aim({"model": "full"})
     assert first() == "full" and qwen._holding == "full"
     assert adapter.serves({"model": "full"}, {}) and not adapter.serves({"model": "turbo"}, {})
-    assert first() == "turbo", "that start alone: a job's or a hand-off's loads the Turbo"
+    assert first() == "turbo", "that start alone: a job's loads the Turbo"
     adapter.aim({"model": "full"})
     adapter.aim({})
     assert first() == "turbo", "a start without a wish drops the one before"

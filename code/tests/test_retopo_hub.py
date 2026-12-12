@@ -34,7 +34,7 @@ from spellcast.projects import (DEFAULT_STAGE_SETTINGS, EDITABLE_STAGES, RETOPO_
                                 ProjectError, ProjectStore, retopo_fresh, retopo_missing_sizes, retopo_size_of)
 from spellcast.server import create_app
 from spellcast import jobs as jobs_module
-from test_core import FakeAdapter, make_settings, manager, wait_state
+from test_core import FakeAdapter, make_settings, manager
 from test_projection_hub import FINISHED, FakeConverter, FakeImesh
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Spellcast3D is Windows-only")
@@ -964,7 +964,7 @@ def test_a_prop_whose_boxes_are_all_empty_skips_retopology_and_is_saved_as_its_d
     assert not retopo_skipped({"retopo": {"settings": {"sizes": [2]}}}) and not retopo_skipped({})
 
 
-# ---- one prop's unwrap beside the next prop's turn; the next stage's tool started early ------------------------
+# ---- one prop's unwrap beside the next prop's turn; the tools a job leaves as they are ------------------------
 
 def test_a_props_uv_unwrap_overlaps_the_next_props_turn_on_the_card(tmp_path: Path) -> None:
     """JobQueue._run_props: once a prop's mesh is made and Instant Meshes unwraps its UVs (CPU), the next prop goes to
@@ -1010,13 +1010,10 @@ def test_a_props_uv_unwrap_overlaps_the_next_props_turn_on_the_card(tmp_path: Pa
     asyncio.run(main())
 
 
-def test_a_omnitexture_job_done_keeps_qwen_image_on_the_card(tmp_path: Path,
-                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_omnitexture_job_done_keeps_qwen_image_on_the_card(tmp_path: Path) -> None:
     """The image generator stays loaded after Omni-Texture: the next stage's networks load only when its work is
-    asked for. An
-    Omni-Texture job - the stage's own, or a repaint of what the artist masked - hands the card to no one; the
-    retopology tool takes it when its first job comes."""
-    monkeypatch.setattr(jobs_module, "HANDOFF_SECONDS", 0.2)
+    asked for. An Omni-Texture job - the stage's own, or a repaint of what the artist masked - hands the card to no
+    one; the retopology tool takes it when its first job comes."""
     store = ProjectStore(tmp_path / "projects")
     ids = props_with_methods(store, {"A": "lato2"})
 
@@ -1039,34 +1036,28 @@ def test_a_omnitexture_job_done_keeps_qwen_image_on_the_card(tmp_path: Path,
     asyncio.run(main())
 
 
-def test_the_next_stages_tool_starts_early_once_a_job_is_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """jobs.NEXT_STAGE: a 3D job that is done hands the card to Qwen for Omni-Texture after HANDOFF_SECONDS,
-    stopping the idle Pixal3D; a job queued within the grace keeps the card for its own tool instead; a retopo
-    job done starts nothing new (Instant Meshes, its next stage's tool, runs)."""
-    monkeypatch.setattr(jobs_module, "HANDOFF_SECONDS", 0.4)
+def test_a_job_done_starts_and_stops_no_other_tool(tmp_path: Path) -> None:
+    """Whatever stage the artist goes on to (stages may be skipped), its tool loads as they arrive there, never
+    because a job ended: after an Images, a 3D and a Retopo job the job's own tool keeps the card for what the artist
+    does next in the stage, and no other tool is started or stopped."""
     store = ProjectStore(tmp_path / "projects")
-    ids = props_with_methods(store, {"A": "lato2", "B": "lato2"})
+    ids = props_with_methods(store, {"A": "lato2"})
+    tools = (paths.FORGE, "pixal3d", paths.QWEN, LATO2, TRIFLOW, IMESH)
 
     async def main() -> None:
-        adapters = retopo_adapters(tmp_path, **{paths.QWEN: FakeAdapter(paths.QWEN, "omnitexture", True, tmp_path)})
+        adapters = retopo_adapters(tmp_path, **{paths.FORGE: FakeAdapter(paths.FORGE, "images", True, tmp_path),
+                                                paths.QWEN: FakeAdapter(paths.QWEN, "omnitexture", True, tmp_path)})
         async with manager(tmp_path, adapters) as pm:
             queue = JobQueue(pm, store, pm.settings, adapters, pm.client)
             queue.start()
-            (job,) = await wait_jobs(queue, [(await queue.submit("mesh", "Demo", [ids["A"]]))["id"]])
-            assert job["status"] == "done" and pm.status("pixal3d")["holds_gpu"]
-            await wait_state(pm, paths.QWEN, {"ready"}, timeout=15)  # the hand-off: Qwen up, Pixal3D gone
-            assert pm.status("pixal3d")["state"] == "stopped" and pm.status(paths.QWEN)["holds_gpu"]
-            assert starts(pm, paths.QWEN) == 1
-
-            (job,) = await wait_jobs(queue, [(await queue.submit("mesh", "Demo", [ids["B"]]))["id"]])
-            assert job["status"] == "done" and pm.status(paths.QWEN)["state"] == "stopped"    # Pixal3D took the card back
-            store.patch_prop("Demo", ids["A"], {"retopo": {"settings": {"method": IMESH}}})
-            cpu = await queue.submit("retopo", "Demo", [ids["A"]], None, IMESH)          # within the grace
-            (job,) = await wait_jobs(queue, [cpu["id"]])
-            assert job["status"] == "done"
-            await asyncio.sleep(0.8)
-            assert pm.status(paths.QWEN)["state"] == "stopped" and pm.status("pixal3d")["holds_gpu"]   # no hand-off
-            assert pm.status(IMESH)["state"] == "ready" and starts(pm, LATO2) == 0 and starts(pm, paths.QWEN) == 1
+            for stage, tool in (("images", paths.FORGE), ("mesh", "pixal3d"), ("retopo", LATO2)):
+                (job,) = await wait_jobs(queue, [(await queue.submit(stage, "Demo", [ids["A"]]))["id"]])
+                assert job["status"] == "done" and job["tool"] == tool, job
+                before = {t: (pm.status(t)["state"], starts(pm, t)) for t in tools}
+                await asyncio.sleep(1.0)
+                assert {t: (pm.status(t)["state"], starts(pm, t)) for t in tools} == before, stage
+                assert pm.status(tool)["holds_gpu"], f"{tool} keeps the card after its {stage} job"
+            assert starts(pm, paths.QWEN) == 0 and starts(pm, TRIFLOW) == 0
             await queue.close()
 
     asyncio.run(main())
