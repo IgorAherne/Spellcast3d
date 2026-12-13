@@ -705,6 +705,14 @@ class _Glb:
         # copy back from the card, and no second copy in RAM beside DECODED's until unwrap lets those go.
         source_vertices = decoded_vertices
         source_faces = decoded_faces
+        # Pixal3D's decoded mesh as the model's detail surface (the remesh below makes the working mesh), made from a
+        # CuMesh of its own before the BVH and the remesh take the card (_detail_of)
+        detail = {}
+        if self.remesh:
+            del mesh                        # its buffers go before the detail's and the remesh's allocations
+            torch.cuda.empty_cache()
+            if self.detail_path and self.detail_faces:
+                detail = self._detail_of(cumesh, vertices, faces)
         # Build BVH for the current mesh to guide remeshing - unless the bvh step built it on the worker thread.
         # A host tree is uploaded for this step (a tenth of a second; what the upload takes on the card is inside
         # the hook's reserve, as the build's own upload was); an older cumesh's cuBVH uploads as it is built.
@@ -716,14 +724,7 @@ class _Glb:
             bvh.upload()
         self.report(BARS[1], 2, 6, always=True)
 
-        detail = {}
         if self.remesh:
-            # Pixal3D's decoded mesh as the model's detail surface (the remesh below makes the working mesh): the
-            # CuMesh that holds it, which goes before the remesh anyway, wound one way and reduced (_detail_of)
-            if self.detail_path and self.detail_faces:
-                detail = self._detail_of(mesh)
-            del mesh                        # its buffers go before the remesh's heavy allocation
-            torch.cuda.empty_cache()
             shell = self._remesh(cumesh, vertices, faces, aabb, grid_size, bvh)
         # The decoded mesh is not needed until the bake. A host tree lets go of its card copy and stays in RAM for
         # the bake (geometry's caller keeps it in the state); an older cumesh's tree is kept on the card for the
@@ -780,26 +781,32 @@ class _Glb:
                 "chart_vertex_offset": chart_vertex_offset, "chart_face_offset": chart_face_offset,
                 "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held, **detail}
 
-    def _detail_of(self, mesh: Any) -> dict:
-        """Pixal3D's decoded mesh in `mesh` (a CuMesh on the card, which the caller lets go of after) as the model's
-        detail surface: its triangles wound one way (the decode's face every way, patch by patch) and reduced by
-        cumesh to detail_faces - in seconds, about two gigabytes beside the decode at 1536, before the remesh takes
-        the card. -> DETAIL's tensors on the CPU, or nothing where the card has no room for it or it fails: the model
-        is made all the same, without a detail surface (export says so)."""
+    def _detail_of(self, cumesh: Any, vertices: Any, faces: Any) -> dict:
+        """Pixal3D's decoded mesh (`vertices`, `faces` on the card) as the model's detail surface: its triangles wound
+        one way (the decode's face every way, patch by patch) and reduced by cumesh to detail_faces, in a CuMesh of
+        its own that is let go of before the BVH and the remesh take the card. -> DETAIL's tensors on the CPU, or
+        nothing where the card has no room for it or it fails: the model is made all the same, without a detail
+        surface (export says so)."""
         import torch
 
         began = time.perf_counter()
+        mesh = None
         try:
+            mesh = cumesh.CuMesh()
+            mesh.init(vertices, faces)
             mesh.unify_face_orientations()
             if mesh.num_faces > self.detail_faces:
                 mesh.simplify(self.detail_faces, verbose=False)
-            vertices, faces = mesh.read()
-            found = {"detail_vertices": vertices.cpu(), "detail_faces": faces.cpu()}
+            made_vertices, made_faces = mesh.read()
+            found = {"detail_vertices": made_vertices.cpu(), "detail_faces": made_faces.cpu()}
+            del made_vertices, made_faces
         except Exception as exc:  # noqa: BLE001 - the card's memory or cumesh: the model is made without one
             print(f"[spellcast] The model's detail surface could not be made ({str(exc)[:200]}); the model is made "
                   f"without one.", flush=True)
-            torch.cuda.empty_cache()
             return {}
+        finally:
+            del mesh
+            torch.cuda.empty_cache()
         print(f"[spellcast] Detail surface: {int(found['detail_faces'].shape[0]):,} faces of the decoded mesh "
               f"({time.perf_counter() - began:.1f} s).", flush=True)
         return found
