@@ -336,7 +336,7 @@ _REFINED_KEPT = re.compile(r"mesh/refined-\d+\.glb")
 # record said of it: REFINED_BEFORE}, or None for the prop's own model and for one not kept -, "current": which model is
 # the prop's own (0: the original, n: the n-th pass's), "before": the original's record}. mesh.unrefined: the
 # original's parked file, while it is not the prop's own. Read through refinements().
-REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted")
+REFINED_BEFORE = ("stats", "geometry", "textured", "source", "unsculpted", "detail")
 # The passes a refinement request may name, each by the grid it ends at: one, or two with the second at 1536 (Hi3D's
 # finest pass, after its 1024 pass or twice). The launcher (pixal3d_server.py REFINE_PASSES), the engine and the page
 # (rules.js) know the same four; the stage offers the one-pass ones (refine_choices), and a pick of two is one saved
@@ -734,6 +734,15 @@ def model_detail(mesh: Mapping[str, Any]) -> str | None:
     return detail["file"]
 
 
+def parked_facts(mesh: Mapping[str, Any], index: int) -> dict[str, Any]:
+    """What the record says of the prop's own model (REFINED_BEFORE), as it is kept with the model once it is parked
+    under parked(`index`): its detail surface then under that name too (detail_of)."""
+    facts = {key: mesh.get(key) for key in REFINED_BEFORE}
+    if isinstance(facts["detail"], dict):
+        facts["detail"] = {**facts["detail"], "file": f"mesh/{detail_of(parked(index))}"}
+    return facts
+
+
 def _parked_unsculpted(index: int) -> str:
     """... and the name of its shape as made, where the brushes had changed it."""
     return f"refined-{index}-unsculpted.glb" if index else UNREFINED_UNSCULPTED
@@ -784,7 +793,7 @@ def refined_after(mesh: Mapping[str, Any], passes: Sequence[int], side: str, ref
     parked(refinements(mesh)[1])), and the last pass's model is the prop's own."""
     entries, current = refinements(mesh)
     earlier = mesh.get("refined") if isinstance(mesh.get("refined"), dict) else {}
-    facts = {key: mesh.get(key) for key in REFINED_BEFORE}
+    facts = parked_facts(mesh, current)
     if current:
         entries[current - 1] = {"glb": f"mesh/{parked(current)}", **facts}
     done = earlier.get("passes") if isinstance(earlier.get("passes"), list) else []
@@ -1143,10 +1152,10 @@ def _unlink_quietly(path: Path) -> None:
 def _drop_refinements(folder: Path) -> None:
     """The files refinements keep in the prop's mesh folder `folder` go, once its model is made anew: the original
     (UNREFINED, UNREFINED_UNSCULPTED) and the model each pass made, with its shape as made (REFINED_KEPT,
-    _parked_unsculpted)."""
-    for name in (UNREFINED, UNREFINED_UNSCULPTED):
+    _parked_unsculpted), each with its detail surface (detail_of)."""
+    for name in (UNREFINED, UNREFINED_UNSCULPTED, detail_of(UNREFINED)):
         _unlink_quietly(folder / name)
-    for kept in folder.glob(REFINED_KEPT("*")):
+    for kept in (*folder.glob(REFINED_KEPT("*")), *folder.glob(detail_of(REFINED_KEPT("*")))):
         _unlink_quietly(kept)
 
 
@@ -2344,6 +2353,7 @@ class ProjectStore:
             was_stale = block.get("stale") is True
             was_used = omnitexture_used(prop)
             was_current = refinements(block)[1]
+            was_detail = (block.get("detail") or {}).get("file") if isinstance(block.get("detail"), dict) else None
             block.update(patch)
             prop[stage] = block
             if stage == "mesh" and "glb" in patch and "imported" not in patch:
@@ -2352,6 +2362,12 @@ class ProjectStore:
                 block["geometry"] = None
             if stage == "mesh" and "glb" in patch:      # (an import, or a model that does not say: with its texture)
                 block["textured"] = patch.get("textured") is not False
+                # (a model that names no detail surface - an import - has none; the one before it goes with it,
+                # unless it was parked with that model: a refinement's adapter moved it)
+                detail = patch.get("detail") if isinstance(patch.get("detail"), dict) else None
+                block["detail"] = detail
+                if was_detail and was_detail != (detail or {}).get("file") and not patch.get("refined"):
+                    _unlink_quietly(self.prop_dir(project, prop_id) / PurePosixPath(was_detail))
                 block.pop("sculpted", None)
                 kept = self.prop_dir(project, prop_id) / "mesh"
                 if block.pop("unsculpted", None):       # the model before this one, as IT was made
@@ -2735,7 +2751,10 @@ class ProjectStore:
             if taken is None or not (index or block.get("unrefined")) or not (folder / parked(index)).is_file():
                 raise ProjectError("That model of this prop is not kept any more. Reload the page.", 404)
             _swap_files(model, aside=folder / parked(current), wanted=folder / parked(index))
-            facts = {key: block.get(key) for key in REFINED_BEFORE}
+            # (the detail surfaces go with their models: the prop's own parked, the one picked in its place)
+            _move_quietly(detail_of(model), detail_of(folder / parked(current)))
+            had_detail = _move_quietly(detail_of(folder / parked(index)), detail_of(model))
+            facts = parked_facts(block, current)
             as_made = model.with_name(UNSCULPTED)
             if facts["unsculpted"] and not _move_quietly(as_made, folder / _parked_unsculpted(current)):
                 facts["unsculpted"] = None
@@ -2747,7 +2766,9 @@ class ProjectStore:
             if index:
                 entries[index - 1] = None
             block.update({key: taken[key] for key in REFINED_BEFORE if key in taken})
-            if "textured" not in taken:         # (parked before the models' records were kept: taken as one without a
+            detail = taken.get("detail")
+            block["detail"] = {**detail, "file": detail_of(glb)} if isinstance(detail, dict) and had_detail else None
+            if "textured" not in taken:        # (parked before the models' records were kept: taken as one without a
                 block["textured"] = False       #  texture of its own, which Omni-Texture can always work from)
             block["unrefined"] = f"mesh/{UNREFINED}" if index else None
             block["refined"] = {**refined, "kept": entries, "current": index}
