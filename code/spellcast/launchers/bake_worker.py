@@ -5,8 +5,8 @@
 It runs in the imesh venv and imports only its sibling package spellbake and instant_meshes_brush,
 never the hub. The request is one of
 
-    {"cmd": "bake", "high": <model file>, "low": <low-poly OBJ or GLB>, "out_dir": <.../bake_NNN.tmp>,
-     "final_dir": <.../bake_NNN>, "settings": {...}, "threads": N}
+    {"cmd": "bake", "high": <model file>, "low": <low-poly OBJ or GLB>, "detail": <its detail surface> | null,
+     "out_dir": <.../bake_NNN.tmp>, "final_dir": <.../bake_NNN>, "settings": {...}, "threads": N}
     {"cmd": "import", "src": <model file>, "dst": <.glb to write>, "overrides": {...}}
 
 It prints JSON lines on stdout: {"progress": 0..1, "message": str} while it works, then
@@ -94,9 +94,13 @@ def run_bake(request: dict[str, Any], out: Output) -> dict[str, Any]:
     if threads is not None and (not isinstance(threads, int) or isinstance(threads, bool) or threads < 1):
         raise RequestError("'threads' must be a positive whole number")
     cancel_file = out_dir / CANCEL_FILE
+    detail = request.get("detail")
+    if detail is not None and (not isinstance(detail, str) or not detail):
+        raise RequestError("'detail' must be a path or null")
     try:
         settings = BakeSettings.from_json(request.get("settings") or {})
-        result = bake(_path(request, "high"), _path(request, "low"), out_dir, settings, progress=out.progress,
+        result = bake(_path(request, "high"), _path(request, "low"), out_dir, settings,
+                      detail=Path(detail) if detail is not None else None, progress=out.progress,
                       cancelled=cancel_file.exists, threads=threads)
         if final_dir.exists():
             raise RequestError(f"{final_dir} exists already")

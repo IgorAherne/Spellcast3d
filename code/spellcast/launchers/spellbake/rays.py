@@ -35,6 +35,7 @@ PART_CROSSINGS = 4
 # its height (claimed_by_other_parts) is that part's surface: the ray passes on, at most this many times.
 CLAIM_RATIO = 0.25
 CLAIM_SKIPS = 2
+FACE_NORMAL_ROWS = 1 << 18
 
 _Part = TypeVar("_Part")
 
@@ -72,6 +73,19 @@ class CageHits:
         return self.prim >= 0
 
 
+def _face_normals(positions: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """(nF, 3) unit normals of the triangles (zero for a degenerate one), worked out FACE_NORMAL_ROWS at a time: a
+    4 M-triangle surface's corners at once would hold 0.6 GB more while the scene is built, in every process that
+    builds it."""
+    out = np.empty((len(faces), 3))
+    for start in range(0, len(faces), FACE_NORMAL_ROWS):
+        corners = positions[faces[start:start + FACE_NORMAL_ROWS]]
+        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        length = np.linalg.norm(normals, axis=1, keepdims=True)
+        out[start:start + FACE_NORMAL_ROWS] = np.divide(normals, length, out=np.zeros_like(normals), where=length > 0)
+    return out
+
+
 class Scene:
     """The high poly's triangles in an Embree scene.
 
@@ -98,10 +112,7 @@ class Scene:
         # World units per unit-box unit; a single point still gets a usable scale.
         self.scale = max(self.diag / 2.0, 1e-12)
 
-        corners = positions[faces]
-        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-        length = np.linalg.norm(normals, axis=1, keepdims=True)
-        self.face_normals = np.divide(normals, length, out=np.zeros_like(normals), where=length > 0)
+        self.face_normals = _face_normals(positions, faces)
 
         if double_sided is not None:
             double_sided = np.asarray(double_sided, dtype=bool).reshape(-1)
@@ -384,6 +395,24 @@ def cage_hits(scene: Scene, points: np.ndarray, cage: np.ndarray, distance: floa
         height[rescued] = near.t[near.hit]
         fallback[rescued] = True
     return CageHits(prim, u, v, height, back, fallback)
+
+
+def paint_hits(paint: Scene, at: np.ndarray, cage: np.ndarray, normal: np.ndarray, reach: float) -> Hits:
+    """Where the painted model lies at each hit ``at`` of the cage ray on the detail surface it was made from: the
+    nearer of its crossings either way along the same ray's line (``cage``) within ``reach``, else, where the line
+    finds none (it grazes the painted model, or slips through a gap of it), the nearer either way along the detail's
+    ``normal``. The painted model lies within a fraction of a voxel of the detail almost everywhere, so a crossing
+    near the detail's hit is the same spot of the surface, whichever way either faces."""
+    hits = paint.nearest_bidirectional(at, cage, reach)
+    missed = np.flatnonzero(~hits.hit)
+    if missed.size == 0:
+        return hits
+    near = paint.nearest_bidirectional(at[missed], normal[missed], reach)
+    prim, u, v, t = hits.prim.copy(), hits.u.copy(), hits.v.copy(), hits.t.copy()
+    rescued = missed[near.hit]
+    prim[rescued], u[rescued], v[rescued], t[rescued] = (near.prim[near.hit], near.u[near.hit], near.v[near.hit],
+                                                         near.t[near.hit])
+    return Hits(prim, u, v, t, hits.back)
 
 
 def auto_distance(scene: Scene, points: np.ndarray, directions: np.ndarray) -> float:
