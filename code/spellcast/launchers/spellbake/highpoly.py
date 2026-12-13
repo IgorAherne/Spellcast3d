@@ -16,8 +16,6 @@ through the high poly's own per-fragment MikkTSpace frame.
 
 from __future__ import annotations
 
-import zipfile
-import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -328,7 +326,7 @@ def load_detail(path: str | Path, double_sided: bool,
         points, triangles = detailfile.read(path)
     except FileNotFoundError as exc:
         raise BakeError(f"The detail surface {path.name} is missing.") from exc
-    except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error) as exc:    # DetailError is a ValueError
+    except (OSError, detailfile.DetailError) as exc:
         raise BakeError(f"The detail surface {path.name} could not be read ({exc}).") from exc
     if len(triangles) == 0:
         raise BakeError(f"The detail surface {path.name} has no triangles.")
