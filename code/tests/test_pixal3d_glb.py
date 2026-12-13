@@ -1273,25 +1273,23 @@ def _ball(n: int = 12, centre: tuple = (0.0, 0.0, 0.0), radius: float = 0.2) -> 
     return np.asarray(points) + np.asarray(centre), np.asarray(faces)
 
 
-def test_every_part_of_a_detail_surface_faces_out() -> None:
-    """outward: two separate balls, one wound inward, come back both facing out (signed volume above zero each),
-    the inward one's triangles turned (same corners), the other's untouched; a surface facing out stays the array it
-    was. The detail writer runs every detail through it."""
+def test_a_detail_surface_faces_out_and_its_pockets_face_their_voids() -> None:
+    """outward: a model's skin (its largest part) wound inward comes back turned over as a whole, so its skin faces
+    out and a closed pocket inside it (wound towards its void, as marching cubes wind one) keeps facing the void; a
+    surface facing out stays the array it was. The detail writer runs every detail through it."""
     def volume(v: Any, f: Any) -> float:
         return float(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum() / 6)
 
-    v1, f1 = _ball(centre=(-0.3, 0, 0))
-    v2, f2 = _ball(centre=(0.3, 0.1, 0))
-    assert volume(v1 - v1.mean(0), f1) > 0
-    vertices = np.concatenate((v1, v2))
-    faces = np.concatenate((f1, f2[:, [0, 2, 1]] + len(v1)))
-    out, turned = glbmod.outward(vertices, faces)
-    assert turned == len(f2) and np.array_equal(out[:len(f1)], f1)
-    assert np.array_equal(np.sort(out, 1), np.sort(faces, 1))
-    for part, rows in ((v1, out[:len(f1)]), (v2, out[len(f1):] - len(v1))):
-        assert volume(part - part.mean(0), rows) > 0
-    same, none = glbmod.outward(vertices, out)
-    assert same is out and none == 0
+    skin_v, skin_f = _ball(n=16, radius=0.4)
+    pocket_v, pocket_f = _ball(n=6, centre=(0.1, 0.05, 0), radius=0.05)
+    vertices = np.concatenate((skin_v, pocket_v))
+    good = np.concatenate((skin_f, pocket_f[:, [0, 2, 1]] + len(skin_v)))        # skin out, pocket towards its void
+    same, none = glbmod.outward(vertices, good)
+    assert same is good and none == 0, "a pocket is not turned by a test of its own"
+    out, turned = glbmod.outward(vertices, good[:, [0, 2, 1]])                    # the whole wound inward
+    assert turned == len(good) and np.array_equal(out, good)
+    assert volume(skin_v, out[:len(skin_f)]) > 0 and volume(pocket_v - pocket_v.mean(0),
+                                                            out[len(skin_f):] - len(skin_v)) < 0
 
 
 def test_a_detail_written_inward_comes_out_facing_out(fakes: Fakes, staged_types: Any, tmp_path: Path) -> None:

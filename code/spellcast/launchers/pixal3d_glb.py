@@ -1074,7 +1074,7 @@ class _Glb:
         """The model's detail surface at detail_path (detailfile.py), in the GLB's frame - turned as _write turns the
         mesh, the engine's fit into the cube taken out -: a refiner's decoded mesh as it came (the engine reduced it to
         the detail surface's faces already: refine.detail_faces), else what geometry made of Pixal3D's decoded mesh
-        (DETAIL). Every detail file is wound one way and faces out, part by part (`outward`, in the GLB's frame):
+        (DETAIL). Every detail file is wound one way and faces out (`outward`, in the GLB's frame):
         what reads it - the Keep step's given shape, the bake's rays and normals - counts on that and turns nothing
         itself. -> its faces, or None: none asked for, or it could not be written - the model is made all the
         same, without one (the next refinement and the bake read its GLB), and the log says why."""
@@ -1197,11 +1197,12 @@ class _Glb:
 
 
 def outward(vertices: Any, faces: Any) -> tuple[Any, int]:
-    """`faces` [F, 3] with every connected part of the surface facing out: a part whose signed volume about its own
-    middle is below zero is turned over (its triangles' corners in the other order). The parts must each be wound one
-    way already (a refiner's closed surface; Pixal3D's decode after cumesh's unify_face_orientations): this only picks
-    which way, part by part, so that a ray from outside meets a front face and a normal points away from the inside.
-    (The faces, a new array where any part was turned; how many faces were turned.)"""
+    """`faces` [F, 3] facing out: the surface wound one way already (a refiner's closed surface; Pixal3D's decode after
+    cumesh's unify_face_orientations), turned over as a whole where its LARGEST connected part - the model's own skin
+    - has a signed volume about its middle below zero, so that a ray from outside meets a front face and a normal
+    points away from the inside. The smaller parts follow the whole: a closed pocket inside the model (marching cubes
+    leave hundreds, each wound towards its void, as it must be) would be turned the wrong way by a test of its own.
+    (The faces, a new array where it was turned; how many faces were turned.)"""
     import numpy as np
     from scipy import sparse
     from scipy.sparse import csgraph
@@ -1221,12 +1222,9 @@ def outward(vertices: Any, faces: Any) -> tuple[Any, int]:
         np.maximum(counts, 1)[:, None]
     a, b, c = (v[f[:, k]] - middle[part] for k in range(3))
     volume = np.bincount(part, weights=np.einsum("ij,ij->i", a, np.cross(b, c)), minlength=parts)
-    turned = volume[part] < 0
-    if not turned.any():
+    if volume[int(np.argmax(counts))] >= 0:
         return f, 0
-    out = f.copy()
-    out[turned] = out[turned][:, [0, 2, 1]]
-    return out, int(turned.sum())
+    return np.ascontiguousarray(f[:, [0, 2, 1]]), int(len(f))
 
 
 def plain_maps(size: int) -> tuple[Any, Any]:
