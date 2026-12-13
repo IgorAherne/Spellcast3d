@@ -256,14 +256,27 @@ MOGE = ["moge 3.0.0 requires matplotlib, which is not installed.",
 
 
 def test_the_conflicts_left_on_purpose_say_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE) == []
+    """Nothing on the console; the log says once that they are expected, each with its reason, and not pip's lines."""
+    logged: list[str] = []
+    assert _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE, logged=logged) == []
+    unmet = venv_locks.UNMET[paths.PIXAL3D]
+    assert logged == [
+        "Pixal3D's packages leave these requirements unmet on purpose, as expected (nothing to fix; pip check names "
+        "them):",
+        *(f"    {e.package} -> {e.requirement}: {e.why}" for e in unmet),
+        f"Pixal3D's {len(_pixal3d_as_locked())} packages are the tested ones."]
+    assert not any(line in text for line in MOGE for text in logged)
 
 
 def test_a_real_conflict_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     real = "accelerate 1.13.0 has requirement numpy<2, but you have numpy 2.2.6."
-    lines = _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE + [real])
+    logged: list[str] = []
+    lines = _check(monkeypatch, paths.PIXAL3D, _pixal3d_as_locked(), MOGE + [real], logged=logged)
     assert lines[0] == "Warning: Pixal3D's packages do not all fit together (pip check):"
     assert lines[1] == f"    {real}" and len(lines) == 3 and "may not work" in lines[2]
+    # of pip's own lines only the real conflict's is shown; the expected ones are named as such, once
+    assert not any(line in text for line in MOGE for text in logged)
+    assert sum("unmet on purpose, as expected" in text for text in logged) == 1
     # an unmet requirement of the listed package at another version than the lock's is no entry either
     other = _pixal3d_as_locked() | {"moge": "3.1.0"}
     lines = _check(monkeypatch, paths.PIXAL3D, other, [line.replace("3.0.0", "3.1.0") for line in MOGE])

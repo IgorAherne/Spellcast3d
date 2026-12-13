@@ -174,6 +174,9 @@ RESUME_OVER_HTTPS_BYTES = 200_000_000
 # Pixal3D's install.py ends with this hint for people who run its app by hand.
 PIXAL3D_ENV_HINT = "Set these before running"
 PIXAL3D_ENV_NOTE = "(Spellcast3D sets those for you - ignore the lines above)"
+# huggingface_hub's words for the Hub's answer that a repository, its revision or a file is not there: a line of their
+# own in install.py's last lines when its download stopped on one
+HF_NOT_FOUND = ("Repository Not Found for url", "Revision Not Found for url", "Entry Not Found for url")
 # Pixal3D install.py's PIXAL3D_SINGLE_VIEW_PATTERNS (unchanged since c809a01), used if it cannot be read from there.
 _PIXAL3D_PATTERNS_FALLBACK = (
     "pipeline.json",
@@ -235,15 +238,21 @@ def fetch_wheels(ctx: Ctx, projects: tuple[str, ...], title: str) -> None:
                            f"Start Spellcast3D again to download it again; if that keeps happening, a proxy or an "
                            f"antivirus may be changing it. {LOG_HINT}") from e
     except OSError as e:
-        raise _download_error(e, f"Downloading a package of {title} failed ({e}). Check your internet connection "
-                                 f"and that the drive has enough free space, then start Spellcast3D again: finished "
-                                 f"downloads are kept. {LOG_HINT}") from e
+        raise _download_error(e, f"a package of {title}",
+                              f"Downloading a package of {title} failed ({e}). Check your internet connection and "
+                              f"that the drive has enough free space, then start Spellcast3D again: finished "
+                              f"downloads are kept. {LOG_HINT}") from e
 
 
-def _download_error(e: OSError, words: str) -> InstallError:
+def _download_error(e: OSError, what: str, words: str) -> InstallError:
     """What a failed download of the installer's own says: a refused certificate its own words (it is no connection
-    problem, and starting again changes nothing), anything else `words`."""
-    return InstallError(str(e) if isinstance(e, certs.Refused) else words)
+    problem, and starting again changes nothing), a file its server says is not there models.gone_words (about
+    `what`), anything else `words`."""
+    if isinstance(e, certs.Refused):
+        return InstallError(str(e))
+    if isinstance(e, models.NotServed) and e.gone:
+        return InstallError(f"{models.gone_words(what, str(e))} {LOG_HINT}")
+    return InstallError(words)
 
 
 def _download_failed(title: str) -> str:
@@ -1401,9 +1410,10 @@ class Pixal3D(Component):
                                f"Start Spellcast3D again to download it again; if that keeps happening, a proxy or "
                                f"an antivirus may be changing it. {LOG_HINT}") from e
         except OSError as e:
-            raise _download_error(e, f"Downloading MoGe-2's AI model failed ({e}). Check your internet connection "
-                                     f"and that the drive has enough free space, then start Spellcast3D again: the "
-                                     f"download resumes where it stopped. {LOG_HINT}") from e
+            raise _download_error(e, "MoGe-2's AI model",
+                                  f"Downloading MoGe-2's AI model failed ({e}). Check your internet connection and "
+                                  f"that the drive has enough free space, then start Spellcast3D again: the download "
+                                  f"resumes where it stopped. {LOG_HINT}") from e
 
     def _download_models(self, ctx: Ctx, *args: str, until: float) -> None:
         """Pixal3D's install.py: downloads what is missing of its AI models (without --models-only, it installs
@@ -1417,11 +1427,19 @@ class Pixal3D(Component):
         if not ctx.dry_run and models.partial_download_bytes(PIXAL3D_MODELS) >= RESUME_OVER_HTTPS_BYTES:
             ctx.out.line("Continuing the AI model download that was interrupted last time, where it stopped.")
             env["HF_HUB_DISABLE_XET"] = "1"
-        ctx.run([self._python(), "install.py", *args], cwd=paths.PIXAL3D_DIR, env=ctx.env(self.id, env),
-                fail=("Pixal3D's own installer stopped with an error, most often because a download was "
-                      "interrupted. Start Spellcast3D again: finished downloads are kept and the rest resumes. "
-                      + LOG_HINT),
-                notes=((PIXAL3D_ENV_HINT, PIXAL3D_ENV_NOTE),))
+        fail = ("Pixal3D's own installer stopped with an error, most often because a download was interrupted. Start "
+                "Spellcast3D again: finished downloads are kept and the rest resumes. " + LOG_HINT)
+        try:
+            ctx.run([self._python(), "install.py", *args], cwd=paths.PIXAL3D_DIR, env=ctx.env(self.id, env),
+                    fail=fail, notes=((PIXAL3D_ENV_HINT, PIXAL3D_ENV_NOTE),))
+        except InstallError as e:
+            answer = ctx.said(*HF_NOT_FOUND)
+            if e.reason != fail or not answer:
+                raise
+            words = models.gone_words("Pixal3D's AI models", answer.rstrip("."))
+            raise InstallError(f"{words} {LOG_HINT}") from e
+        # Files missing after a run that ended well are not told apart further: install.py's "<repo> ready." does not
+        # prove the Hub answered, as snapshot_download returns a snapshot in the cache when it cannot reach it.
         missing = [] if ctx.dry_run else self.missing_files()
         if missing:
             raise InstallError(f"Some of Pixal3D's AI model files are still missing ({', '.join(missing)}), most "
@@ -1755,9 +1773,10 @@ class _PinnedModels(Component):
                                    f"expected file ({e}). Start Spellcast3D again to download it again; if that keeps "
                                    f"happening, a proxy or an antivirus may be changing it. {LOG_HINT}") from e
             except OSError as e:
-                raise _download_error(e, f"Downloading the AI models of {self.title} failed ({e}). Check your "
-                                         f"internet connection and start Spellcast3D again: finished downloads are "
-                                         f"kept and the rest resumes. {LOG_HINT}") from e
+                raise _download_error(e, f"an AI model file of {self.title}",
+                                      f"Downloading the AI models of {self.title} failed ({e}). Check your internet "
+                                      f"connection and start Spellcast3D again: finished downloads are kept and the "
+                                      f"rest resumes. {LOG_HINT}") from e
             missing = self.missing_files()
             if missing:
                 raise InstallError(f"Some of {self.title}'s AI model files are still missing ({', '.join(missing)}). "
@@ -2298,10 +2317,10 @@ class Qwen(_PinnedModels):
                                f"file ({e}). Start Spellcast3D again to download it again; if that keeps happening, a "
                                f"proxy or an antivirus may be changing it. {LOG_HINT}") from e
         except OSError as e:
-            raise _download_error(e, f"Downloading or unpacking {self.title}'s runtime (stable-diffusion.cpp) failed "
-                                     f"({e}). Check your internet connection and that the drive has enough free "
-                                     f"space, then start Spellcast3D again: finished downloads are kept. "
-                                     f"{LOG_HINT}") from e
+            raise _download_error(e, f"a file of {self.title}'s runtime",
+                                  f"Downloading or unpacking {self.title}'s runtime (stable-diffusion.cpp) failed "
+                                  f"({e}). Check your internet connection and that the drive has enough free space, "
+                                  f"then start Spellcast3D again: finished downloads are kept. {LOG_HINT}") from e
 
     def _verify_runtime(self, ctx: Ctx) -> None:
         """The launcher's packages import, and stable-diffusion.cpp loads and sees the NVIDIA GPU."""

@@ -1036,6 +1036,7 @@ class ChecksumError(OSError):
 
 
 NOT_SERVED = (401, 403, 404, 410)
+GONE = (404, 410)           # of NOT_SERVED: there is no such file at that address
 
 
 class NotServed(OSError):
@@ -1045,6 +1046,20 @@ class NotServed(OSError):
     def __init__(self, text: str, code: int):
         super().__init__(text)
         self.code = code
+
+    @property
+    def gone(self) -> bool:
+        return self.code in GONE
+
+
+def gone_words(what: str, detail: str = "") -> str:
+    """What the artist is told when the server of a download answers that the file is not there (GONE): its address
+    no longer exists, so no other try changes it; an update of Spellcast3D brings the new one. `what` in a sentence
+    ("MoGe-2's AI model"); `detail` the server's answer, for the log."""
+    updater = "tools\\update.bat" if os.name == "nt" else "tools/update.sh"
+    answer = f" ({detail})" if detail else ""
+    return (f"The download address of {what} no longer exists: the server answered that the file is not there"
+            f"{answer}. Starting again will not help; updating Spellcast3D ({updater}) brings the new address.")
 
 
 # ---- what was checked on this PC already -------------------------------------------------------------------------
@@ -1342,7 +1357,8 @@ def download_file(url: str, dst: Path, size: int, sha256: str, log: Log) -> None
 
     The file gets its name only once its size and SHA-256 are right. A continued download whose SHA-256 is wrong
     (e.g. a power cut left the end of the .part unwritten) is downloaded once more from its first byte. Raises
-    OSError with a short reason (ChecksumError: it arrived in full, but not as the pinned file).
+    OSError with a short reason (ChecksumError: it arrived in full, but not as the pinned file; NotServed: the server
+    does not give it out).
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")
@@ -1478,7 +1494,8 @@ def download_seedvr2_code(dst: Path, log: Log) -> None:
 
 def download_code(url: str, top: str, digest: str, dst: Path, what: str, log: Log) -> None:
     """A GitHub archive of one commit (`url`; its files under the folder `top`), unpacked into dst and checked file by
-    file against `digest` (tree_digest: a GitHub archive's own bytes may change, its files do not). Raises OSError."""
+    file against `digest` (tree_digest: a GitHub archive's own bytes may change, its files do not). Raises OSError
+    (NotServed: the server does not give it out)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     archive = dst.with_name(dst.name + ".zip")
     tmp = dst.with_name(dst.name + ".partial")
@@ -1492,6 +1509,11 @@ def download_code(url: str, top: str, digest: str, dst: Path, what: str, log: Lo
             with certs.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp, open(archive, "wb") as f:
                 shutil.copyfileobj(resp, f, 1 << 20)
             break
+        except urllib.error.HTTPError as e:
+            problem = f"the server answered HTTP {e.code}"
+            if e.code in NOT_SERVED:
+                archive.unlink(missing_ok=True)
+                raise NotServed(f"{what}: the server answered HTTP {e.code} for {url}", e.code) from e
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             _raise_refused(e, url)
             problem = str(getattr(e, "reason", e)) or type(e).__name__
