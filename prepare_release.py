@@ -146,7 +146,7 @@ LICENSE_TOOL_NAMES = {"forge": "Forge Neo", "pixal3d": "Pixal3D", "imesh": "Inst
 LICENSE_MUST_NAME = (*LICENSE_TOOL_NAMES.values(), "ADPNCL", "MeshLib", "stable-diffusion.cpp",
                      "Qwen RESEARCH LICENSE AGREEMENT", "Hangzhou Tongyi Laboratory", "FLUX Kommunity License",
                      "Hi3D Open License Agreement Version 1.0", "OCEANO HK HOLDING LIMITED", "Powered by Hi3D 1.0",
-                     "Haoxuan Li", "Direct3D-V3", "MostAadTech", "DINOv3 License")
+                     "Haoxuan Li", "Direct3D-V3", "MostAadTech", "DINOv3 License", "MoGe-2", "CC BY-NC-SA 4.0")
 MIT_TERMS = "code/spellcast/launchers/LICENSE-MIT.txt"
 # The artist's choices (spellcast/config.py): gitignored, so the build puts the template's text into the release
 # under this name, ready before the first start downloads anything.
@@ -1647,6 +1647,32 @@ def check_hi3d_downloads(r: Report) -> None:
             r.ok(f"{repo}@{revision[:7]}: {len(files)} file(s) as pinned")
 
 
+def check_moge_downloads(r: Report) -> None:
+    """MoGe-2's pinned file (install/models.py MOGE_PIN, fetched by the installer before Pixal3D's install.py) is still
+    on HuggingFace as pinned, by size and LFS SHA-256: a repository that moved or dropped it fails every fresh install.
+    No network: a warning."""
+    r.section("MoGe-2's pinned download")
+    repo, revision, name = tool_models.MOGE_HF_REPO, tool_models.MOGE_HF_REVISION, tool_models.MOGE_FILE
+    try:
+        tree = {e["path"]: e for e in _get_json(f"https://huggingface.co/api/models/{repo}/tree/{revision}")
+                if isinstance(e, dict) and "path" in e}
+    except urllib.error.HTTPError as e:
+        (r.fail if e.code == 404 else r.warn)(f"could not ask HuggingFace about {repo}@{revision[:7]} ({e})"
+                                              + ("" if e.code == 404 else "; check again online"))
+        return
+    except (urllib.error.URLError, OSError, ValueError, TypeError) as e:
+        r.warn(f"could not ask HuggingFace about {repo}@{revision[:7]} ({e}); check again online")
+        return
+    entry = tree.get(name) or {}
+    size, sha = tool_models.MOGE_PIN
+    lfs = (entry.get("lfs") or {}).get("oid")
+    if entry.get("size") != size or lfs != sha:
+        r.fail(f"{repo}@{revision[:7]}: {name} is not the pinned file (got size {entry.get('size')}, SHA-256 {lfs}): "
+               f"check code/spellcast/install/models.py")
+    else:
+        r.ok(f"{repo}@{revision[:7]}: {name} as pinned ({mb(size)})")
+
+
 _RELEASE_ASSET = re.compile(r"^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$")
 
 
@@ -1711,6 +1737,7 @@ def cmd_check(_args: argparse.Namespace) -> int:
     check_qwen_downloads(r)
     check_linux_wheels(r)
     check_hi3d_downloads(r)
+    check_moge_downloads(r)
     check_direct3d_downloads(r)
     check_files(r)
     print(f"\n{r.errors} error(s), {r.warnings} warning(s).")

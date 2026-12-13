@@ -1236,7 +1236,7 @@ def test_prepare_release_knows_the_retopology_tools() -> None:
         "TriFlow", "Qwen-Image 2.1", "ADPNCL", "MeshLib", "stable-diffusion.cpp", "Qwen RESEARCH LICENSE AGREEMENT",
         "Hangzhou Tongyi Laboratory", "FLUX Kommunity License", "Hi3D Open License Agreement Version 1.0",
         "OCEANO HK HOLDING LIMITED", "Powered by Hi3D 1.0", "Haoxuan Li", "Direct3D-V3",
-        "MostAadTech", "DINOv3 License"]
+        "MostAadTech", "DINOv3 License", "MoGe-2", "CC BY-NC-SA 4.0"]
     assert pr.license_text_gaps(" ".join(pr.LICENSE_MUST_NAME).upper()) == []
 
 

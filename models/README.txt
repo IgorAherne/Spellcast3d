@@ -122,6 +122,10 @@
 
 	Keep the models on the same drive as Spellcast3D.
 
+	Among them, under pixal3d\hub, is MoGe-2 (Microsoft, huggingface.co/microsoft/moge-2-vitl),
+	which works out the camera of a single picture. Its weights are under CC BY-NC-SA 4.0
+	(non-commercial use only); its code is MIT. See 'README - LICENSE.txt'.
+
 	HI3D  (3D-Refine's other refiner, and the 3D stage's "Shape": finer shapes, refined from Pixal3D's)
 
 		hi3d\             Hi3D's AI models, about 11.4 GB. Their download starts by itself

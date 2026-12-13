@@ -31,6 +31,11 @@ This is a plain-language summary, not legal advice. Each tool's own license is i
 	Pixal3D	(MIT)          
 		https://github.com/IgorAherne/Pixal3D
 
+	MoGe-2, the camera of a single picture in Pixal3D (its weights: CC BY-NC-SA 4.0, non-commercial use only;
+	its code: MIT, its DINOv2 modules Apache 2.0)
+		https://huggingface.co/microsoft/moge-2-vitl
+		https://creativecommons.org/licenses/by-nc-sa/4.0/
+
 	Hi3D (Hi3D Open License Agreement Version 1.0) 
 		https://github.com/hi3d-official/Hi3Dv1.0
 

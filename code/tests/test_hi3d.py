@@ -76,7 +76,7 @@ def _no_hi3d_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _install_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pixal3D.install without its downloads, links, copies and calibration: its commands alone are recorded."""
-    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache",
+    for name in ("_download_models", "_make_copies", "_link_models", "_link_user_hf_cache", "_fetch_moge",
                  "_calibrate"):
         monkeypatch.setattr(components.Pixal3D, name, lambda self, *args, **kwargs: None)
     monkeypatch.setattr(components, "share_torch_files", lambda ctx, venv_id: None)
