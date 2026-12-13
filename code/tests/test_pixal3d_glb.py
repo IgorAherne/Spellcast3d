@@ -1256,6 +1256,63 @@ def test_pixal3d_decoded_mesh_is_kept_as_the_detail_surface_beside_the_same_glb(
     assert failed_result["warning"].endswith(glbmod.DETAIL_MISSING)
 
 
+def _ball(n: int = 12, centre: tuple = (0.0, 0.0, 0.0), radius: float = 0.2) -> tuple:
+    """A closed ball wound outward (a UV sphere welded at its poles)."""
+    rings = [(np.cos(t), np.sin(t)) for t in np.linspace(0, np.pi, n + 1)[1:-1]]
+    points = [[0, radius, 0]] + [[radius * s * np.cos(p), radius * c, radius * s * np.sin(p)]
+                                 for c, s in rings for p in np.linspace(0, 2 * np.pi, 2 * n, endpoint=False)] \
+        + [[0, -radius, 0]]
+    m = 2 * n
+    faces = [[0, 1 + (j + 1) % m, 1 + j] for j in range(m)]
+    for i in range(len(rings) - 1):
+        for j in range(m):
+            a, b = 1 + i * m + j, 1 + i * m + (j + 1) % m
+            faces += [[a, b, b + m], [a, b + m, a + m]]
+    last = len(points) - 1
+    faces += [[last, 1 + (len(rings) - 1) * m + j, 1 + (len(rings) - 1) * m + (j + 1) % m] for j in range(m)]
+    return np.asarray(points) + np.asarray(centre), np.asarray(faces)
+
+
+def test_every_part_of_a_detail_surface_faces_out() -> None:
+    """outward: two separate balls, one wound inward, come back both facing out (signed volume above zero each),
+    the inward one's triangles turned (same corners), the other's untouched; a surface facing out stays the array it
+    was. The detail writer runs every detail through it."""
+    def volume(v: Any, f: Any) -> float:
+        return float(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum() / 6)
+
+    v1, f1 = _ball(centre=(-0.3, 0, 0))
+    v2, f2 = _ball(centre=(0.3, 0.1, 0))
+    assert volume(v1 - v1.mean(0), f1) > 0
+    vertices = np.concatenate((v1, v2))
+    faces = np.concatenate((f1, f2[:, [0, 2, 1]] + len(v1)))
+    out, turned = glbmod.outward(vertices, faces)
+    assert turned == len(f2) and np.array_equal(out[:len(f1)], f1)
+    assert np.array_equal(np.sort(out, 1), np.sort(faces, 1))
+    for part, rows in ((v1, out[:len(f1)]), (v2, out[len(f1):] - len(v1))):
+        assert volume(part - part.mean(0), rows) > 0
+    same, none = glbmod.outward(vertices, out)
+    assert same is out and none == 0
+
+
+def test_a_detail_written_inward_comes_out_facing_out(fakes: Fakes, staged_types: Any, tmp_path: Path) -> None:
+    """A refiner's mesh handed over wound inward: its detail file faces out (the writer's promise), while the GLB is
+    the same file as from the mesh as it came."""
+    import detailfile
+
+    out = tmp_path / "in" / "mesh" / "mesh.glb"
+    out.parent.mkdir(parents=True)
+    mesh = decoded()
+    mesh.faces = mesh.faces[:, [0, 2, 1]].contiguous()
+    steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
+                                ROTATION, streak(None), types=staged_types, remesh=False,
+                                detail_path=str(out.parent / "mesh.detail.npz"))
+    with CardMode():
+        glbmod.run_all(steps)
+    points, faces = detailfile.read(out.parent / "mesh.detail.npz")
+    again, turned = glbmod.outward(points, faces)
+    assert turned == 0, "every part of the file faces out already"
+
+
 class _HoleMesh:
     """cumesh.CuMesh where it matters to fill_after_remesh: a square of two faces with a hole beside it, which
     fill_holes closes with a fan around a new vertex put anywhere (as cumesh leaves it), wound against the square."""

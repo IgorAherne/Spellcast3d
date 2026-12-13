@@ -141,6 +141,29 @@ def test_a_failed_write_leaves_the_old_file(tmp_path: Path, monkeypatch: pytest.
 
 
 @needs_numpy
+def test_a_damaged_file_is_refused_as_one_not_a_crash(tmp_path: Path) -> None:
+    """A detail file cut short (a disk that filled before the rename could not make one, but a copy can), or with
+    garbled bytes inside a member, raises DetailError from read (and from face_count where its info member is hit);
+    a file that is not there stays an OSError."""
+    import detailfile
+
+    path = tmp_path / "mesh.detail.npz"
+    detailfile.write(path, *_surface(4))
+    whole = path.read_bytes()
+    damaged = {"cut": whole[:len(whole) // 2], "garbled": whole[:200] + bytes(b ^ 0x5A for b in whole[200:2000])
+               + whole[2000:], "empty": b"", "not a zip": b"PK\x03\x04" + b"\x00" * 64}
+    for name, data in damaged.items():
+        path.write_bytes(data)
+        with pytest.raises(detailfile.DetailError):
+            detailfile.read(path)
+        if name != "garbled":           # (face_count reads the info member alone, which garbling elsewhere spares)
+            with pytest.raises(detailfile.DetailError):
+                detailfile.face_count(path)
+    with pytest.raises(OSError):
+        detailfile.read(tmp_path / "gone.detail.npz")
+
+
+@needs_numpy
 def test_other_files_are_refused(tmp_path: Path) -> None:
     import detailfile
 

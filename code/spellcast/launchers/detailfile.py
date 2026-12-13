@@ -104,15 +104,35 @@ def _info(data: Any) -> tuple[int, int]:
     return int(info[1]), int(info[2])
 
 
-def read(path: str | Path) -> tuple[Any, Any]:
-    """The detail file at `path` -> (positions float32 [P, 3], faces int32 [F, 3]); DetailError where it is not one
-    this code wrote, OSError where it cannot be read."""
+def _opened(path: str | Path, wanted: tuple[str, ...]) -> tuple[int, int, dict[str, Any]]:
+    """(faces, points, the arrays named `wanted`) of the file at `path`: DetailError where it is not a detail file
+    this code wrote or is damaged (a broken zip, a cut or garbled member), OSError where it cannot be opened."""
+    import zipfile
+    import zlib
+
     import numpy as np
 
-    with np.load(Path(path), allow_pickle=False) as data:
-        faces, points = _info(data)
-        q, low, span = data["q"], data["low"], float(data["span"][0])
-        first, second, third = data["first"], data["second"], data["third"]
+    path = Path(path)
+    with open(path, "rb"):          # (a file that is not there, or not readable: the OSError as it is)
+        pass
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            faces, points = _info(data)
+            return faces, points, {name: data[name] for name in wanted}
+    except DetailError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, ValueError, KeyError, OSError) as exc:
+        raise DetailError(f"it is damaged ({type(exc).__name__}: {str(exc)[:120]})") from None
+
+
+def read(path: str | Path) -> tuple[Any, Any]:
+    """The detail file at `path` -> (positions float32 [P, 3], faces int32 [F, 3]); DetailError where it is not one
+    this code wrote or is damaged, OSError where it cannot be opened."""
+    import numpy as np
+
+    faces, points, data = _opened(path, ("q", "low", "span", "first", "second", "third"))
+    q, low, span = data["q"], data["low"], float(data["span"][0])
+    first, second, third = data["first"], data["second"], data["third"]
     if q.shape != (points, 3) or not (len(first) == len(second) == len(third) == faces):
         raise DetailError("its arrays disagree with its info")
     step = span / STEPS
@@ -126,7 +146,4 @@ def read(path: str | Path) -> tuple[Any, Any]:
 
 def face_count(path: str | Path) -> int:
     """How many triangles the detail file at `path` holds, from its info alone (DetailError, OSError as read)."""
-    import numpy as np
-
-    with np.load(Path(path), allow_pickle=False) as data:
-        return _info(data)[0]
+    return _opened(path, ())[0]

@@ -1074,7 +1074,9 @@ class _Glb:
         """The model's detail surface at detail_path (detailfile.py), in the GLB's frame - turned as _write turns the
         mesh, the engine's fit into the cube taken out -: a refiner's decoded mesh as it came (the engine reduced it to
         the detail surface's faces already: refine.detail_faces), else what geometry made of Pixal3D's decoded mesh
-        (DETAIL). -> its faces, or None: none asked for, or it could not be written - the model is made all the
+        (DETAIL). Every detail file is wound one way and faces out, part by part (`outward`, in the GLB's frame):
+        what reads it - the Keep step's given shape, the bake's rays and normals - counts on that and turns nothing
+        itself. -> its faces, or None: none asked for, or it could not be written - the model is made all the
         same, without one (the next refinement and the bake read its GLB), and the log says why."""
         if not self.detail_path:
             return None
@@ -1095,13 +1097,15 @@ class _Glb:
             points = points[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])      # (_write: y and z swapped, y turned over)
             turn = np.asarray(self.rotation, dtype=np.float64)
             points = points @ turn[:3, :3].T + turn[:3, 3]
+            rows, turned = outward(points, rows)        # (every part facing out: the bake and the Keep step count on it)
             detailfile.write(self.detail_path, points, rows)
         except (OSError, ValueError) as exc:
             print(f"[spellcast] The model's detail surface could not be saved ({exc}); the model is kept without "
                   f"one.", flush=True)
             return None
-        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model "
-              f"({time.perf_counter() - began:.1f} s).", flush=True)
+        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model"
+              + (f", {turned:,} of them turned to face out" if turned else "")
+              + f" ({time.perf_counter() - began:.1f} s).", flush=True)
         return int(len(rows))
 
     def _maps(self, state: dict, pool: Any) -> tuple[Any, Any, Any, Any]:
@@ -1190,6 +1194,39 @@ class _Glb:
     @staticmethod
     def result(state: dict) -> dict:
         return dict(state["result"])
+
+
+def outward(vertices: Any, faces: Any) -> tuple[Any, int]:
+    """`faces` [F, 3] with every connected part of the surface facing out: a part whose signed volume about its own
+    middle is below zero is turned over (its triangles' corners in the other order). The parts must each be wound one
+    way already (a refiner's closed surface; Pixal3D's decode after cumesh's unify_face_orientations): this only picks
+    which way, part by part, so that a ray from outside meets a front face and a normal points away from the inside.
+    (The faces, a new array where any part was turned; how many faces were turned.)"""
+    import numpy as np
+    from scipy import sparse
+    from scipy.sparse import csgraph
+
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces)
+    if not len(f):
+        return f, 0
+    n = len(v)
+    rows = np.concatenate((f[:, 0], f[:, 1]))
+    cols = np.concatenate((f[:, 1], f[:, 2]))
+    graph = sparse.coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n)).tocsr()
+    parts, label = csgraph.connected_components(graph, directed=False)
+    part = label[f[:, 0]]
+    counts = np.bincount(part, minlength=parts).astype(np.float64)
+    middle = np.stack([np.bincount(part, weights=v[f[:, 0], k], minlength=parts) for k in range(3)], 1) / \
+        np.maximum(counts, 1)[:, None]
+    a, b, c = (v[f[:, k]] - middle[part] for k in range(3))
+    volume = np.bincount(part, weights=np.einsum("ij,ij->i", a, np.cross(b, c)), minlength=parts)
+    turned = volume[part] < 0
+    if not turned.any():
+        return f, 0
+    out = f.copy()
+    out[turned] = out[turned][:, [0, 2, 1]]
+    return out, int(turned.sum())
 
 
 def plain_maps(size: int) -> tuple[Any, Any]:

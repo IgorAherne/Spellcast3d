@@ -4182,8 +4182,44 @@ def a_refiners_mesh_is_handed_over_as_the_detail_surface_of_its_grid() -> None:
         mesh = world.finished["R"][0]
         # (the fake refiner draws a mesh of its own, larger than this: reduced to about the count)
         assert len(faces) // 4 * 0.8 <= len(mesh.faces) <= len(faces) // 4 * 1.15, len(mesh.faces)
+        assert signed_volume(mesh.vertices.numpy(), mesh.faces.numpy()) > 0, "the detail surface faces out"
     finally:
         refine.detail_faces = detail
+
+
+def signed_volume(vertices: Any, faces: Any) -> float:
+    import numpy as np
+
+    v = np.asarray(vertices, dtype=np.float64)
+    a, b, c = (v[np.asarray(faces)[:, k]] for k in range(3))
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6)
+
+
+@test
+def a_refiners_surface_that_faces_in_is_handed_over_facing_out() -> None:
+    """refine.facing_out: a closed surface wound inward (signed volume below zero) comes back turned over, every
+    triangle the same three corners; one facing out comes back as it is. hand_over runs every refiner's mesh through
+    it: the detail surface's file promises a surface that faces out."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    vertices, faces, _ = held_sphere()
+    assert signed_volume(vertices, faces) > 0
+    assert refine.facing_out(vertices, faces) is faces
+    inward = faces[:, [0, 2, 1]]
+    turned = refine.facing_out(vertices, inward)
+    assert signed_volume(vertices, turned) > 0 and np.array_equal(np.sort(turned, 1), np.sort(faces, 1))
+    real = refine.coarsened
+    try:                                    # a refiner whose extraction winds inward: handed over facing out
+        refine.coarsened = lambda v, f, target, device: (v, np.ascontiguousarray(f[:, [0, 2, 1]]))
+        world = World()
+        payload = {**REQUESTS["R"]["payload"], "mesh": (vertices.astype(np.float32), faces.astype(np.int32))}
+        world.run([request("R", payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        mesh = world.finished["R"][0]
+        assert signed_volume(mesh.vertices.numpy(), mesh.faces.numpy()) > 0
+    finally:
+        refine.coarsened = real
 
 
 @test
