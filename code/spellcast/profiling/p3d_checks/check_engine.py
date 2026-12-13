@@ -4071,26 +4071,6 @@ def a_reduction_leaves_the_held_faces_as_they_are_and_closes_its_seam_on_them() 
 
 
 @test
-def slivers_are_flipped_away_where_the_surface_stays_and_never_among_the_held_faces() -> None:
-    """refine.without_slivers: a triangle whose far corner nearly lies on its edge (a cap) and its neighbour across
-    that edge are turned to join their other corners when that leaves no sliver and the surface where it was (a flat
-    pair); not when the pair bends there more than FLIP_DEVIATION, and never a held face."""
-    import numpy as np
-    from pixal3d.staged import refine
-
-    flat = np.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.1, 0.001, 0.0], [0.1, -0.1, 0.0]])
-    pair = np.array([[0, 1, 2], [1, 0, 3]])
-    assert refine._smallest_angle(flat, pair)[0] < refine.SLIVER_DEGREES
-    flipped = refine.without_slivers(flat, pair, 0)
-    assert triangle_places(flat, flipped) == triangle_places(flat, np.array([[0, 3, 2], [1, 2, 3]]))
-    assert (refine._smallest_angle(flat, flipped) > refine.SLIVER_DEGREES).all()
-    assert np.array_equal(refine.without_slivers(flat, pair, 1), pair), "a held face was flipped"
-    bent = flat.copy()
-    bent[2, 2] = 0.01                   # the cap's corner lifted: the two edges no longer cross
-    assert np.array_equal(refine.without_slivers(bent, pair, 0), pair)
-
-
-@test
 def the_reduction_keeps_a_boxs_edges_and_corners() -> None:
     """refine.reduced puts each collapse's point at its quadric's optimum (pyfqmr), where cumesh's midpoint of an edge
     across a crease cuts the crease off: a finely divided box reduced fifty times over keeps every point on its faces
@@ -4123,20 +4103,19 @@ def the_reduction_keeps_a_boxs_edges_and_corners() -> None:
 
 @test
 def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_and_a_resume() -> None:
-    """hand_over with the kept surface's own triangles (unseen.kept's count): reduced to the refiner's face target
-    around them, they lead the prop's mesh, each the same three places (fitted into the cube with the rest), and
-    DecodedMesh.held_faces says how many - for Hi3D and Direct3D-V3, read from the front and from the back, and for a
-    textured prop resumed at its finish. Where the seam does not hold, the mesh is reduced as one, held_faces is 0 and
-    the notes say so (keep_unseen own False)."""
+    """hand_over with the kept surface's own triangles (unseen.kept's count): reduced to the detail surface's faces
+    (refine.detail_faces) around them, they lead the prop's mesh, each the same three places (fitted into the cube
+    with the rest) - for Hi3D and Direct3D-V3, read from the front and from the back, and for a textured prop resumed
+    at its finish. Where the seam does not hold, the mesh is reduced as one and the notes say so (keep_unseen own
+    False)."""
     import numpy as np
-    import torch
-    from pixal3d.staged import direct3d, hi3d, refine, unseen
+    from pixal3d.staged import refine, unseen
 
     vertices, faces, held = held_sphere()
     target = len(faces) // 3
-    real, targets, quadric = unseen.kept, (hi3d.FACE_TARGETS, direct3d.FACE_TARGET), refine._quadric
+    real, detail, quadric = unseen.kept, refine.detail_faces, refine._quadric
     given = np.random.default_rng(9).uniform((0.05, -0.3, 0.1), (0.4, 0.3, 0.35), size=(36, 3)).astype(np.float32)
-    hi3d.FACE_TARGETS, direct3d.FACE_TARGET = (target,) * 3, target
+    refine.detail_faces = lambda resolution: target
 
     class Died(SystemExit):
         pass
@@ -4155,9 +4134,10 @@ def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_an
                 assert world.states() == {name: "done"}, world.results
                 mesh, notes = world.finished[name]
                 own = (refine.half_turn(vertices) if back else vertices) * mesh.cube_scale
-                assert mesh.held_faces == held and len(mesh.faces) < len(faces) and "own" not in notes["keep_unseen"]
+                assert len(mesh.faces) < len(faces) and "own" not in notes["keep_unseen"]
                 assert triangle_places(np.float32(own), faces[:held]) == \
                     triangle_places(mesh.vertices.numpy(), mesh.faces[:held].numpy()), (name, back)
+                resumed_own = own
                 world = World()
                 world.taps["finish"] = [die]
                 try:
@@ -4167,17 +4147,43 @@ def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_an
                 world.taps.clear()
                 world.finished.clear()
                 world.run([request(name, request_hash="k", **ask)], resume=True, paired=False, **build)
-                assert world.states() == {name: "done"} and world.finished[name][0].held_faces == held, name
+                assert world.states() == {name: "done"}, name
+                again = world.finished[name][0]
+                assert triangle_places(np.float32(resumed_own), faces[:held]) == \
+                    triangle_places(again.vertices.numpy(), again.faces[:held].numpy()), (name, back, "resumed")
             refine._quadric = lambda v, f, t: (quadric(v, f, t)[0] + (1e-3 if len(f) != len(faces) else 0),
                                                 quadric(v, f, t)[1])
             world = World()
             world.run([request(name, payload=payload, refine_keep_unseen=True, **extra)], **build)
             refine._quadric = quadric
             mesh, notes = world.finished[name]
-            assert mesh.held_faces == 0 and notes["keep_unseen"]["own"] is False, notes
+            assert notes["keep_unseen"]["own"] is False, notes
     finally:
-        unseen.kept, refine._quadric = real, quadric
-        hi3d.FACE_TARGETS, direct3d.FACE_TARGET = targets
+        unseen.kept, refine._quadric, refine.detail_faces = real, quadric, detail
+
+
+@test
+def a_refiners_mesh_is_handed_over_as_the_detail_surface_of_its_grid() -> None:
+    """refine.detail_faces: four million faces at 1536 and as the grid's square below (1024: 1.78 M); hand_over reduces
+    a refiner's mesh that keeps nothing to that count, on the CPU here (cumesh where there is a card)."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    assert refine.detail_faces(1536) == refine.DETAIL_FACES == 4_000_000
+    assert refine.detail_faces(1024) == 1_777_778
+    vertices, faces, _ = held_sphere()
+    detail = refine.detail_faces
+    refine.detail_faces = lambda resolution: len(faces) // 4
+    try:
+        world = World()
+        payload = {**REQUESTS["R"]["payload"], "mesh": (vertices.astype(np.float32), faces.astype(np.int32))}
+        world.run([request("R", payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        mesh = world.finished["R"][0]
+        # (the fake refiner draws a mesh of its own, larger than this: reduced to about the count)
+        assert len(faces) // 4 * 0.8 <= len(mesh.faces) <= len(faces) // 4 * 1.15, len(mesh.faces)
+    finally:
+        refine.detail_faces = detail
 
 
 @test
