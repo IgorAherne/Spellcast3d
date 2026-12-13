@@ -376,8 +376,8 @@ def test_what_pixal3d_is_sent_for_0_1_and_more_views(tmp_path: Path, monkeypatch
 
             # No views: the chosen picture. A prop's entry in the batch is one generate request, with its id.
             sent, patch = await run(None)
-            assert set(sent) == {"id", "image_path", "out_path", "seed", "resolution", "decimation_target",
-                                 "texture_size", "views", "views_dir", "geometry", "textured"}
+            assert set(sent) == {"id", "image_path", "out_path", "detail_path", "seed", "resolution",
+                                 "decimation_target", "texture_size", "views", "views_dir", "geometry", "textured"}
             assert sent["geometry"] == "pixal3d"        # settings that name none: Pixal3D's own shape
             assert sent["textured"] is True             # ... and no word of it: with its texture
             assert sent["id"] == pid and sent["image_path"] == str(prop_dir / c)
@@ -387,14 +387,18 @@ def test_what_pixal3d_is_sent_for_0_1_and_more_views(tmp_path: Path, monkeypatch
             # Pixal3D writes beside mesh.glb, which stays until the new model is complete.
             partial = Path(sent["out_path"])
             assert partial.parent == prop_dir / "mesh" and partial.match("mesh.*.partial.glb")
+            # ... and so does its detail surface (none written here: the record names none)
+            assert sent["detail_path"] == str(partial.with_name(partial.stem + ".detail.npz"))
             assert patch == {"glb": "mesh/mesh.glb", "source": c, "geometry": "pixal3d", "textured": True,
+                             "detail": None,
                              "stats": {"seconds": 0.1, "seed": 7, "resolution": 1024, "views": 1, "mode": "single",
                                        "warning": None, "ss_retries": 0}}
             # A job that asks for the props without their texture (its own "textured": false): Pixal3D is told,
             # and the prop says what it got.
             plain, patch, error = await _make(adapter, pm, store, pid, {**settings, "textured": False})
             assert error is None and plain["textured"] is False and patch["textured"] is False
-            assert {**plain, "out_path": "", "textured": True} == {**sent, "out_path": ""}, "nothing else differs"
+            assert {**plain, "out_path": "", "detail_path": "", "textured": True} == \
+                {**sent, "out_path": "", "detail_path": ""}, "nothing else differs"
             store.apply_stage_patch("P", pid, "mesh", patch)
             assert store.get_prop("P", pid)["mesh"]["textured"] is False
             assert not projects.mesh_textured(store.get_prop("P", pid))
