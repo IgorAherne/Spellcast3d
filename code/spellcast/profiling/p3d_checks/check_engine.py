@@ -3749,15 +3749,12 @@ def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None
     quads = np.array([[i * side + j, (i + 1) * side + j, (i + 1) * side + j + 1, i * side + j + 1]
                       for i in range(side - 1) for j in range(side - 1)])
     faces = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]]).astype(np.int64)
-    try:
-        fewer_vertices, fewer_faces = refine.simplified(vertices, faces, faces.shape[0] // 2)
-    except ImportError:
-        return                                   # pyfqmr is Hi3D's package: not in every check venv
+    fewer_vertices, fewer_faces, held = refine.reduced(vertices, faces, faces.shape[0] // 2)
     assert fewer_faces.shape[0] <= faces.shape[0] // 2 + 2 and fewer_faces.shape[0] > faces.shape[0] // 4
-    assert fewer_vertices.dtype == np.float64 and fewer_faces.dtype == np.int64
+    assert fewer_vertices.dtype == np.float64 and fewer_faces.dtype == np.int64 and held == 0
     assert fewer_vertices.flags["C_CONTIGUOUS"] and fewer_faces.flags["C_CONTIGUOUS"]
     assert np.abs(fewer_vertices).max() <= np.abs(vertices).max() + 1e-6
-    assert refine.simplified(vertices, faces, faces.shape[0])[1] is faces     # under the target: untouched
+    assert np.array_equal(refine.reduced(vertices, faces, faces.shape[0])[1], faces)     # under the target: untouched
 
 
 @test
@@ -3879,15 +3876,15 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
             return tuple(float(np.abs(length[side] - want[side]).mean()) / voxel for side in (front, back)
                          for want in (lumpy_radius(directions), np.full(len(length), 0.36)))
 
-        vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
         assert closed(faces) and vertices.dtype == np.float64 and faces.dtype == np.int64
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
-        vertices, faces = unseen.kept((refine.half_turn(smooth), smooth_faces),
-                                      (refine.half_turn(lumpy), lumpy_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((refine.half_turn(smooth), smooth_faces),
+                                         (refine.half_turn(lumpy), lumpy_faces), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(refine.half_turn(vertices))
         assert closed(faces) and front_smooth < 0.3 < front_lumpy and back_lumpy < 0.3 < back_smooth
-        vertices, faces = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
         assert closed(faces) and abs(np.linalg.norm(vertices, axis=1) - 0.36).max() < 0.25 * voxel
         # (its vertices on the given surface itself, where it crosses the grid's edges, not near it)
         distance = unseen.signed_distances(torch.from_numpy(smooth), torch.from_numpy(smooth_faces))(
@@ -3899,7 +3896,7 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         holed = smooth_faces[~((middles[:, 2] < -0.2) & (np.abs(middles[:, 0]) < 0.1))]
         flipped = lumpy_faces.copy()
         flipped[::7] = flipped[::7, ::-1]
-        vertices, faces = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert closed(faces) and front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
         # where the kept surface is wholly the given one, it is the given's own vertices (most: at this coarse grid the
@@ -3908,7 +3905,7 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         surfaces = (unseen.Surface(smooth, smooth_faces, grid, "cpu"),) * 2
         weight = torch.zeros(*(size // unseen.WEIGHT_CELL for size in grid.size))
         made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
-        vertices, faces = unseen.own_vertices(surfaces, weight, grid, *made)
+        vertices, faces, _ = unseen.own_vertices(surfaces, weight, grid, *made)
         own = (np.abs(vertices[:, None, :] - smooth[None]).max(-1) < 1e-12).any(1)
         a, b, c = (vertices[faces[:, k]] for k in range(3))
         assert closed(faces) and own.mean() > 0.5 and len(made[1]) > 2 * len(faces), (own.mean(), len(faces))
@@ -3958,7 +3955,7 @@ def a_kept_surface_is_closed_wherever_the_given_shapes_sign_is_wrong_away_from_i
     try:
         for name, line in lines.items():
             unseen.Surface.signed = wrong_along(line)
-            vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+            vertices, faces, _ = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
             length = np.linalg.norm(vertices, axis=1)
             assert closed(faces), name
             # every point within the band's reach of a surface (the line's stub there included), none along the rest
@@ -3969,6 +3966,218 @@ def a_kept_surface_is_closed_wherever_the_given_shapes_sign_is_wrong_away_from_i
             assert np.abs(length[behind & ~stub] - 0.36).max() < 0.3 * voxel, name
     finally:
         unseen.Surface.signed, unseen.SOFT_VOXELS = signed, soft
+
+
+@test
+def a_kept_surface_leads_with_the_given_shapes_own_triangles() -> None:
+    """unseen.kept counts the triangles of its surface that are the given shape's own (their three welded corners a
+    triangle of it) and puts them first: a smooth ball kept behind a lumpy one's front has them on its back, none
+    after them, and is still one closed surface; the same shape kept everywhere (its picture shows nothing of it) is
+    mostly its own triangles."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import unseen
+
+    resolution = 64                     # (the weight's grid is coarse: below this nothing is wholly the given's)
+    smooth, smooth_faces, _ = lumpy_ball(0.36, 0.0, 8)
+    lumpy, lumpy_faces, _ = lumpy_ball(0.36, 0.06, 24)
+    triangles = {tuple(sorted(tuple(smooth[i]) for i in face)) for face in smooth_faces}
+
+    def theirs(vertices: Any, faces: Any) -> Any:
+        return np.array([tuple(sorted(tuple(vertices[i]) for i in face)) in triangles for face in faces], dtype=bool)
+
+    soft = unseen.SOFT_VOXELS
+    unseen.SOFT_VOXELS = 2.0
+    try:
+        vertices, faces, own = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+        mine = theirs(vertices, faces)
+        assert closed(faces) and own > 0 and mine[:own].all() and not mine[own:].any(), (own, int(mine.sum()))
+        middles = vertices[faces[:own]].mean(1)
+        assert (middles[:, 2] < 0).all(), "a triangle of the given shape kept where the picture shows the refined one"
+        grid = unseen.Grid.around((smooth,), resolution)
+        surfaces = (unseen.Surface(smooth, smooth_faces, grid, "cpu"),) * 2
+        weight = torch.zeros(*(size // unseen.WEIGHT_CELL for size in grid.size))
+        made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
+        vertices, faces, own = unseen.own_vertices(surfaces, weight, grid, *made)
+        mine = theirs(vertices, faces)
+        assert mine[:own].all() and not mine[own:].any() and own > len(faces) // 2, (own, len(faces))
+    finally:
+        unseen.SOFT_VOXELS = soft
+
+
+def held_sphere() -> tuple:
+    """A fine lumpy ball (closed) with the faces of its back (z < -0.15) first, and how many they are."""
+    import numpy as np
+
+    vertices, faces, _ = lumpy_ball(0.36, 0.03, 48)
+    back = vertices[faces].mean(1)[:, 2] < -0.15
+    return vertices, np.concatenate((faces[back], faces[~back])), int(back.sum())
+
+
+def triangle_places(vertices: Any, faces: Any) -> set:
+    return {tuple(sorted(tuple(vertices[i]) for i in face)) for face in faces}
+
+
+@test
+def a_reduction_leaves_the_held_faces_as_they_are_and_closes_its_seam_on_them() -> None:
+    """refine.reduced with held faces: the first ones come back bit for bit (the same three corner places each), the
+    rest reduced to what the target leaves them, at least a quarter of it, and the mesh closed along the seam - also
+    where the rest is reduced in pieces (CHUNK_FACES), whose borders join as the seam does; a held face at an edge
+    more than two faces share is given back to the rest (pyfqmr would move the edge); where the seam does not come
+    back whole the mesh is reduced without the held faces."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    for chunk in (refine.CHUNK_FACES, (len(faces) - held) // 4):
+        chunks, refine.CHUNK_FACES = refine.CHUNK_FACES, chunk
+        try:
+            fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, target, held)
+        finally:
+            refine.CHUNK_FACES = chunks
+        assert kept == held and closed(fewer_faces), chunk
+        assert triangle_places(fewer_vertices, fewer_faces[:kept]) == triangle_places(vertices, faces[:held])
+        want = held + max(target - held, target // 4)
+        assert want - 2 <= len(fewer_faces) <= want * 1.15, (chunk, len(fewer_faces), want)
+    # a budget the held faces nearly fill: the rest keeps a quarter of it
+    fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, held + 50, held)
+    assert len(fewer_faces) - kept >= (held + 50) // 4 - 2 and closed(fewer_faces)
+    # a face of the rest twice over at the seam: the held face across that edge joins the rest
+    width = int(faces.max()) + 1
+    held_edges = set(refine._edge_keys(faces[:held], width).tolist())
+    at_seam = next(i for i in range(held, len(faces))
+                   if set(refine._edge_keys(faces[i:i + 1], width).tolist()) & held_edges)
+    pinched = np.concatenate((faces, faces[at_seam:at_seam + 1]))
+    fewer_vertices, fewer_faces, kept = refine.reduced(vertices, pinched, target, held)
+    assert kept == held - 1, (kept, held)
+    assert triangle_places(fewer_vertices, fewer_faces[:kept]) < triangle_places(vertices, faces[:held])
+    # the seam broken: pyfqmr's rest comes back with a point of its border moved
+    quadric = refine._quadric
+    calls = []
+
+    def moved(vertices: Any, faces: Any, target: int) -> tuple:
+        calls.append(len(faces))
+        fewer_vertices, fewer_faces = quadric(vertices, faces, target)
+        return fewer_vertices + (1e-3 if len(calls) == 1 else 0.0), fewer_faces
+
+    refine._quadric = moved
+    try:
+        fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, target, held)
+    finally:
+        refine._quadric = quadric
+    assert kept == 0 and calls == [len(faces) - held, len(faces)], calls
+    assert triangle_places(fewer_vertices, fewer_faces) == triangle_places(*quadric(vertices, faces, target))
+
+
+@test
+def slivers_are_flipped_away_where_the_surface_stays_and_never_among_the_held_faces() -> None:
+    """refine.without_slivers: a triangle whose far corner nearly lies on its edge (a cap) and its neighbour across
+    that edge are turned to join their other corners when that leaves no sliver and the surface where it was (a flat
+    pair); not when the pair bends there more than FLIP_DEVIATION, and never a held face."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    flat = np.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.1, 0.001, 0.0], [0.1, -0.1, 0.0]])
+    pair = np.array([[0, 1, 2], [1, 0, 3]])
+    assert refine._smallest_angle(flat, pair)[0] < refine.SLIVER_DEGREES
+    flipped = refine.without_slivers(flat, pair, 0)
+    assert triangle_places(flat, flipped) == triangle_places(flat, np.array([[0, 3, 2], [1, 2, 3]]))
+    assert (refine._smallest_angle(flat, flipped) > refine.SLIVER_DEGREES).all()
+    assert np.array_equal(refine.without_slivers(flat, pair, 1), pair), "a held face was flipped"
+    bent = flat.copy()
+    bent[2, 2] = 0.01                   # the cap's corner lifted: the two edges no longer cross
+    assert np.array_equal(refine.without_slivers(bent, pair, 0), pair)
+
+
+@test
+def the_reduction_keeps_a_boxs_edges_and_corners() -> None:
+    """refine.reduced puts each collapse's point at its quadric's optimum (pyfqmr), where cumesh's midpoint of an edge
+    across a crease cuts the crease off: a finely divided box reduced fifty times over keeps every point on its faces
+    and its eight corners."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    side = 25
+    u, v = np.meshgrid(np.linspace(-0.3, 0.3, side), np.linspace(-0.3, 0.3, side), indexing="ij")
+    grid = np.stack((u.ravel(), v.ravel()), 1)
+    quads = np.array([[i * side + j, (i + 1) * side + j, (i + 1) * side + j + 1, i * side + j + 1]
+                      for i in range(side - 1) for j in range(side - 1)])
+    square = np.concatenate((quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]))
+    points, faces = [], []
+    for axis in range(3):
+        for sign in (-1.0, 1.0):
+            plane = np.insert(grid, axis, sign * 0.3, axis=1)
+            faces.append(square[:, ::-1] if (sign > 0) == (axis == 1) else square)
+            faces[-1] = faces[-1] + sum(len(p) for p in points)
+            points.append(plane)
+    welded, where = np.unique(np.concatenate(points), axis=0, return_inverse=True)
+    box = where.reshape(-1)[np.concatenate(faces)]
+    fewer_vertices, fewer_faces, _ = refine.reduced(welded, box, len(box) // 50)
+    assert len(fewer_faces) <= len(box) // 50 + 2 and closed(fewer_faces)
+    off = np.abs(np.abs(fewer_vertices) - 0.3).min(1)
+    assert off.max() < 1e-9, f"a point {off.max():.2e} off the box's faces"
+    corners = {tuple(c) for c in np.array(np.meshgrid(*[[-0.3, 0.3]] * 3)).T.reshape(-1, 3)}
+    assert corners <= {tuple(p) for p in np.round(fewer_vertices, 12)}
+
+
+@test
+def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_and_a_resume() -> None:
+    """hand_over with the kept surface's own triangles (unseen.kept's count): reduced to the refiner's face target
+    around them, they lead the prop's mesh, each the same three places (fitted into the cube with the rest), and
+    DecodedMesh.held_faces says how many - for Hi3D and Direct3D-V3, read from the front and from the back, and for a
+    textured prop resumed at its finish. Where the seam does not hold, the mesh is reduced as one, held_faces is 0 and
+    the notes say so (keep_unseen own False)."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import direct3d, hi3d, refine, unseen
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    real, targets, quadric = unseen.kept, (hi3d.FACE_TARGETS, direct3d.FACE_TARGET), refine._quadric
+    given = np.random.default_rng(9).uniform((0.05, -0.3, 0.1), (0.4, 0.3, 0.35), size=(36, 3)).astype(np.float32)
+    hi3d.FACE_TARGETS, direct3d.FACE_TARGET = (target,) * 3, target
+
+    class Died(SystemExit):
+        pass
+
+    def die(prop: str, mesh: Any) -> None:
+        raise Died()
+
+    try:
+        unseen.kept = lambda *args, **kwargs: (vertices, faces, held)
+        for name, build, extra in (("H", {"hi3d": True}, {"refine_passes": (1536,)}), ("R", {"direct3d": True}, {})):
+            payload = {**REQUESTS[name]["payload"], "mesh": (given, np.arange(36, dtype=np.int32).reshape(-1, 3))}
+            for back in (False, True):
+                ask = {"payload": payload, "refine_from_back": back, "refine_keep_unseen": True, **extra}
+                world = World()
+                world.run([request(name, **ask)], **build)
+                assert world.states() == {name: "done"}, world.results
+                mesh, notes = world.finished[name]
+                own = (refine.half_turn(vertices) if back else vertices) * mesh.cube_scale
+                assert mesh.held_faces == held and len(mesh.faces) < len(faces) and "own" not in notes["keep_unseen"]
+                assert triangle_places(np.float32(own), faces[:held]) == \
+                    triangle_places(mesh.vertices.numpy(), mesh.faces[:held].numpy()), (name, back)
+                world = World()
+                world.taps["finish"] = [die]
+                try:
+                    world.run([request(name, request_hash="k", **ask)], paired=False, **build)
+                except Died:
+                    pass
+                world.taps.clear()
+                world.finished.clear()
+                world.run([request(name, request_hash="k", **ask)], resume=True, paired=False, **build)
+                assert world.states() == {name: "done"} and world.finished[name][0].held_faces == held, name
+            refine._quadric = lambda v, f, t: (quadric(v, f, t)[0] + (1e-3 if len(f) != len(faces) else 0),
+                                                quadric(v, f, t)[1])
+            world = World()
+            world.run([request(name, payload=payload, refine_keep_unseen=True, **extra)], **build)
+            refine._quadric = quadric
+            mesh, notes = world.finished[name]
+            assert mesh.held_faces == 0 and notes["keep_unseen"]["own"] is False, notes
+    finally:
+        unseen.kept, refine._quadric = real, quadric
+        hi3d.FACE_TARGETS, direct3d.FACE_TARGET = targets
 
 
 @test
@@ -4005,7 +4214,7 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
 
                 def same(given: Any, refined: Any, resolution: int, device: str, parents: int = 0) -> tuple:
                     calls.append((given, refined, resolution, parents))
-                    return refined
+                    return (*refined, 0)
 
                 _, plain, notes = run(False, same)
                 assert not calls and "keep_unseen" not in notes, (name, back)
@@ -4020,7 +4229,7 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
 
                 big = np.array([[0.7, 0.1, 0.2], [-0.2, 0.3, 0.1], [0.1, -0.4, 0.3], [0.2, 0.2, -0.3]])
                 tetra = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])
-                _, mesh, _ = run(True, lambda *args, **kwargs: (big, tetra))
+                _, mesh, _ = run(True, lambda *args, **kwargs: (big, tetra, 0))
                 own = big * (turn if back else 1)
                 assert abs(mesh.cube_scale - refine.CUBE_FIT / 0.7) < 1e-6, mesh.cube_scale
                 assert np.allclose(mesh.vertices.double().numpy() / mesh.cube_scale, own, atol=1e-6)
