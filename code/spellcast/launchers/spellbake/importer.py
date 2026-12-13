@@ -9,6 +9,7 @@ viewers and the bake then all read the same, exact glTF slots. One liberty: glTF
 and metallic as one texture, so where a model has a map for only one of them, the other channel
 holds its factor's value (and the factor becomes 1). It renders the same, and a viewer's Metallic
 button then shows the metal the model has rather than a white map scaled by a factor of 0.
+Another: a material that says MASK or BLEND but has nothing see-through is written OPAQUE (_material).
 
 What glTF has no slot for is left out, with a warning: height maps, object-space normal maps and
 maps whose role the classifier could not place (they stay in the report, so the artist can give
@@ -70,6 +71,10 @@ def _factors_into_orm(orm: np.ndarray, material: glb.Material, sources: frozense
 
 
 def _material(spec: MaterialSpec, warn: Callable[[str], None]) -> glb.Material:
+    """The material in glTF's terms. One that says MASK or BLEND but has nothing see-through (its base colour
+    factor's alpha 1 and its base colour map, if any, opaque everywhere) is OPAQUE: Blender writes BLEND whenever a
+    map is linked to its Alpha, a white one too, and as blended it would be drawn without depth, baked with an
+    opacity map and exported as transparent. Every later stage reads the alpha mode from this GLB."""
     material = glb.Material(
         name=spec.name,
         base_color_factor=tuple(float(v) for v in spec.base_color_factor),
@@ -78,17 +83,25 @@ def _material(spec: MaterialSpec, warn: Callable[[str], None]) -> glb.Material:
         emissive_factor=tuple(float(v) for v in spec.emissive),
         occlusion_strength=float(spec.occlusion_strength),
         normal_scale=float(spec.normal_scale),
-        alpha_mode=spec.alpha_mode,
         alpha_cutoff=float(spec.alpha_cutoff),
         double_sided=bool(spec.double_sided),
     )
+    see_through = _add_maps(material, spec, warn) or material.base_color_factor[3] < 1.0
+    material.alpha_mode = spec.alpha_mode if see_through else "OPAQUE"
+    return material
+
+
+def _add_maps(material: glb.Material, spec: MaterialSpec, warn: Callable[[str], None]) -> bool:
+    """Puts the material's maps into `material` -> whether its base colour map has any texel less than opaque
+    (that map alone keeps its alpha channel)."""
     if not spec.refs:
-        return material
+        return False
     try:
         maps = spec.canonical(None)
     except ImageError as exc:
         warn(f"{spec.name}: its maps could not be read ({exc}), so it keeps only its plain colours.")
-        return material
+        return False
+    opaque = True
     try:
         sources = spec.sources
         if maps.basecolor is not None:
@@ -123,7 +136,7 @@ def _material(spec: MaterialSpec, warn: Callable[[str], None]) -> glb.Material:
                  f"colour, normal, roughness, metallic, AO or emissive map, give it that role and import again.")
     finally:
         spec.clear_cache()
-    return material
+    return not opaque
 
 
 def _report(source: SourceMesh) -> list[dict[str, Any]]:

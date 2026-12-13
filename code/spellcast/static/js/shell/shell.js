@@ -35,7 +35,9 @@ let column = null;
 let bench = null;
 let statusLine = null;
 let queued = null;
-let warmDue = false;   // the artist has arrived at a stage whose tool has not been asked to start early yet
+// The artist has arrived at a stage whose tool has not been asked to start early yet: {onward: through the call to
+// action}, else null.
+let warmDue = null;
 let motions = 0;       // moves on screen now
 let stilled = null;    // resolves state.settled
 
@@ -149,30 +151,32 @@ function enterProject() {
 // ---- the stage's tool, started early ----------------------------------------------------------------
 
 /**
- * The artist has arrived at a stage (or the page opened on one): its tool is asked to start early, once, and the
- * header shows where they are.
+ * The artist has arrived at a stage (or the page opened on one; `onward`: through the call to action): its tool is
+ * asked to start early, once, and the header shows where they are.
  */
-function arrive() {
-  warmDue = true;
+function arrive(onward = false) {
+  warmDue = { onward };
   warmStage();
   emit('stage', state.stage);
 }
 
 /**
  * Asks the hub to start the tool of the stage on screen early, so its start is over by the time the artist presses
- * the stage's button. The hub starts it only when that displaces nothing, unless the stage's wish says otherwise
- * (actions.js warmTool, rules.js warmAsk). Before the hub's first status it waits for that (it runs again on every
- * status), then asks at most once per arrival.
+ * the stage's button. After the call to action the start takes the card from a tool idling on it; after any other
+ * arrival only when that displaces nothing, unless the stage's wish says otherwise (actions.js warmTool, rules.js
+ * warmAsk). Before the hub's first status it waits for that (it runs again on every status), then asks at most once
+ * per arrival.
  */
 function warmStage() {
   const tools = store.status?.tools;
   if (!warmDue || !tools || !store.project || state.mounted !== state.stage) return;
-  warmDue = false;
+  const { onward } = warmDue;
+  warmDue = null;
   const view = state.views[state.stage];
   // A view may say its wish itself (view.warmWish: Omni-Texture's only while a chosen prop waits for it, Images'
   // with the model picked, Retopo's the method of the props it would retopologize first).
   const wish = view.warmWish ? guard(() => view.warmWish(makeCtx())) ?? null : { tool: stageTool(state.stage) };
-  const ask = warmAsk(tools, wish);
+  const ask = warmAsk(tools, wish, onward);
   if (ask) warmTool(ask.tool, ask.wish);
 }
 
@@ -219,7 +223,8 @@ function choose(id, value) {
  * Goes to stage `target`: the page swipes there (down for a later stage, up for an earlier one): a still
  * copy of the page being left moves out while the page, drawn at once for the new stage (its heading, the
  * tiles' status there, its view), moves in. opts: {select: prop id to select there, follow: drop the
- * selection so the workbench follows the work (after the call to action)}.
+ * selection so the workbench follows the work (after the call to action), onward: the call to action leads there
+ * (arrive)}.
  */
 async function goto(target, opts = {}) {
   if (!state.views || !store.project || !STAGES.includes(target)) return;
@@ -251,7 +256,7 @@ async function goto(target, opts = {}) {
     updateUi({ stage: target });
     mountView(target);
     renderNow();
-    arrive();
+    arrive(!!opts.onward);
     if (state.selectedId) list.reveal(state.selectedId);
     await swipe(frozen, page, down);
     list.beckonSizes();     // (Retopo's sizes are set on the tiles, where an artist new to the stage does not look)
@@ -295,7 +300,7 @@ async function onCta() {
     // Nothing to make yet (no picture, no model...): the button still leads down, as the only way to the next
     // stage (its own "+" may import what this stage has not made). A stage that holds the props back
     // (gate.blocked) says why not.
-    if (!cta.gate.blocked) await goto(cta.next, { follow: true });
+    if (!cta.gate.blocked) await goto(cta.next, { follow: true, onward: true });
     else column.refuse('cta', cta.gate.hint);
     return;
   }
@@ -312,7 +317,7 @@ async function onCta() {
     working.cta = false;
     column.busy('cta', false);
   }
-  await goto(cta.next, { follow: true });
+  await goto(cta.next, { follow: true, onward: true });
 }
 
 /** The stage's own button: works on the props right in this stage (view.rowAction), without moving on. */

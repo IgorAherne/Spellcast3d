@@ -1520,9 +1520,11 @@ def test_routes(root: Path, fake_pictures: list[Path]) -> None:
     assert client.get("/spellcast/health").json()["loading"] is True
 
 
-def test_a_warm_up_is_queued_on_the_gpu_thread_once_the_model_is_loaded(root: Path, fake_pictures: list[Path]) -> None:
-    """POST /spellcast/warm_up: QwenEngine.warm_omnitexture on the GPU thread, never "busy" for a request that
-    comes meanwhile (it waits behind it there); nothing while the model loads, nor for an engine without it."""
+def test_a_process_started_for_omnitexture_warms_up_on_its_gpu_thread_behind_the_load(
+        root: Path, fake_pictures: list[Path]) -> None:
+    """build_app(warm=True), as --first-stage omnitexture asks: QwenEngine.warm_omnitexture on the GPU thread once the
+    load queued there before it is over; a request waits behind it there. Nothing for another stage, for an engine
+    without it, nor after a load that failed; and the hub cannot ask for it (no route)."""
     class Warming(FakeEngine):
         def __init__(self) -> None:
             super().__init__()
@@ -1532,19 +1534,35 @@ def test_a_warm_up_is_queued_on_the_gpu_thread_once_the_model_is_loaded(root: Pa
             self.warmed.append(albedo)
             return 1.5
 
-    engine, gpu = Warming(), server.GpuWorker()
-    client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}))
-    assert client.post("/spellcast/warm_up").status_code == 422          # a JSON body, as for cancel
+    engine, gpu, loading = Warming(), server.GpuWorker(), threading.Event()
     engine.ready = False
-    assert client.post("/spellcast/warm_up", json={}).json() == {"queued": False}
-    engine.ready = True
-    assert client.post("/spellcast/warm_up", json={"albedo": True}).json() == {"queued": True}
-    r = client.post("/spellcast/generate", json=_request(root, seed=3).model_dump())
-    assert r.status_code == 200 and engine.calls == [("a wooden treasure chest", 3, 0)]
+
+    def load() -> None:
+        loading.wait(10)
+        engine.ready = True
+
+    gpu.submit(load)
+    client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, warm=True))
+    assert engine.warmed == [], "not before the model is loaded"
+    loading.set()
     gpu.run(lambda: None)
     assert engine.warmed == [True]
-    plain = TestClient(server.build_app(FakeEngine(), server.GpuWorker(), server.Progress(), root, {}))
-    assert plain.post("/spellcast/warm_up", json={}).json() == {"queued": False}
+    r = client.post("/spellcast/generate", json=_request(root, seed=3).model_dump())
+    assert r.status_code == 200 and engine.calls == [("a wooden treasure chest", 3, 0)]
+    assert client.post("/spellcast/warm_up", json={}).status_code == 404
+    for other, warm in ((Warming(), False), (FakeEngine(), True)):
+        idle = server.GpuWorker()
+        server.build_app(other, idle, server.Progress(), root, {}, warm=warm)
+        idle.run(lambda: None)
+        assert getattr(other, "warmed", []) == []
+    failed, idle = Warming(), server.GpuWorker()
+    failed.ready = False                                    # its load failed: the process is ending
+    server.build_app(failed, idle, server.Progress(), root, {}, warm=True)
+    idle.run(lambda: None)
+    assert failed.warmed == []
+    given = ["--sdcpp", "x", "--models", "y", "--port", "1"]
+    assert server.parse_args(given).first_stage == "images"
+    assert server.parse_args([*given, "--first-stage", "omnitexture"]).first_stage == "omnitexture"
 
 
 @pytest.mark.parametrize("cuda", [False, True])
@@ -1560,8 +1578,7 @@ def test_a_warm_up_that_breaks_cuda_ends_the_process_before_any_view(root: Path,
     exits: list[bool] = []
     engine, gpu = Failing(), server.GpuWorker()
     client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, cuda_works=lambda: cuda,
-                                         exit_later=lambda: exits.append(True)))
-    assert client.post("/spellcast/warm_up", json={}).json() == {"queued": True}
+                                         exit_later=lambda: exits.append(True), warm=True))
     gpu.run(lambda: None)                                   # the warm-up has run
     assert client.get("/spellcast/health").json()["ready"] is cuda
     assert exits == ([] if cuda else [True])
@@ -1582,8 +1599,7 @@ def test_a_cancel_that_stops_the_warm_up_is_no_failure(root: Path, fake_pictures
 
     engine, gpu = Stopped(), server.GpuWorker()
     client = TestClient(server.build_app(engine, gpu, server.Progress(), root, {}, cuda_works=lambda: False,
-                                         exit_later=lambda: pytest.fail("no exit")))
-    assert client.post("/spellcast/warm_up", json={}).json() == {"queued": True}
+                                         exit_later=lambda: pytest.fail("no exit"), warm=True))
     gpu.run(lambda: None)
     out = capsys.readouterr()
     assert "Traceback" not in out.out + out.err and "failed" not in out.out + out.err

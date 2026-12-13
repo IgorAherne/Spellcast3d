@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import gc
 import importlib
+import importlib.util
 import inspect
 import json
 import math
@@ -2634,23 +2635,30 @@ READ_AHEAD_SPARE_BYTES = 1536 << 20  # RAM that must stay available beside a net
                                      # (the staged loader's rule)
 
 
-def first_networks(models: Path, first_job: str) -> list[list[Path]]:
+def first_networks(models: Path, first_job: str, repo: Path) -> list[list[Path]]:
     """The weights files of the networks a batch loads first, as staged/builders.py finds them under the models
     folder, each in a list of its own in the order the read ahead takes them beside the libraries: background
-    removal (with cuDNN after it), MoGe-2 when the first job is a single picture's, DINOv3 (cuBLAS after it).
-    Files that are not there are left out."""
-    rembg, moge, dino = models / "RMBG-2.0" / "model.safetensors", None, models / "dinov3" / "model.safetensors"
-    if first_job == "single":
-        repo = models / "hub" / "models--Ruicheng--moge-2-vitl"
-        try:
-            revision = (repo / "refs" / "main").read_text(encoding="utf-8").strip()
-        except OSError:
-            revision = ""
-        moge = repo / "snapshots" / (revision or "main") / "model.pt"
-        if not moge.is_file():
-            found = sorted((repo / "snapshots").glob("*/model.pt"))
-            moge = found[-1] if found else None
+    removal (with cuDNN after it), MoGe-2 when the first job is a single picture's (engine_moge_checkpoint), DINOv3
+    (cuBLAS after it). Files that are not there are left out."""
+    rembg, dino = models / "RMBG-2.0" / "model.safetensors", models / "dinov3" / "model.safetensors"
+    moge = engine_moge_checkpoint(repo, models) if first_job == "single" else None
     return [[path] if path is not None and path.is_file() else [] for path in (rembg, moge, dino)]
+
+
+def engine_moge_checkpoint(repo: Path, models: Path) -> Path | None:
+    """MoGe-2's checkpoint under the models folder as the fork finds it (pixal3d/utils/local_models.py
+    moge_checkpoint, which staged/builders.py asks too), or None. The module is loaded from its file: it needs the
+    standard library alone, while importing it through the pixal3d package would import torch and the whole
+    pipeline before the read ahead starts (and the fork is not on the import path yet). A checkout without it: None."""
+    try:
+        spec = importlib.util.spec_from_file_location("spellcast_pixal3d_local_models",
+                                                      Path(repo) / "pixal3d" / "utils" / "local_models.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        found = module.moge_checkpoint(str(models / "hub"))
+    except (OSError, AttributeError, ImportError, SyntaxError):
+        return None
+    return Path(found) if found else None
 
 
 def _low_io_priority(handle: Any) -> None:
@@ -2828,7 +2836,7 @@ def main() -> int:
         print(f"[spellcast] Pixal3D's AI models folder is missing ({models}). " + MODELS_MISSING, flush=True)
         return 2
     torch_home = configure_env(repo, low_vram, args.attn_backend, args.sage, args.int8, args.coarse_exact)
-    read_ahead_libraries(first_networks(models, args.first_job))     # beside the imports below
+    read_ahead_libraries(first_networks(models, args.first_job, repo))     # beside the imports below
     print(f"[spellcast] Starting Pixal3D from {repo} on {args.host}:{args.port} (attention {args.attn_backend}). "
           "Its models are read from disk when a 3D model needs them." + fp16acc_note(), flush=True)
     os.chdir(repo)   # app.py mounts StaticFiles("assets") relative to the working directory

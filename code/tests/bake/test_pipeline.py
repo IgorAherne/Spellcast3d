@@ -11,6 +11,8 @@ policy, AO, height); this file adds what they do not reach:
   low poly's, and the DirectX copy;
 * the worker's JSON-lines contract: a bake with GLB + FBX + OBJ, errors, cancelling, an import;
 * the import of an OBJ + MTL into the canonical GLB;
+* the import's alpha mode: MASK or BLEND kept only for a material something of which is see-through, and a
+  model that only says it blends baked and saved opaque;
 * (slow, real asset) the speed and memory of the prop p_025d38 at 2048 px, quality 2.
 """
 
@@ -37,9 +39,12 @@ from bakecheck import bakecheck as bc  # noqa: E402
 from bakecheck import fixtures as fx  # noqa: E402
 from spellbake import BakeError, glb  # noqa: E402
 from spellbake.bake import BakeCancelled, bake  # noqa: E402
+from spellbake.convert import convert  # noqa: E402
 from spellbake.highpoly import load as load_high  # noqa: E402
+from spellbake.importer import import_model  # noqa: E402
 from spellbake.sampling import linear_to_srgb8, srgb_to_linear, unorm8  # noqa: E402
 from spellbake.settings import BakeSettings  # noqa: E402
+from test_fbx import _parse  # noqa: E402
 
 WORKER = fx.LAUNCHERS / "bake_worker.py"
 E2E_PROP = Path(os.environ.get("SPELLCAST_E2E_PROP", r"C:\sc3d\spellcast3d\projects\E2E Props\props\p_025d38"))
@@ -560,6 +565,69 @@ def test_import_obj_mtl(tmp_path: Path) -> None:
     write_low_plane(low, 0.05, 0.95)
     baked = bake(dst, low, tmp_path / "bake", plain(), threads=2)
     assert baked.stats["miss_fraction"] == 0
+
+
+def rgba(alpha: np.ndarray) -> bytes:
+    """An orange base colour map with the given alpha plane."""
+    return png(np.dstack([np.full(alpha.shape + (3,), (230, 140, 60), np.uint8), alpha.astype(np.uint8)]))
+
+
+OPAQUE_ALPHA = np.full((8, 8), 255)
+ONE_TEXEL_LESS = np.where(np.arange(64).reshape(8, 8) == 27, 254, 255)
+CUT_OUT = np.where(np.arange(64).reshape(8, 8) % 2 == 0, 0, 255)
+
+
+@pytest.mark.parametrize(("mode", "alpha", "texture", "imported"), [
+    ("BLEND", 1.0, rgba(OPAQUE_ALPHA), "OPAQUE"),        # Blender's export when a white map is linked to Alpha
+    ("MASK", 1.0, rgba(OPAQUE_ALPHA), "OPAQUE"),
+    ("BLEND", 1.0, solid((230, 140, 60)), "OPAQUE"),     # a map without an alpha channel
+    ("BLEND", 1.0, None, "OPAQUE"),                      # no map at all
+    ("BLEND", 0.5, rgba(OPAQUE_ALPHA), "BLEND"),         # the factor is see-through
+    ("BLEND", 0.5, None, "BLEND"),
+    ("BLEND", 1.0, rgba(ONE_TEXEL_LESS), "BLEND"),       # one texel of the map is not quite opaque
+    ("MASK", 1.0, rgba(CUT_OUT), "MASK"),
+], ids=["blend-over-opaque-map", "mask-over-opaque-map", "blend-over-rgb-map", "blend-without-map",
+        "blend-factor-half", "blend-factor-half-without-map", "blend-one-texel-less", "mask-cut-out"])
+def test_import_keeps_a_material_see_through_only_where_something_of_it_is(
+        tmp_path: Path, mode: str, alpha: float, texture: bytes | None, imported: str) -> None:
+    src, dst = tmp_path / "model.glb", tmp_path / "imported.glb"
+    material = glb.Material("skin", base_color_factor=(1.0, 1.0, 1.0, alpha), alpha_mode=mode, alpha_cutoff=0.4,
+                            base_color=glb.Texture(texture, "skin") if texture else None, double_sided=True)
+    glb.write_glb(src, [plane_part(0.0, 1.0, lambda p: p[:, :2], 0)], [material])
+    import_model(src, dst)
+    written = bc.read_glb(dst).material
+    assert written.get("alphaMode", "OPAQUE") == imported
+    assert written.get("alphaCutoff", 0.5) == pytest.approx(0.4 if imported == "MASK" else 0.5)
+    assert written["doubleSided"] is True
+
+
+def test_a_model_that_only_says_it_blends_is_baked_and_saved_opaque(tmp_path: Path) -> None:
+    """An imported model whose material says BLEND over an opaque map: its bake has no opacity map and is OPAQUE in
+    every file, and the model saved as FBX and OBJ carries no transparency either."""
+    src, dst = tmp_path / "model.glb", tmp_path / "imported.glb"
+    material = glb.Material("skin", base_color=glb.Texture(rgba(OPAQUE_ALPHA), "skin"), alpha_mode="BLEND",
+                            double_sided=True)
+    glb.write_glb(src, [plane_part(-0.1, 1.1, lambda p: (p[:, :2] + 0.1) / 1.2, 0)], [material])
+    import_model(src, dst)
+
+    low = tmp_path / "low.obj"
+    write_low_plane(low)
+    baked = bake(dst, low, tmp_path / "bake", plain(export_obj=True, export_fbx=True), threads=2)
+    assert "opacity" not in [m.id for m in baked.maps]
+    assert read_png(baked.folder / "maps" / "basecolor.png").shape[2] == 3
+    assert "alphaMode" not in bc.read_glb(baked.folder / baked.glb).material
+    mtl = (baked.folder / "export" / "projection.mtl").read_text(encoding="utf-8")
+    assert "map_d" not in mtl and "\nd " not in mtl
+    objects = next(node for node in _parse(baked.folder / baked.fbx) if node[0] == "Objects")[2]
+    kinds = [obj[0] for obj in objects]
+    assert kinds.count("Texture") == kinds.count("Video")          # no TransparentColor binding of the colour
+
+    saved = convert(dst, {"fbx": tmp_path / "fbx", "obj": tmp_path / "obj"}, name="Head")
+    assert not [name for name in saved["obj"]["files"] if "opacity" in name]
+    assert "map_d" not in (tmp_path / "obj" / "Head.mtl").read_text(encoding="utf-8")
+    objects = next(node for node in _parse(tmp_path / "fbx" / "Head.fbx") if node[0] == "Objects")[2]
+    kinds = [obj[0] for obj in objects]
+    assert kinds.count("Texture") == kinds.count("Video")
 
 
 # ---------------------------------------------------------------------- speed (real asset)

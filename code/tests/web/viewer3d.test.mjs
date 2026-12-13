@@ -4,7 +4,8 @@
 // model's middle, as strongly whatever the model's size; they never bunch up, pass near every side of the model in
 // a turn, are the same for a seed, and their glows are never picked by a ray. Then the viewer itself, on
 // models already in its cache: a model shown in another's place keeps the camera, and a model that has left the
-// screen leaves the graphics card a little later.
+// screen leaves the graphics card a little later. A GLB's blended material writes depth (its clear texels none);
+// its opaque and cut-out ones stay as GLTFLoader makes them.
 //   node --test code/tests/web/viewer3d.test.mjs
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -22,7 +23,8 @@ registerHooks({
   },
 });
 const THREE = await import('three');
-const { LENS_REACH, LensCamera, OrbitLights, orbitPaths, orbitPlace, surfaceCloud } = await import(new URL('js/viewer3d.js', STATIC));
+const { LENS_REACH, LensCamera, OrbitLights, blendWithDepth, orbitPaths, orbitPlace, surfaceCloud } = await import(new URL('js/viewer3d.js', STATIC));
+const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
 const { depthRow, lineOfSight } = await import(new URL('js/paint3d.js', STATIC));
 const { setMotionPref } = await import(new URL('js/shell/anim.js', STATIC));
 
@@ -614,4 +616,60 @@ test('the lights turned by hand go on round the model from where they were put',
   orbit.lights.forEach((light, i) => {
     assert.ok(near(light.position.distanceTo(plain.lights[i].position.clone().applyQuaternion(orbit.turned)), 0, 1e-9));
   });
+});
+
+/** A GLB of one triangle drawn three times: by an OPAQUE, a MASK and a BLEND material. */
+function threeMaterialGlb() {
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const gltf = {
+    asset: { version: '2.0' },
+    buffers: [{ byteLength: positions.byteLength }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: positions.byteLength }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }],
+    materials: [{ name: 'opaque' }, { name: 'cut-out', alphaMode: 'MASK', alphaCutoff: 0.4 },
+      { name: 'blended', alphaMode: 'BLEND', doubleSided: true }],
+    meshes: [{ primitives: [0, 1, 2].map((material) => ({ attributes: { POSITION: 0 }, material })) }],
+    nodes: [{ mesh: 0 }],
+    scenes: [{ nodes: [0] }],
+    scene: 0,
+  };
+  const encoded = new TextEncoder().encode(JSON.stringify(gltf));
+  const json = new Uint8Array(Math.ceil(encoded.length / 4) * 4).fill(0x20);
+  json.set(encoded);
+  const bin = new Uint8Array(positions.buffer);
+  const glb = new ArrayBuffer(12 + 8 + json.length + 8 + bin.length);
+  const view = new DataView(glb);
+  view.setUint32(0, 0x46546c67, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, glb.byteLength, true);
+  view.setUint32(12, json.length, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  new Uint8Array(glb, 20, json.length).set(json);
+  view.setUint32(20 + json.length, bin.length, true);
+  view.setUint32(24 + json.length, 0x004e4942, true);
+  new Uint8Array(glb, 28 + json.length, bin.length).set(bin);
+  return glb;
+}
+
+test('a blended material writes depth, so a model\'s near surfaces hide its far ones; its clear texels write none; opaque and cut-out materials stay as they were', async () => {
+  const gltf = await new GLTFLoader().parseAsync(threeMaterialGlb(), '');
+  const materials = {};
+  gltf.scene.traverse((o) => { if (o.isMesh) materials[o.material.name] = o.material; });
+  const { opaque, 'cut-out': cutOut, blended } = materials;
+  // As GLTFLoader makes a BLEND material: blended without depth writes, which drew a model inside out.
+  assert.deepEqual([blended.transparent, blended.depthWrite, blended.alphaTest], [true, false, 0]);
+  const look = (m) => ({ transparent: m.transparent, depthWrite: m.depthWrite, alphaTest: m.alphaTest, side: m.side, version: m.version });
+  const before = { opaque: look(opaque), cutOut: look(cutOut) };
+
+  for (const m of [opaque, cutOut, blended]) blendWithDepth(m);
+
+  assert.equal(blended.transparent, true, 'still blended: what it lets through shows');
+  assert.equal(blended.depthWrite, true);
+  assert.ok(blended.alphaTest > 0 && blended.alphaTest * 255 <= 0.5, 'only a texel too clear to change a colour is left out');
+  assert.equal(blended.side, THREE.DoubleSide);
+  assert.deepEqual({ opaque: look(opaque), cutOut: look(cutOut) }, before, 'nothing changes for the others, not even a recompile');
+  assert.deepEqual([cutOut.alphaTest, cutOut.depthWrite, cutOut.transparent], [0.4, true, false]);
+
+  blendWithDepth(blended);
+  assert.ok(blended.alphaTest * 255 <= 0.5, 'twice is once');
 });

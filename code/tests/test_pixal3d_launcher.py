@@ -889,6 +889,9 @@ class Staged:
         payload: Any = None
         geometry: str = "pixal3d"
         refine_passes: tuple[int, ...] = ()
+        refine_from_back: bool = False
+        refine_keep_unseen: bool = False
+        refine_stages: tuple[int, ...] = ()
 
     @dataclasses.dataclass
     class Prepared:
@@ -968,7 +971,8 @@ class FakeEngine:
 
     script[prop id] makes a prop special: {"fail": (part, kind, detail)} fails it there, {"raise": (part,
     exception)} lets the exception escape run(), {"spill": (part, ...)} lifts the memory limit for those parts,
-    {"draws": [...]} are the sparse structures its draws give. at[(part, prop id)] is called when that prop
+    {"draws": [...]} are the sparse structures its draws give, {"notes": {...}} what the engine's parts noted of the
+    prop for finish (a refiner's "keep_unseen", "direct3d"). at[(part, prop id)] is called when that prop
     begins that part (a test waits there, or cancels); watch() after every event. checkpoints: the props a
     stopped process had sampled, which a resumed run only finishes."""
 
@@ -1073,7 +1077,7 @@ class FakeEngine:
         for step in (1, 2, 3):      # shape decode, texture decode, holes
             tell("step", part, prop.id, step, 3)
         mesh = Staged.DecodedMesh(None, None, None, None, plan.get("resolution", prop.resolution), {}, False)
-        outcome = self.hooks.finish(prop, mesh, notes)
+        outcome = self.hooks.finish(prop, mesh, {**notes, **plan.get("notes", {})})
         if isinstance(outcome, Staged.FinishSteps):     # the engine's runner: every step, then the result
             for _kind, fn in outcome.steps:
                 fn(outcome.state)
@@ -3041,10 +3045,49 @@ def test_the_finish_hooks_steps_take_the_bar_from_the_decode_to_the_end() -> Non
     assert record.items["p_a"].message == "Building the 3D mesh · step 7 of 7"
 
 
+def test_the_launcher_finds_moge_where_a_fresh_install_and_an_older_one_put_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read ahead's MoGe-2 checkpoint is the fork's answer (pixal3d/utils/local_models.py, which its builders ask
+    too), loaded from the file without the pixal3d package: the installer's pinned place on a fresh install, an older
+    install's copy from the repository MoGe-2 moved away from, even where refs/main there names the commit without
+    weights; a file of another size, or none, is no checkpoint; a checkout without the module gives none. The fork's
+    module runs here as it is, with the checkpoint's size set to the stand-in's."""
+    fork = paths.PIXAL3D_DIR / "pixal3d" / "utils" / "local_models.py"
+    if not fork.is_file():
+        pytest.skip(f"the Pixal3D checkout is not here ({fork})")
+    source = fork.read_text(encoding="utf-8")
+    size = next(line for line in source.splitlines() if line.startswith("MOGE_SIZE = "))
+    repo = tmp_path / "repo"
+    (repo / "pixal3d" / "utils").mkdir(parents=True)
+    (repo / "pixal3d" / "utils" / "local_models.py").write_text(source.replace(size, "MOGE_SIZE = 4"), encoding="utf-8")
+    assert "torch" not in source and "import pixal3d" not in source, "the read ahead runs before the heavy imports"
+    lm = server.engine_moge_checkpoint                              # (repo, models folder)
+    fresh, older, cut = tmp_path / "fresh", tmp_path / "older", tmp_path / "cut"
+    pinned = fresh / "hub" / "models--microsoft--moge-2-vitl" / "snapshots" / \
+        "5d29d9b5bfe84bf9bb6426e0222894818865d5a8" / "model.pt"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_bytes(b"moge")
+    assert lm(repo, fresh) == pinned and server.first_networks(fresh, "single", repo)[1] == [pinned]
+    old = older / "hub" / "models--Ruicheng--moge-2-vitl"
+    for rel, data in (("snapshots/old/model.pt", b"moge"), ("snapshots/moved/README.md", b"#"),
+                      ("refs/main", b"moved")):
+        (old / rel).parent.mkdir(parents=True, exist_ok=True)
+        (old / rel).write_bytes(data)
+    assert lm(repo, older) == old / "snapshots" / "old" / "model.pt"
+    assert server.first_networks(older, "single", repo)[1] == [old / "snapshots" / "old" / "model.pt"]
+    cut_file = cut / pinned.relative_to(fresh)
+    cut_file.parent.mkdir(parents=True)
+    cut_file.write_bytes(b"cut")                                    # an interrupted copy: another size
+    assert lm(repo, cut) is None and lm(repo, tmp_path / "nowhere") is None
+    assert lm(tmp_path / "no-fork", fresh) is None and server.first_networks(fresh, "single", tmp_path)[1] == []
+
+
 def test_the_read_ahead_takes_the_first_networks_in_their_order_and_holds_while_the_engine_reads(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The launcher's read-ahead starts with the networks a batch loads first (background removal, MoGe-2 for a
     single picture's job, DINOv3), and it waits while the engine reads a network (net_load .. net_ready)."""
+    moge = "hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"   # the fork's answer: test above
+    monkeypatch.setattr(server, "engine_moge_checkpoint", lambda repo, models_: models_ / moge)
     models = tmp_path / "models"
     for relative in ("RMBG-2.0/model.safetensors", "dinov3/model.safetensors",
                      "hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"):
@@ -3052,12 +3095,12 @@ def test_the_read_ahead_takes_the_first_networks_in_their_order_and_holds_while_
         (models / relative).write_bytes(b"x" * 10)
     (models / "hub/models--Ruicheng--moge-2-vitl/refs").mkdir(parents=True)
     (models / "hub/models--Ruicheng--moge-2-vitl/refs/main").write_text("abc", encoding="utf-8")
-    single = server.first_networks(models, "single")
+    single = server.first_networks(models, "single", tmp_path)
     assert [[path.relative_to(models).as_posix() for path in step] for step in single] == [
         ["RMBG-2.0/model.safetensors"], ["hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"],
         ["dinov3/model.safetensors"]]
-    assert server.first_networks(models, "multi")[1] == []
-    assert server.first_networks(tmp_path / "nowhere", "single") == [[], [], []]
+    assert server.first_networks(models, "multi", tmp_path)[1] == []
+    assert server.first_networks(tmp_path / "nowhere", "single", tmp_path) == [[], [], []]
 
     gate = server.ReadAheadGate()
     gate.wait()                                                     # open: no wait
@@ -3197,3 +3240,22 @@ def test_a_refinement_that_could_not_keep_its_unseen_side_says_so_and_that_it_re
     assert broken["unseen"] == "redraw" and broken["warning"] == "What the picture does not show could not be kept " \
         "this time, so it was redrawn."
     assert made(None)["warning"] is None
+
+
+def test_a_batch_hands_the_hub_what_a_refinement_did_beside_its_warning(rig: Rig) -> None:
+    """The batch's record of a refined prop carries the facts finish's result adds for the hub - the unseen side
+    redrawn, the stages Direct3D-V3 ran - with the warning that says so: the hub records the pass by them."""
+    model = rig.root / "P" / "props" / "p_a" / "mesh" / "mesh.glb"
+    item = rig.prop("p_a", resolution=1536, geometry="direct3d", refine_stages=[1536], refine_keep_unseen=True,
+                    refine_from=str(model))
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"glTF")
+    retreat = {"from": 1536, "to": 1024, "by": "card", "why": "Direct3D-V3's 1536 level did not fit."}
+    rig.engine.script = {"p_a": {"notes": {
+        "keep_unseen": {"kept": False, "by": "error", "error": "RuntimeError: open", "seconds": 12.7},
+        "direct3d": {"stages": [1024], "asked": [1536], "retreat": retreat}}}}
+    assert rig.post([item]).status_code == 202
+    result = rig.ended()["items"]["p_a"]["result"]
+    assert result["warning"] == ("Refined at the 1024 grid: Direct3D-V3's 1536 level did not fit. What the picture "
+                                 "does not show could not be kept this time, so it was redrawn.")
+    assert result["unseen"] == "redraw" and result["refine_stages"] == [1024]

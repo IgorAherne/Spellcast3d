@@ -168,7 +168,6 @@ PIXAL3D_MODELS_BYTES = 27_500_000_000  # all of it (measured 27.497 GB at c809a0
 PIXAL3D_COPIES_LATER = ("Pixal3D works without them: it reads the original files, which takes longer. They are made "
                         "the next time Pixal3D is installed or updated.")
 PIXAL3D_HF_REPO = "TencentARC/Pixal3D"
-MOGE_HF_REPO = "Ruicheng/moge-2-vitl"
 # An interrupted download this big is continued over plain HTTPS: huggingface_hub resumes a partial file
 # there, while an Xet download starts the file again from its first byte (the files are 5.5 GB).
 RESUME_OVER_HTTPS_BYTES = 200_000_000
@@ -1171,9 +1170,9 @@ class Pixal3D(Component):
     of its own). Its packages (HI3D_PACKAGES) are part of Pixal3D's install and its code is the code/hi3d submodule,
     best effort: without them Pixal3D works on. Its AI models (11.4 GB) are a download of their own, which the hub
     starts once the installer is through (spellcast/model_downloads.py "hi3d"): nobody waits for them before the first
-    3D model. Direct3D-V3's code, 3D-Refine's second refiner, is the code/direct3d submodule, checked out with it as
+    3D model. Direct3D-V3's code, 3D-Refine's default refiner, is the code/direct3d submodule, checked out with it as
     Hi3D's is (a few MB of Python that runs in Pixal3D's venv with Pixal3D's packages); its AI models are downloaded at
-    the artist's first pick of it (model_downloads.py "direct3d")."""
+    the artist's first pick of it or refinement with it (model_downloads.py "direct3d")."""
     id = paths.PIXAL3D
     title = "Pixal3D"
     about = ("Image to 3D model (needs a GTX 1060 or newer; fastest on RTX 30xx and newer). Downloads about 33 GB, of "
@@ -1216,8 +1215,10 @@ class Pixal3D(Component):
         ) if not path.is_file()]
         for name, repo_id, files in _hf_repos():
             snapshot = models.hf_snapshot(m / "hub", repo_id)
-            if snapshot is None or not all((snapshot / f).is_file() for f in files or ("model.pt",)):
+            if snapshot is None or not all((snapshot / f).is_file() for f in files):
                 missing.append(name)
+        if models.moge_checkpoint(m / "hub") is None:
+            missing.append("MoGe-2")
         return list(dict.fromkeys(missing))
 
     def repair_work(self) -> str | None:
@@ -1226,12 +1227,13 @@ class Pixal3D(Component):
 
     def download_hosts(self) -> set[str]:
         """What install.py cannot do without, while something of it is still to come: huggingface.co for the models
-        of _hf_repos; github.com for NAF and, for a venv that is not there yet, the big wheels that are not kept in
-        git (DINOv3 and RMBG-2.0 have a second address elsewhere). The models are looked for where they will be
-        once the link to models/pixal3d is made: a link that is merely missing is no download."""
+        of _hf_repos and MoGe-2 (the installer's own download, _fetch_moge); github.com for NAF and, for a venv that
+        is not there yet, the big wheels that are not kept in git (DINOv3 and RMBG-2.0 have a second address
+        elsewhere). The models are looked for where they will be once the link to models/pixal3d is made: a link that
+        is merely missing is no download."""
         folder = PIXAL3D_MODELS if PIXAL3D_MODELS.is_dir() else paths.MODELS_PIXAL3D
         missing = set(self._missing_in(folder))
-        from_hf = {name for name, _repo, _files in _hf_repos()}
+        from_hf = {name for name, _repo, _files in _hf_repos()} | {"MoGe-2"}
         fresh = not paths.venv_python(self.id).exists()
         return ({"huggingface.co"} if missing & from_hf else set()) | ({"github.com"} if fresh or "NAF" in missing
                                                                       else set())
@@ -1258,6 +1260,7 @@ class Pixal3D(Component):
         if missing or ctx.dry_run:
             ctx.out.line(f"Downloading the missing AI models: {', '.join(missing) or '-'}")
             self._link_user_hf_cache(ctx)
+            self._fetch_moge(ctx, until=0.1)
             self._download_models(ctx, "--models-only", until=0.9)
             self._make_copies(ctx, until=0.95)     # a model downloaded again makes its copy stale
         if ctx.dry_run or pixal3d_calibration_work():
@@ -1287,6 +1290,7 @@ class Pixal3D(Component):
         # (hf_xet has none).
         ctx.pip(self.id, "--no-deps", PIXAL3D_SPACES, HF_XET, fail=_download_failed(self.title))
         self._link_user_hf_cache(ctx)
+        self._fetch_moge(ctx, until=0.24)
         if os.name == "nt":
             # --no-pillow-simd: its Pillow-SIMD wheel imports jpeg62.dll, which neither the wheel nor Windows
             # has, so it never loads; install.py would then print a traceback and fall back to Pillow anyway.
@@ -1376,6 +1380,30 @@ class Pixal3D(Component):
         for name, repo_id, files in _hf_repos():
             if name in missing:
                 models.link_from_hf_cache(PIXAL3D_MODELS / "hub", repo_id, files, ctx.out.line)
+
+    def _fetch_moge(self, ctx: Ctx, until: float) -> None:
+        """MoGe-2's model.pt, pinned (models.fetch_moge), before install.py runs, which then finds it and leaves it.
+        Where it is there (missing_files: models.moge_checkpoint, an older install's copy too) nothing is fetched."""
+        hub = PIXAL3D_MODELS / "hub"
+        if ctx.dry_run:
+            ctx.out.line(f"  [dry-run] MoGe-2: if missing, link a copy on this PC, else download "
+                         f"{models.hf_url(models.MOGE_HF_REPO, models.MOGE_HF_REVISION, models.MOGE_FILE)}")
+            return
+        if "MoGe-2" not in self.missing_files():
+            return
+        manifest = models.moge_manifest()
+        ctx.step(f"Downloading MoGe-2 ({models.MOGE_PIN[0] / 1e9:.1f} GB)", until=until,
+                 measure=lambda: (models.present_bytes(hub, manifest), models.MOGE_PIN[0]))
+        try:
+            models.fetch_moge(hub, ctx.out.line)
+        except models.ChecksumError as e:
+            raise InstallError(f"MoGe-2's AI model was downloaded in full, but it is not the expected file ({e}). "
+                               f"Start Spellcast3D again to download it again; if that keeps happening, a proxy or "
+                               f"an antivirus may be changing it. {LOG_HINT}") from e
+        except OSError as e:
+            raise _download_error(e, f"Downloading MoGe-2's AI model failed ({e}). Check your internet connection "
+                                     f"and that the drive has enough free space, then start Spellcast3D again: the "
+                                     f"download resumes where it stopped. {LOG_HINT}") from e
 
     def _download_models(self, ctx: Ctx, *args: str, until: float) -> None:
         """Pixal3D's install.py: downloads what is missing of its AI models (without --models-only, it installs
@@ -1493,10 +1521,10 @@ def _pixal3d_unlocked(requirements: tuple[str, ...]) -> list[str]:
     return unlocked
 
 
-def _hf_repos() -> tuple[tuple[str, str, tuple[str, ...] | None], ...]:
-    """(name, HuggingFace repo, the files it needs or None = all) of what install.py downloads from there.
-    MoGe-2 is downloaded whole; model.pt is the file that matters."""
-    return (("Pixal3D", PIXAL3D_HF_REPO, _pixal3d_hf_files()), ("MoGe-2", MOGE_HF_REPO, None))
+def _hf_repos() -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """(name, HuggingFace repo, the files it needs) of what install.py downloads from there. MoGe-2 is no longer
+    among them: the installer fetches its one file itself, pinned (Pixal3D._fetch_moge)."""
+    return (("Pixal3D", PIXAL3D_HF_REPO, _pixal3d_hf_files()),)
 
 
 def pixal3d_install_inputs() -> str:

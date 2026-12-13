@@ -1,15 +1,13 @@
-// Direct3D-V3 on this PC: 3D-Refine's second refiner, the project's pick (refine.js). Its AI models (/api/status
+// Direct3D-V3 on this PC: 3D-Refine's refiner unless the project picks Hi3D (refine.js). Its AI models (/api/status
 // "direct3d") and the stage its Bold way starts from ("direct3d_bold") are downloads of their own, asked for at the
-// artist's first pick of each (agreeToDirect3d), never at install. Here: how far they are (direct3dNote, shown in
-// hi3d.js's note), whether a refinement can start now (direct3dHere), and its credit (poweredByDirect3d).
+// artist's first pick of each or first refinement with it (agreeToDirect3d, direct3dHere), never at install. Here:
+// how far they are (direct3dNote, shown in hi3d.js's note) and whether a refinement can start now (direct3dHere).
 
 import { h } from '../dom.js';
 import { store } from '../store.js';
 import { downloadDirect3d } from '../actions.js';
 import { attempt, confirmDialog, modal } from '../ui.js';
 
-export const POWERED_BY_DIRECT3D = 'Powered by Direct3D-V3';
-export const DIRECT3D_SITE = 'https://github.com/DreamTechAI/Direct3D-V3';
 // Their whole sizes (install/models.py direct3d_manifest), until the hub says what is missing.
 const DIRECT3D_BYTES = { direct3d: 5_197_277_741, direct3d_bold: 1_403_609_414 };
 const NOT_HERE = 'Direct3D-V3 is not part of this Spellcast3D yet. Refine with Hi3D.';
@@ -21,12 +19,6 @@ const WHAT = {
   true: { name: 'Bold’s part of Direct3D-V3', needs: 'needs', waits: 'waits', coming: 'is on its way' },
 };
 const sizeOf = (bold, state) => `${((state?.total_bytes || DIRECT3D_BYTES[key(bold)]) / 1e9).toFixed(1)} GB`;
-
-/** "Powered by Direct3D-V3", a chip that opens its site. */
-export const poweredByDirect3d = () => h('a', {
-  class: 'chip hi3d', href: DIRECT3D_SITE, target: '_blank', rel: 'noopener noreferrer',
-  title: 'Direct3D-V3’s website (opens in your browser)',
-}, POWERED_BY_DIRECT3D);
 
 /**
  * What 3D-Refine says while Direct3D-V3 (bold: its Bold way too) cannot work yet (`status`: /api/status), or null when

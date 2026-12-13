@@ -20,8 +20,9 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_UNSEEN, DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN,
-                                REFINE_PASSES, REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED, UNSCULPTED,
+from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_STAGES, DIRECT3D_WAYS,
+                                MADE_AGAIN, REFINE_PASSES, REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
+                                UNSCULPTED,
                                 ProjectError, ProjectStore, direct3d_stages, mesh_grid, mesh_source, parked,
                                 refine_choices, refine_passes, refined_by, refined_models, refined_unseen, refinements)
 from spellcast.server import MODEL_STAGES
@@ -112,12 +113,12 @@ def test_the_passes_are_the_props_own_and_begin_at_the_grid_its_model_was_made_a
             store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": wrong}}})
     # the request: the prop's pass, its grid as its quality
     adapter = Pixal3DAdapter()
-    body = adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
     assert (body["refine_passes"], body["resolution"]) == ([1536], 1536)
     small = store.apply_stage_patch("P", pid, "mesh", {"glb": MODEL, "source": store.get_prop("P", pid)["mesh"]["source"],
                                                        "stats": {"seed": 77, "resolution": 1024}})
     store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": None}}})
-    body = adapter._request(store.get_prop("P", pid), {"refine": True, "resolution": 1536}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d", "resolution": 1536}, folder).body
     assert (body["refine_passes"], body["resolution"]) == ([1024], 1024), small["mesh"]["stats"]
 
 
@@ -127,7 +128,7 @@ def test_a_refining_request_names_the_model_and_keeps_what_it_was_made_with(tmp_
     prop = store.get_prop("P", pid)
     plain = adapter._request(prop, {"seed": 5, "resolution": 1024}, folder).body
     assert "refine_from" not in plain and plain["geometry"] == "pixal3d" and plain["resolution"] == 1024
-    asked = adapter._request(prop, {"seed": 5, "resolution": 1024, "refine": True, "textured": True}, folder)
+    asked = adapter._request(prop, {"seed": 5, "resolution": 1024, "refine": True, "refiner": "hi3d", "textured": True}, folder)
     body = asked.body
     assert body["refine_from"] == str((folder / MODEL).resolve()) and body["refine_passes"] == [1536]
     assert (body["geometry"], body["resolution"], body["textured"]) == ("hi3d", 1536, True)
@@ -136,16 +137,16 @@ def test_a_refining_request_names_the_model_and_keeps_what_it_was_made_with(tmp_
     # a model that has no texture gets one when its refinement is asked for with it ("Textures now: YES"): the
     # prop's pictures paint it, whatever the model refined has; a model that knows no seed takes the job's
     bare = store.apply_stage_patch("P", pid, "mesh", {"glb": MODEL, "textured": False, "stats": {"seed": None}})
-    body = adapter._request(bare, {"seed": 5, "refine": True}, folder).body
+    body = adapter._request(bare, {"seed": 5, "refine": True, "refiner": "hi3d"}, folder).body
     assert (body["textured"], body["seed"], body["refine_passes"]) == (True, 5, [1536])
-    assert adapter._request(bare, {"refine": True, "textured": False}, folder).body["textured"] is False
+    assert adapter._request(bare, {"refine": True, "refiner": "hi3d", "textured": False}, folder).body["textured"] is False
     # the job asks for the shape alone ("Skip Textures"): a textured model is refined without its texture
-    body = adapter._request(prop, {"refine": True, "textured": False}, folder).body
+    body = adapter._request(prop, {"refine": True, "refiner": "hi3d", "textured": False}, folder).body
     assert body["textured"] is False and body["refine_passes"] == [1536]
     # nothing to refine
     (folder / MODEL).unlink()
     with pytest.raises(StageError) as said:
-        adapter._request(store.apply_stage_patch("P", pid, "mesh", {"glb": MODEL}), {"refine": True}, folder)
+        adapter._request(store.apply_stage_patch("P", pid, "mesh", {"glb": MODEL}), {"refine": True, "refiner": "hi3d"}, folder)
     assert str(said.value) == REFINE_NO_MODEL
 
 
@@ -173,7 +174,7 @@ def refined_once(store: ProjectStore, pid: str, folder: Path, passes: list[int] 
     (another program holds it). said: what Pixal3D's result says beside its usual keys."""
     adapter, batch = Pixal3DAdapter(), Batch(store)
     prop = store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": passes}}})
-    request = adapter._request(prop, {"refine": True, "textured": textured}, folder)
+    request = adapter._request(prop, {"refine": True, "refiner": "hi3d", "textured": textured}, folder)
     request.partial.write_bytes(REFINED + bytes([len(request.body["refine_passes"])]))
     if not saved:
         assert monkeypatch is not None
@@ -295,7 +296,7 @@ def test_the_artist_picks_which_of_the_kept_models_is_the_props_own(tmp_path: Pa
     assert (refined_models(mesh), refinements(mesh)[1]) == ([f"mesh/{REFINED_KEPT(1)}", f"mesh/{REFINED_KEPT(2)}"], 0)
     # refined from there: a third model, made from the original (read by its front, as a first refinement is)
     adapter = Pixal3DAdapter()
-    assert adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body["refine_from"] == str((folder / MODEL).resolve())
+    assert adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body["refine_from"] == str((folder / MODEL).resolve())
     third = refined_once(store, pid, folder)["mesh"]
     assert (refined_models(third), refinements(third)[1]) == (
         [f"mesh/{REFINED_KEPT(1)}", f"mesh/{REFINED_KEPT(2)}", MODEL], 3)
@@ -373,10 +374,10 @@ def test_the_artists_own_model_is_refined_by_its_front_picture_and_a_drawing_of_
     adapter = Pixal3DAdapter()
     bare, bpid, bfolder = own_prop(tmp_path / "bare", front=False)
     with pytest.raises(StageError) as said:
-        adapter._request(bare.get_prop("P", bpid), {"refine": True}, bfolder)
+        adapter._request(bare.get_prop("P", bpid), {"refine": True, "refiner": "hi3d"}, bfolder)
     assert str(said.value) == REFINE_NO_FRONT
     store, pid, folder = own_prop(tmp_path)
-    body = adapter._request(store.get_prop("P", pid), {"seed": 5, "refine": True}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"seed": 5, "refine": True, "refiner": "hi3d"}, folder).body
     model = str((folder / IMPORTED).resolve())
     assert (body["image_path"], body["refine_from"], body["refine_imported"]) == (model, model, True)
     given = folder / store.get_prop("P", pid)["omnitexture"]["settings"]["examples"]["front"]
@@ -386,18 +387,18 @@ def test_the_artists_own_model_is_refined_by_its_front_picture_and_a_drawing_of_
     asked = launcher().BatchItem.model_validate({"id": pid, **body})       # what the 3D generator's route parses
     assert launcher().validate(asked) is None and asked.refine_imported is True
     store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": [1024]}}})
-    assert adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body["refine_passes"] == [1024]
+    assert adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body["refine_passes"] == [1024]
     assert "refine_imported" not in adapter._request(store.get_prop("P", pid), {"seed": 5}, folder).body
     textured, tpid, tfolder = own_prop(tmp_path / "t", maps=[{"key": "m0", "role": "basecolor"}])
-    assert adapter._request(textured.get_prop("P", tpid), {"refine": True}, tfolder).body["textured"] is True
+    assert adapter._request(textured.get_prop("P", tpid), {"refine": True, "refiner": "hi3d"}, tfolder).body["textured"] is True
     # drawn from the front alone, or from the four sides where the artist chose that for the prop (never inherited)
     assert body["refine_all_round"] is False and textured.get_prop("P", tpid)["mesh"]["settings"]["refine_all_round"] is False
     chosen = textured.patch_prop("P", tpid, {"mesh": {"settings": {"refine_all_round": True}}})
-    assert adapter._request(chosen, {**chosen["mesh"]["settings"], "refine": True}, tfolder).body["refine_all_round"] is True
+    assert adapter._request(chosen, {**chosen["mesh"]["settings"], "refine": True, "refiner": "hi3d"}, tfolder).body["refine_all_round"] is True
     assert textured.add_prop("P", "Next")["mesh"]["settings"]["refine_all_round"] is False
     with pytest.raises(ProjectError, match="front or from all four sides"):
         textured.patch_prop("P", tpid, {"mesh": {"settings": {"refine_all_round": "yes"}}})
-    assert adapter._request(textured.get_prop("P", tpid), {"refine": True, "textured": False}, tfolder).body["textured"] is False
+    assert adapter._request(textured.get_prop("P", tpid), {"refine": True, "refiner": "hi3d", "textured": False}, tfolder).body["textured"] is False
     # refined: the artist's model still, its original the file that was refined
     store.patch_prop("P", pid, {"mesh": {"settings": {"refine_passes": None}}})
     was = store.get_prop("P", pid)["mesh"]
@@ -405,7 +406,7 @@ def test_the_artists_own_model_is_refined_by_its_front_picture_and_a_drawing_of_
     assert mesh["glb"] == MODEL and (folder / MODEL).read_bytes().startswith(REFINED)
     assert (folder / "mesh" / UNREFINED).read_bytes() == OWN
     assert (mesh["imported"], mesh["source"], mesh["refined"]["passes"]) == (was["imported"], was["source"], [1536])
-    again = adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body
+    again = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
     assert again["refine_imported"] is True and again["refine_from"] == str((folder / MODEL).resolve())
     # the artist's model as imported, picked again: with its record; a refinement of it draws it by its own maps
     back = store.use_refinement("P", pid, MODEL, 0)["mesh"]
@@ -418,11 +419,11 @@ def test_a_front_picture_given_is_what_hi3d_reads_the_shape_of_a_model_made_here
     reads the shape by that one, and the texture still by the prop's own (image_path stays it)."""
     store, pid, folder = a_prop(tmp_path)
     adapter = Pixal3DAdapter()
-    body = adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
     assert "shape_picture" not in body and "refine_imported" not in body
     own_picture = body["image_path"]
     store.give_omnitexture_example("P", pid, "front", PNG + b"another")
-    body = adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
     assert Path(body["shape_picture"]).read_bytes() == PNG + b"another" and body["image_path"] == own_picture
     assert "shape_picture" not in adapter._request(store.get_prop("P", pid), {"seed": 1}, folder).body, "3D alone: no"
 
@@ -454,13 +455,13 @@ def test_a_model_refined_once_more_is_read_by_the_picture_of_its_back_then_by_it
     adapter = Pixal3DAdapter()
     sheet = next(v["src"] for v in store.get_prop("P", pid)["images"]["views"] if v["view"] == "back")
     shape = lambda: {key: value for key, value in adapter._request(      # noqa: E731
-        store.get_prop("P", pid), {"refine": True}, folder).body.items() if key.startswith("shape_")}
+        store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body.items() if key.startswith("shape_")}
     assert pixal3d.back_picture(store.get_prop("P", pid), folder) == (folder / sheet, [32, 0, 32, 32])
     assert shape() == {}, "the first refinement: by the prop's own front"
     assert refined_once(store, pid, folder)["mesh"]["refined"]["sides"] == ["front"]
     by_back = {"shape_picture": str((folder / sheet).resolve()), "shape_rect": [32, 0, 32, 32], "shape_back": True}
     assert shape() == by_back
-    body = adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body
+    body = adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
     assert [view["azimuth"] for view in body["views"]] == [0, 180], "the texture is painted by the prop's views, as ever"
     asked = launcher().BatchItem.model_validate({"id": pid, **body})       # what the 3D generator's route parses
     assert launcher().validate(asked) is None
@@ -494,7 +495,7 @@ def test_without_a_picture_of_its_back_a_model_is_refined_by_its_front_every_tim
     refinement; a model refined before the sides were noted counts as refined by its front."""
     store, pid, folder = a_prop(tmp_path)
     adapter = Pixal3DAdapter()
-    back = lambda: adapter._request(store.get_prop("P", pid), {"refine": True}, folder).body.get("shape_back")  # noqa: E731
+    back = lambda: adapter._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body.get("shape_back")  # noqa: E731
     assert pixal3d.back_picture(store.get_prop("P", pid), folder) is None
     refined_once(store, pid, folder)
     assert back() is None
@@ -509,10 +510,10 @@ def test_without_a_picture_of_its_back_a_model_is_refined_by_its_front_every_tim
     # the artist's own model: its Front picture is needed still, and a Back one given is read at its turn
     own, opid, ofolder = own_prop(tmp_path / "own")
     own.give_omnitexture_example("P", opid, "back", PNG + b"its back")
-    first = adapter._request(own.get_prop("P", opid), {"refine": True}, ofolder).body
+    first = adapter._request(own.get_prop("P", opid), {"refine": True, "refiner": "hi3d"}, ofolder).body
     assert "shape_back" not in first and Path(first["shape_picture"]).read_bytes() == PNG
     refined_once(own, opid, ofolder, textured=False)
-    second = adapter._request(own.get_prop("P", opid), {"refine": True}, ofolder).body
+    second = adapter._request(own.get_prop("P", opid), {"refine": True, "refiner": "hi3d"}, ofolder).body
     assert second["shape_back"] is True and Path(second["shape_picture"]).read_bytes() == PNG + b"its back"
     assert second["refine_imported"] is True
 
@@ -627,7 +628,7 @@ def test_a_hi3d_models_grid_is_its_requests_whatever_grid_its_texture_came_out_a
     store, pid, folder = a_prop(tmp_path, stats={"seed": 77, "resolution": 1536, "views": 1, "mode": "single"})
     adapter, batch = Pixal3DAdapter(), Batch(store)
     prop = store.get_prop("P", pid)
-    request = adapter._request(prop, {"refine": True}, folder)
+    request = adapter._request(prop, {"refine": True, "refiner": "hi3d"}, folder)
     request.partial.write_bytes(REFINED)
     item = types.SimpleNamespace(prop=prop, prop_id=pid, prop_dir=folder)
     asyncio.run(adapter._complete(batch, item, request, {"seconds": 500.0, "seed": 77, "views": 1, "mode": "single",
@@ -1097,9 +1098,9 @@ def test_a_refinement_asked_of_direct3d_names_it_and_the_stages_of_its_way_and_r
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The job's "refiner": "direct3d" sends Direct3D-V3 with the stages of its way for the prop's grid
     (projects.direct3d_stages: Faithful the grid's stage alone, the default; Bold from 512 up to it) and no Hi3D
-    passes; Hi3D stays the refiner of a job that names none. The refinement is recorded as one pass, at the grid of
-    the last stage that ran (the launcher's result says which), with its refiner; a missing model or code has its own
-    words, Bold's stage its own check."""
+    passes; it is the refiner of a job that names none, and "hi3d" sends Hi3D. The refinement is recorded as one pass,
+    at the grid of the last stage that ran (the launcher's result says which), with its refiner, while a pass recorded
+    before there was a choice stays Hi3D's; a missing model or code has its own words, Bold's stage its own check."""
     store, pid, folder = a_prop(tmp_path)
     adapter = Pixal3DAdapter()
     prop = store.get_prop("P", pid)
@@ -1108,10 +1109,12 @@ def test_a_refinement_asked_of_direct3d_names_it_and_the_stages_of_its_way_and_r
         ("direct3d", [1536], [], 1536)
     body = adapter._request(prop, {"refine": True, "refiner": "direct3d", "refine_way": "bold"}, folder).body
     assert body["refine_stages"] == [512, 1024, 1536]
-    assert adapter._request(prop, {"refine": True}, folder).body["geometry"] == "hi3d"
+    assert adapter._request(prop, {"refine": True}, folder).body["geometry"] == "direct3d" == DEFAULT_REFINER
+    assert adapter._request(prop, {"refine": True, "refiner": "hi3d"}, folder).body["geometry"] == "hi3d"
     adapter.check_settings("mesh", {"refine": True, "refiner": "direct3d", "refine_way": "faithful"})
+    adapter.check_settings("mesh", {"refine": True, "refine_way": "bold"})          # (Direct3D-V3's, named or not)
     for wrong in ({"refiner": "vecshape"}, {"refiner": "direct3d", "refine_way": "wild"},
-                  {"refine_way": "bold"}, {"refiner": "hi3d", "refine_way": "bold"}):
+                  {"refiner": "hi3d", "refine_way": "bold"}):
         with pytest.raises(StageError):
             adapter.check_settings("mesh", {"refine": True, **wrong})
     request = adapter._request(prop, {"refine": True, "refiner": "direct3d"}, folder)
@@ -1135,17 +1138,18 @@ def test_a_refinement_asked_of_direct3d_names_it_and_the_stages_of_its_way_and_r
     assert pixal3d._failure(missing, request) == pixal3d.DIRECT3D_NOT_HERE
 
 
-def test_the_refine_settings_are_the_projects_hi3d_at_first(tmp_path: Path) -> None:
-    """project.json "refine" (projects.refine_settings): Hi3D and Faithful for a new project and for one saved
+def test_the_refine_settings_are_the_projects_direct3d_at_first(tmp_path: Path) -> None:
+    """project.json "refine" (projects.refine_settings): Direct3D-V3 and Faithful for a new project and for one saved
     before there was a choice; PATCH /api/projects/{project} changes either key, refuses what is none, and the
-    project keeps it when read again."""
+    project keeps it when read again - Hi3D too, once picked."""
     store = ProjectStore(tmp_path / "projects")
     store.create_project("P")
     assert store.get_project("P")["refine"] == DEFAULT_REFINE == \
-        {"refiner": "hi3d", "way": "faithful", "unseen": "keep"}
-    assert store.patch_project("P", {"refine": {"refiner": "direct3d"}})["refine"] == \
         {"refiner": "direct3d", "way": "faithful", "unseen": "keep"}
-    assert store.patch_project("P", {"refine": {"way": "bold"}})["refine"] == \
+    assert store.patch_project("P", {"refine": {"refiner": "hi3d"}})["refine"] == \
+        {"refiner": "hi3d", "way": "faithful", "unseen": "keep"}
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["refiner"] == "hi3d", "Hi3D picked stays"
+    assert store.patch_project("P", {"refine": {"refiner": "direct3d", "way": "bold"}})["refine"] == \
         {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
     for wrong in ({"refiner": "vecshape"}, {"way": "wild"}, {"seed": 1}):
         with pytest.raises(ProjectError):
@@ -1158,7 +1162,7 @@ def test_the_refine_settings_are_the_projects_hi3d_at_first(tmp_path: Path) -> N
     file.write_text(json.dumps(data), encoding="utf-8")
     assert store.get_project("P")["refine"] == DEFAULT_REFINE
     store.create_project("Q")
-    assert store.get_project("Q")["refine"] == DEFAULT_REFINE, "another project starts with Hi3D"
+    assert store.get_project("Q")["refine"] == DEFAULT_REFINE, "another project starts with Direct3D-V3"
     assert [direct3d_stages(way, grid) for way in DIRECT3D_WAYS for grid in (1024, 1536)] == \
         [(1024,), (1536,), (512, 1024), (512, 1024, 1536)]
     assert all(stages in DIRECT3D_STAGES for way in DIRECT3D_WAYS for stages in
@@ -1173,7 +1177,7 @@ def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
     assert (REFINE_UNSEEN, DEFAULT_REFINE_UNSEEN, store.get_project("P")["refine"]["unseen"]) == \
         (("keep", "redraw"), "keep", "keep")
     assert store.patch_project("P", {"refine": {"unseen": "redraw"}})["refine"] == \
-        {"refiner": "hi3d", "way": "faithful", "unseen": "redraw"}
+        {"refiner": "direct3d", "way": "faithful", "unseen": "redraw"}
     for wrong in ("guess", True, None):
         with pytest.raises(ProjectError, match="unseen side"):
             store.patch_project("P", {"refine": {"unseen": wrong}})
@@ -1197,7 +1201,7 @@ def test_a_refinement_keeps_what_its_picture_does_not_show_unless_the_job_says_r
     def keeps(params: dict[str, Any]) -> bool:
         return adapter._request(prop, {"refine": True, **params}, folder).body["refine_keep_unseen"]
 
-    for how in ({}, {"refiner": "direct3d"}, {"refiner": "direct3d", "refine_way": "bold"}):
+    for how in ({}, {"refiner": "hi3d"}, {"refiner": "direct3d", "refine_way": "bold"}):
         asked = [keeps({**how, **unseen}) for unseen in ({}, {"refine_unseen": "keep"}, {"refine_unseen": "redraw"})]
         assert asked == [True, True, False], how
     assert "refine_keep_unseen" not in adapter._request(prop, {"geometry": "hi3d"}, folder).body

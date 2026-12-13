@@ -122,11 +122,15 @@
 
 	Keep the models on the same drive as Spellcast3D.
 
-	HI3D  (3D-Refine, and the 3D stage's "Shape": finer shapes, refined from Pixal3D's)
+	Among them, under pixal3d\hub, is MoGe-2 (Microsoft, huggingface.co/microsoft/moge-2-vitl),
+	which works out the camera of a single picture. Its weights are under CC BY-NC-SA 4.0
+	(non-commercial use only); its code is MIT. See 'README - LICENSE.txt'.
+
+	HI3D  (3D-Refine's other refiner, and the 3D stage's "Shape": finer shapes, refined from Pixal3D's)
 
 		hi3d\             Hi3D's AI models, about 11.4 GB. Their download starts by itself
 		                  once the installation is through; nothing waits for it but
-		                  3D-Refine and props set to Hi3D, which say so meanwhile.
+		                  3D-Refine with Hi3D picked and props set to Hi3D, which say so meanwhile.
 		                  Hi3Dv1.0\ (Hi3D's networks with its LICENSE and NOTICE, from
 		                  huggingface.co/hi3d-official/Hi3Dv1.0),
 		                  dinov2-large\ (huggingface.co/facebook/dinov2-large),
@@ -147,10 +151,10 @@
 
 -------------------------------------------------------------------------------
 
-	DIRECT3D-V3  (3D-Refine's second refiner, picked per project in its panel)
+	DIRECT3D-V3  (3D-Refine's refiner, unless a project picks Hi3D in its panel)
 
-		direct3d\         Direct3D-V3's AI models, about 4.5 GB, downloaded when you
-		                  first pick Direct3D-V3 (1.4 GB more when you first pick Bold):
+		direct3d\         Direct3D-V3's AI models, about 4.5 GB, downloaded when you first
+		                  refine with it or pick it, asked first (1.4 GB more when you first pick Bold):
 		                  stages-w8g32\ (its stages as int8 weights, packaged by
 		                  @MostAadTech, from huggingface.co/MostAadTech/Direct3D-V3-int8)
 		                  and dinov3-vith16plus-fp16\ (its picture encoder DINOv3 ViT-H+/16,

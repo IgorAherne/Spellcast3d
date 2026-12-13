@@ -27,7 +27,7 @@ from spellcast import paths, projects
 from spellcast.adapters import projection, omnitexture
 from spellcast.adapters.base import StageContext, StageError, ToolNeedsRestart
 from spellcast.exports import Exporter
-from spellcast.jobs import NEXT_STAGE, JobQueue
+from spellcast.jobs import JobQueue
 from spellcast.projects import (KEEP_OMNITEXTURES, ProjectError, ProjectStore, high_poly, repaint_record,
                                 omnitexture_fresh,
                                 omnitexture_used)
@@ -70,9 +70,6 @@ def test_omnitexture_is_the_third_stage_and_runs_on_qwen() -> None:
     assert [stage for stage, _tool in paths.STAGES] == ["images", "mesh", "omnitexture", "retopo", "projection", "rig"]
     assert dict(paths.STAGES)["omnitexture"] == paths.QWEN and paths.STAGE_TOOLS["omnitexture"] == (paths.QWEN,)
     assert FakeQwen(Path(".")).stages == ("images", "omnitexture")
-    # The 3D stage hands the card on to Qwen for Omni-Texture; an Omni-Texture job done hands it to no one (the
-    # artist goes on there, masking and repainting: tests/test_retopo_hub.py).
-    assert NEXT_STAGE["mesh"] == "omnitexture" and "omnitexture" not in NEXT_STAGE
 
 
 def test_projects_saved_before_omnitexture_open_on_the_stage_they_had(tmp_path: Path) -> None:
@@ -3977,79 +3974,14 @@ def test_omnitexture_props_take_turns_on_qwen_in_groups_of_their_image_model(tmp
     assert qwen._holding == "turbo" and order("omnitexture", full_first) == ["b", "c", "a"], "started afresh"
 
 
-def test_qwen_warms_up_only_for_omnitexture(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The job runner's hand-off asks the tool started early to warm up for the stage: Qwen-Image does it for
-    Omni-Texture (POST /spellcast/warm_up), and a launcher that cannot be reached costs nothing."""
-    import httpx
-
-    from spellcast.adapters.qwen import QwenAdapter
-
-    seen: list[tuple[str, Any]] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        seen.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(200, json={"queued": True})
-
-    adapter = QwenAdapter(quality="Q4_K_M", text_encoder="UD-Q4_K_XL")
-
-    async def main() -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
-            await adapter.warm_up(client, "http://qwen", "images")
-            await adapter.warm_up(client, "http://qwen", "omnitexture")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(
-                httpx.ConnectError("refused")))) as client:
-            await adapter.warm_up(client, "http://qwen", "omnitexture")
-
-    asyncio.run(main())
-    assert seen == [("/spellcast/warm_up", {"albedo": True})]
-
-
-def test_the_hand_off_warms_qwen_up_for_omnitexture_once_it_is_ready(tmp_path: Path,
-                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 3D job done hands the card to Qwen-Image (jobs.NEXT_STAGE); once it is ready the job runner asks it to warm
-    up for Omni-Texture (adapter.warm_up), so that the job's first view does not pay the first use."""
-    from spellcast import jobs as jobs_module
-    from test_core import wait_state
-    from test_retopo_hub import props_with_methods, retopo_adapters, wait_jobs
-
-    monkeypatch.setattr(jobs_module, "HANDOFF_SECONDS", 0.2)
-    store = ProjectStore(tmp_path / "projects")
-    ids = props_with_methods(store, {"A": "lato2"})
-    asked: list[tuple[str, str]] = []
-
-    class Warming(FakeAdapter):
-        async def warm_up(self, client: Any, base_url: str, stage: str) -> None:
-            asked.append((stage, base_url))
-
-    async def main() -> None:
-        qwen = Warming(paths.QWEN, "omnitexture", True, tmp_path)
-        adapters = retopo_adapters(tmp_path, **{paths.QWEN: qwen})
-        async with manager(tmp_path, adapters) as pm:
-            queue = JobQueue(pm, store, pm.settings, adapters, pm.client)
-            queue.start()
-            (job,) = await wait_jobs(queue, [(await queue.submit("mesh", "Demo", [ids["A"]]))["id"]])
-            assert job["status"] == "done"
-            await wait_state(pm, paths.QWEN, {"ready"}, timeout=15)
-            for _ in range(100):
-                if asked:
-                    break
-                await asyncio.sleep(0.05)
-            assert asked == [("omnitexture", pm.get(paths.QWEN).base_url)]
-            await queue.close()
-
-    asyncio.run(main())
-
-
-def test_arriving_at_omnitexture_while_the_hand_off_loads_qwen_joins_that_load(api: Any, paint: FakePaint,
-                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 3D job done starts Qwen-Image for Omni-Texture (jobs.NEXT_STAGE) while the artist is still in 3D. Whatever
-    the page asks for as the artist arrives at Omni-Texture while it loads - the stage's early start (.../warm), a
-    start (.../start), the first Omni-Texture job (which also drops the hand-off) - joins that one load: Qwen-Image
-    is launched once and its "Starting… (N s)" keeps counting from the hand-off's start."""
-    from spellcast import jobs as jobs_module
+def test_arriving_at_omnitexture_through_the_call_to_action_loads_qwen_once(api: Any, paint: FakePaint) -> None:
+    """A 3D job done leaves Pixal3D on the card and starts nothing. The artist goes on to Omni-Texture through the
+    call to action: the page's early start for the stage, which may displace an idle tool, starts Qwen-Image and
+    takes the card from Pixal3D. Whatever the page asks while it loads - the early start again, a start
+    (.../start), the first Omni-Texture job - joins that one load: Qwen-Image is launched once and its
+    "Starting… (N s)" keeps counting from the arrival's start."""
     from test_retopo_hub import starts
 
-    monkeypatch.setattr(jobs_module, "HANDOFF_SECONDS", 0.2)
     app, client, _ = api
     procman = app.state.hub.procman
     procman.get("pixal3d").adapter.gpu_at_start = False      # as Pixal3D's own: it takes the card at its first job
@@ -4059,13 +3991,17 @@ def test_arriving_at_omnitexture_while_the_hand_off_loads_qwen_joins_that_load(a
     barrel = _meshed(client, app, "Barrel")
     chest = client.post("/api/projects/Demo/props", json={"name": "Chest"}).json()["id"]
     assert _job(client, {"stage": "mesh", "project": "Demo", "prop_ids": [chest]})["status"] == "done"
+    tools = client.get("/api/status").json()["tools"]
+    assert tools[paths.QWEN]["state"] == "stopped" and tools["pixal3d"]["holds_gpu"]
 
+    wish = {"stage": "omnitexture", "displace": True}
+    assert client.post(f"/api/tools/{paths.QWEN}/warm", json=wish).json()["warmed"] is True
     loading = _poll(client, "/api/status", lambda s: s["tools"][paths.QWEN]["port"] is not None, {True})["tools"]
     assert loading[paths.QWEN]["state"] == "starting" and loading["pixal3d"]["state"] == "stopped"
     assert loading[paths.QWEN]["starting_seconds"] >= 0 and loading["pixal3d"]["starting_seconds"] is None
     pid, started, start = qwen.proc.pid, qwen.started_at, qwen.start_task
-    warm = client.post(f"/api/tools/{paths.QWEN}/warm").json()
-    assert warm["warmed"] is False and warm["state"] == "starting"
+    again = client.post(f"/api/tools/{paths.QWEN}/warm", json=wish).json()
+    assert again["warmed"] is False and again["state"] == "starting"
     assert client.post(f"/api/tools/{paths.QWEN}/start").json()["state"] == "starting"
     seen: list[int] = []
     paint.during = lambda ctx: seen.append(qwen.proc.pid)

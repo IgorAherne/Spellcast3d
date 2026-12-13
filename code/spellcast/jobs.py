@@ -27,7 +27,9 @@ also needs Instant Meshes, which unwraps its clean meshes' UVs: it waits for tha
 
 Before a job runs, its tool takes the graphics card (procman.claim_gpu): the GPU tool that holds it is stopped
 then, not when the job's tool starts, so a tool that touches the card only when a job begins (Pixal3D) may already
-have started beside it, early.
+have started beside it, early. A job that ends starts and stops no other tool: its own stays as it is, for what the
+artist does next in the stage, and the tool of whatever stage they go on to starts as they arrive there (the page asks
+for it: POST /api/tools/{tool}/warm).
 
 When the tool stops in the middle of a job, it is started afresh and the job goes on. After a fault - it crashed, or
 stopped answering (procman's watch), or its GPU context broke - the prop it was working on is tried once more (the
@@ -167,16 +169,6 @@ CANCELLING_BATCH = "Stopping… (a model that is being saved is finished first)"
 QUEUED, STARTING_TOOL, RUNNING, DONE, ERROR, CANCELLED = (
     "queued", "starting_tool", "running", "done", "error", "cancelled")
 ACTIVE = (QUEUED, STARTING_TOOL, RUNNING)
-# Once a stage's job is done, the tool of the next stage is started early (procman.start_early), so that its loading
-# is over by the time the artist arrives there, in the page's order: the images stage's job starts Pixal3D (beside
-# the image generator; it takes the card only at its first job), the 3D stage's hands the card to Qwen for
-# Omni-Texture (its load is the longest), the retopo stage's to Instant Meshes (CPU, usually running already for the
-# unwrap). After HANDOFF_SECONDS, so that one more prop sent to the same stage at once does not pay for a tool
-# swap, and never while any job waits or runs. An Omni-Texture job hands the card to no one: the artist goes
-# on there - masks a place and has it painted again, or Omni-Textures again - so Qwen-Image stays as its last
-# picture left it, and the retopology tool loads as the artist arrives at Retopo (the page's warm wish).
-NEXT_STAGE = {"images": "mesh", "mesh": "omnitexture", "retopo": "projection"}
-HANDOFF_SECONDS = 20.0
 UNWRAPPING = "Unwrapping the UVs (xatlas, on the CPU)…"
 UNWRAP_FRACTION = 0.9       # a prop's bar while its UVs are unwrapped behind the next prop (the adapters' own share)
 # The states of a prop that has ended (adapters.base.PROP_STATES).
@@ -339,7 +331,6 @@ class JobQueue:
         self._jobs: dict[str, Job] = {}          # insertion order == creation order
         self._wake = asyncio.Event()             # a job was submitted
         self._worker: asyncio.Task[None] | None = None
-        self._handoff: asyncio.Task[None] | None = None      # the next stage's tool, started after a grace
 
     def start(self) -> None:
         self._worker = asyncio.create_task(self._work(), name="job-worker")
@@ -351,7 +342,6 @@ class JobQueue:
         if self._worker:
             self._worker.cancel()
             await asyncio.gather(self._worker, return_exceptions=True)
-        self._drop_handoff()
 
     # ---- API --------------------------------------------------------------------------------
     async def submit(self, stage: Any, project: Any, prop_ids: Any, params: Any = None,
@@ -411,52 +401,11 @@ class JobQueue:
         job = Job(id="j_" + secrets.token_hex(4), stage=stage, tool=tool_id, project=project, prop_ids=prop_ids,
                   params=dict(params or {}))
         self._jobs[job.id] = job
-        self._drop_handoff()        # the job's own tool takes the card: no early start of another meanwhile
-        self.procman.drop_early_starts()
+        self.procman.drop_early_starts()        # the job's own tool takes the card: no early start of another
         self._wake.set()
         self._prune()
         log.info("Job %s queued: %s with %s for %d prop(s) in %s", job.id, stage, tool_id, len(prop_ids), project)
         return job.to_dict()
-
-    # ---- the next stage's tool, started early -------------------------------------------------------------
-    def _drop_handoff(self) -> None:
-        if self._handoff is not None and not self._handoff.done():
-            self._handoff.cancel()
-        self._handoff = None
-
-    def _hand_off(self, job: Job) -> None:
-        """A job that was done: after HANDOFF_SECONDS, the tool of the next stage (NEXT_STAGE) starts early."""
-        stage = NEXT_STAGE.get(job.stage) if job.status == DONE else None
-        tools = self._stage_tools.get(stage) if stage else None
-        if not tools:
-            return
-        self._drop_handoff()
-        self._handoff = asyncio.create_task(self._hand_off_later(job, stage, tools), name="stage-handoff")
-
-    async def _hand_off_later(self, job: Job, stage: str, tools: tuple[str, ...]) -> None:
-        await asyncio.sleep(HANDOFF_SECONDS)
-        if any(j.status in ACTIVE for j in self._jobs.values()):
-            return
-        tool_id = tools[0]
-        try:
-            started = self.procman.start_early(tool_id, wish={"stage": stage}, displace=True)
-        except ToolError as e:
-            log.info("%s was not started early for the %s stage: %s", self._name(tool_id), stage, e)
-            return
-        if not started:
-            return
-        log.info("Job %s done: %s started early for the %s stage", job.id, self._name(tool_id), stage)
-        # Once it is ready, a tool that can warms up for the stage (its first use paid while the artist is still
-        # elsewhere). A job that comes first cancels this (_drop_handoff): its own first prop pays it then.
-        warm = getattr(self.adapters[tool_id], "warm_up", None)
-        if warm is None:
-            return
-        try:
-            tp = await self.procman.ensure_running(tool_id, {"stage": stage})
-        except ToolError:
-            return
-        if not any(j.status in ACTIVE for j in self._jobs.values()):
-            await warm(self.client, tp.base_url, stage)
 
     def _tool_for(self, stage: str, tools: tuple[str, ...], tool: str | None, props: dict[str, dict[str, Any]],
                   settings: dict[str, dict[str, Any]]) -> str:
@@ -648,7 +597,6 @@ class JobQueue:
         else:
             self._finish(job, DONE, "Done.")
         log.info("Job %s finished: %s", job.id, job.status)
-        self._hand_off(job)
 
     async def _run_props(self, job: Job, adapter: ToolAdapter, tp: ToolProcess) -> None:
         """The job's props one after another (ToolAdapter.run_stage). A prop that lets go of the tool (its UVs

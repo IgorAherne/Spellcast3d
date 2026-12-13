@@ -1778,9 +1778,10 @@ def test_a_job_has_a_tool_that_runs_for_something_else_started_anew_for_its_wish
     asyncio.run(main())
 
 
-def test_a_hand_off_start_may_stop_the_idle_tool_on_the_card(tmp_path: Path) -> None:
-    """procman.start_early(displace=True), the job runner's hand-off between stages: the GPU tool that holds the card
-    without a job on it is stopped for the next stage's tool; never beside a busy one; warm() never displaces."""
+def test_an_early_start_that_displaces_stops_the_idle_tool_on_the_card(tmp_path: Path) -> None:
+    """procman.start_early(displace=True), as the page's arrival through the call to action asks it (procman.warm):
+    the GPU tool that holds the card without a job on it is stopped for the arriving stage's tool; never beside a
+    busy one; without `displace` nothing is displaced."""
     async def main() -> None:
         adapters = fake_adapters(tmp_path, pixal3d=FakeAdapter("pixal3d", "mesh", True, tmp_path, gpu_at_start=False))
         async with manager(tmp_path, adapters) as pm:

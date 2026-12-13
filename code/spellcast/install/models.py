@@ -12,9 +12,9 @@
     models/lato2                                    LATO.2's AI models (4.8 GB with DINOv2)
     models/triflow                                  TriFlow's AI models (1.3 GB); code/triflow/checkpoints links to them
 
-Qwen-Image 2.1's and the retopology tools' models are fetched by the installer itself (pinned revisions, SHA-256
-checked, resumed after an interruption). Copies already on this PC are hard-linked instead of downloaded: from the
-artist's HuggingFace caches, from folders given with install.py --models-from (or SPELLCAST_MODELS_FROM), and for
+Qwen-Image 2.1's, the retopology tools' and MoGe-2's models are fetched by the installer itself (pinned revisions,
+SHA-256 checked, resumed after an interruption). Copies already on this PC are hard-linked instead of downloaded: from
+the artist's HuggingFace caches, from folders given with install.py --models-from (or SPELLCAST_MODELS_FROM), and for
 TriFlow from code/triflow/checkpoints. A hard link needs the same drive and takes no disk space; GBs are never
 copied. A file that got into those folders some other way (copied in by hand) is checked once against its pin too
 (SHA-256; DINOv2's code: tree_digest) before it is used; what was checked is remembered in
@@ -82,6 +82,20 @@ PIXAL3D_MULTI_VIEW_FILES: dict[str, int] = {
 PIXAL3D_COPIES_MODULE = "pixal3d.staged.weights"
 PIXAL3D_COPY_SUFFIX = ".model-dtypes.safetensors"     # the fork's weights.COPY_SUFFIX (the int8 copies end so too)
 PIXAL3D_COPIES_BYTES = 11_142_000_000 + 3_264_892_744
+# MoGe-2 ViT-L (Microsoft; its weights under CC BY-NC-SA 4.0, its code MIT), which Pixal3D estimates the camera of a
+# single picture with: huggingface.co/microsoft/moge-2-vitl at this commit, its one file the installer fetches itself
+# (fetch_moge) before Pixal3D's install.py runs, into the HuggingFace cache under models/pixal3d/hub as huggingface_hub
+# lays out a download of that commit (install.py then finds it there and leaves it). The SHA-256 is HuggingFace's LFS
+# id at that commit.
+MOGE_HF_REPO = "microsoft/moge-2-vitl"
+MOGE_HF_REVISION = "5d29d9b5bfe84bf9bb6426e0222894818865d5a8"
+MOGE_FILE = "model.pt"
+MOGE_PIN: tuple[int, str] = (1_305_030_700, "3eefd4abb2102f38f12b2d1992e5ff15e4923e5431c67dd494afe157e0111cd5")
+# Where an older install has it: the repository it was downloaded from before it moved to Microsoft's account, which
+# holds no weights any more. The same file byte for byte (the same SHA-256), so a copy there is used where it lies
+# and never downloaded again; this commit is the last one that held it, for a copy in the artist's own cache.
+MOGE_OLD_HF_REPO = "Ruicheng/moge-2-vitl"
+MOGE_OLD_HF_REVISION = "39c4d5e957afe587e04eec59dc2bcc3be5ecd968"
 _FILE_SUPPORTS_REPARSE_POINTS = 0x80
 
 # ---- the retopology tools' AI models: pinned, with their sizes and SHA-256 -----------------------------------
@@ -423,9 +437,10 @@ FLUX3_PINS: Manifest = {**{name: pin for name, pin in FLUX3_DENOISERS.values()},
 
 # The models that are a download of their own (spellcast/model_downloads.py, launchers/qwen_download.py --model): on
 # the artist's request the full Qwen-Image 2.1 (into models/qwen-image) and FLUX.3 Image Klein (into
-# models/flux3-klein), and with the installation, after the installer, Hi3D's AI models (into models/hi3d: 3D-Refine
-# and the 3D stage's second Shape); at the artist's first pick of 3D-Refine's second refiner Direct3D-V3's, and of its
-# Bold way the stage Bold starts from (into models/direct3d). The Turbo and Pixal3D's own models are the installer's.
+# models/flux3-klein), and with the installation, after the installer, Hi3D's AI models (into models/hi3d: a refiner of
+# 3D-Refine and the 3D stage's second Shape); at the artist's first pick of or refinement with 3D-Refine's default
+# refiner Direct3D-V3's, and at the first pick of its Bold way the stage Bold starts from (into models/direct3d). The
+# Turbo and Pixal3D's own models are the installer's.
 OPTIONAL_MODELS: tuple[str, ...] = ("full", "flux3", "hi3d", "direct3d", "direct3d_bold")
 
 
@@ -556,13 +571,14 @@ def hi3d_code() -> Path:
     return Path(override) if override else paths.HI3D_DIR
 
 
-# Direct3D-V3 (DreamTech, MIT): 3D-Refine's second refiner (projects.REFINERS). A download of its own, asked for when
-# the artist first picks it ("direct3d": its 1024 and 1536 stages, the picture encoder, the shape encoder where Hi3D's
-# download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
-# models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT; their README beside them) and
-# DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside it). Each file: (bytes,
-# SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty. The
-# copies are the assets of the Direct3D-V3 fork's "weights" release, whose text says where each file comes from.
+# Direct3D-V3 (DreamTech, MIT): 3D-Refine's default refiner (projects.DEFAULT_REFINER). A download of its own, asked
+# for when the artist first picks it or refines with it ("direct3d": its 1024 and 1536 stages, the picture encoder,
+# the shape encoder where Hi3D's download has not brought it) and when Bold is first picked ("direct3d_bold": the 512
+# stage Bold starts from), into models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT;
+# their README beside them) and DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside
+# it). Each file: (bytes, SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release
+# while one is empty. The copies are the assets of the Direct3D-V3 fork's "weights" release, whose text says where
+# each file comes from.
 _D3D = paths.DIRECT3D_STAGES
 _D3D_COPIES = "https://github.com/IgorAherne/Direct3D-V3/releases/download/weights/"
 DIRECT3D_FILES: dict[str, tuple[int, str, str]] = {
@@ -1256,6 +1272,59 @@ def hf_cache_sources(repo_id: str, revision: str) -> list[Path]:
             if snapshot is not None and not any(_same_path(snapshot, f) for f in found):
                 found.append(snapshot)
     return found
+
+
+def moge_manifest() -> Manifest:
+    """MoGe-2's pinned file, relative to a HuggingFace cache (models/pixal3d/hub): {its place there: (bytes, sha256)}."""
+    folder = hf_repo_folder(Path(), MOGE_HF_REPO).name
+    return {f"{folder}/snapshots/{MOGE_HF_REVISION}/{MOGE_FILE}": MOGE_PIN}
+
+
+def moge_checkpoint(hub: Path) -> Path | None:
+    """MoGe-2's model.pt in the HuggingFace cache `hub` at the pinned size (a few stat calls, no hashing): Microsoft's
+    at the pinned commit, else an older install's from MOGE_OLD_HF_REPO - refs/main's snapshot, then any snapshot that
+    holds it (a later run of huggingface_hub may have moved refs/main to that repo's commit without weights)."""
+    size = MOGE_PIN[0]
+    pinned = file_in(hub, next(iter(moge_manifest())))
+    old = hf_repo_folder(hub, MOGE_OLD_HF_REPO)
+    try:
+        commit = (old / "refs" / "main").read_text(encoding="utf-8").strip()
+    except OSError:
+        commit = ""
+    others = sorted((old / "snapshots").glob(f"*/{MOGE_FILE}"), reverse=True) if old.is_dir() else []
+    for path in (pinned, *([old / "snapshots" / commit / MOGE_FILE] if commit else []), *others):
+        try:
+            if os.stat(path).st_size == size:
+                return path
+        except OSError:
+            pass
+    return None
+
+
+def fetch_moge(hub: Path, log: Log) -> str:
+    """MoGe-2's model.pt into the HuggingFace cache `hub`, unless moge_checkpoint finds it there: hard-linked from a
+    copy in the artist's own HuggingFace caches (Microsoft's or the older repository's, checked against the SHA-256),
+    else downloaded from Microsoft's repository at the pinned commit (resumed, SHA-256 checked). refs/main then names
+    that commit, as huggingface_hub writes it. -> "there", "linked" or "downloaded". Raises OSError as download_file."""
+    if moge_checkpoint(hub) is not None:
+        return "there"
+    manifest = moge_manifest()
+    rel = next(iter(manifest))
+    how = ""
+    for source in (*hf_cache_sources(MOGE_HF_REPO, MOGE_HF_REVISION),
+                   *hf_cache_sources(MOGE_OLD_HF_REPO, MOGE_OLD_HF_REVISION)):
+        if link_from_local_dir(source, hub, [rel], manifest, log, names={rel: MOGE_FILE}):
+            how = "linked"
+            break
+    if not how:
+        size, sha = MOGE_PIN
+        log(f"Downloading MoGe-2 ({MOGE_HF_REPO}, {size / 1e9:.2f} GB) ...")
+        download_file(hf_url(MOGE_HF_REPO, MOGE_HF_REVISION, MOGE_FILE), file_in(hub, rel), size, sha, log)
+        how = "downloaded"
+    refs = hf_repo_folder(hub, MOGE_HF_REPO) / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "main").write_text(MOGE_HF_REVISION, encoding="utf-8")
+    return how
 
 
 def torch_hub_dirs() -> list[Path]:

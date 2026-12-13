@@ -11,7 +11,7 @@ Klein's three files (its denoiser of that size, its text encoder and its VAE) in
 bigger size already in the folder stands in for the configured one (install/models.py size_on_disk): only what is
 missing besides is fetched. "hi3d", Hi3D's AI models (3D-Refine and the 3D stage's second Shape: install/models.py
 HI3D_FILES, 11.4 GB in four folders) into models/hi3d, which the hub asks for once the installer is through.
-"direct3d", Direct3D-V3's AI models (3D-Refine's second refiner: install/models.py direct3d_manifest, with TRELLIS.2's
+"direct3d", Direct3D-V3's AI models (3D-Refine's default refiner: install/models.py direct3d_manifest, with TRELLIS.2's
 shape encoder in models/hi3d where Hi3D's download has not brought it) and "direct3d_bold", the stage its Bold way
 starts from, into models/direct3d at the artist's first pick. --quality is Qwen-Image's, unused by the last three.
 A file put into the folder by hand is checked once against its pin before anything is fetched (a wrong one is removed

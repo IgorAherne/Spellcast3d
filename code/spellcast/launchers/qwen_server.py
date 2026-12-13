@@ -56,10 +56,6 @@ the alternative, cannot stop a picture it has started). Routes for the hub (adap
                                view's at 3/4 of its sides: lighting_off); health says "albedo"
                                when the add-on is there and the engine build runs it; errors as for generate, never
                                "cancelled": the pass runs to its end (seconds) and reports no progress
-    POST /spellcast/warm_up    {albedo} -> {"queued"}: once per process, before any request, a small picture and its
-                               albedo on the GPU thread, so an Omni-Texture job's first view does not pay the first use
-                               (the hub asks when it started this process early for Omni-Texture); a request that
-                               comes meanwhile waits for it
     POST /spellcast/cancel     {} stop the running picture within one step (kind "cancelled")
     POST /spellcast/shutdown   {} graceful stop, as CTRL_BREAK
 Paths (out_dir, ref_images, picture, out) must lie inside --projects-root when it is given.
@@ -1999,11 +1995,11 @@ class QwenEngine:
     warm_seconds: float | None = None
 
     def warm_omnitexture(self, albedo: bool = True) -> float | None:
-        """Pay the first use of an Omni-Texture view now, while nobody waits (the hub asks when it started this process
-        early for Omni-Texture): a WARM_SIDE picture drawn from two example pictures, a start picture and a mask as a
-        view's, then an albedo (the add-on's files read, its weights staged), so the first view of the job runs as
-        fast as the others. What it leaves in the engine's caches is keyed by its own pictures and words, which no
-        request has; the albedo's decode remembers the tiles of the last size only, and a view's is another.
+        """Pay the first use of an Omni-Texture view before the first view asks for one (the process was started for
+        Omni-Texture: build_app's `warm`): a WARM_SIDE picture drawn from two example pictures, a start picture and a
+        mask as a view's, then an albedo (the add-on's files read, its weights staged), so the first view of the job
+        runs as fast as the others. What it leaves in the engine's caches is keyed by its own pictures and words,
+        which no request has; the albedo's decode remembers the tiles of the last size only, and a view's is another.
         -> its seconds, or None when a request came first (it paid that) or FLUX.3 is the model loaded."""
         from PIL import Image
 
@@ -3149,11 +3145,12 @@ def request_words(req: GenerateRequest, seed: int, capability: tuple[int, int]) 
 
 def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Path | None,
               info: dict[str, Any], cuda_works: Callable[[], bool] | None = None,
-              exit_later: Callable[[], None] | None = None) -> FastAPI:
+              exit_later: Callable[[], None] | None = None, warm: bool = False) -> FastAPI:
     """The /spellcast/* routes around `engine` (a QwenEngine, or anything with .ready, .loading, .has_vision, .lib,
     .generate(req, seed, references) and .cancel()). cuda_works(): whether CUDA still works after a failure (default:
     yes). exit_later(): what ends this process a moment after an answer that says CUDA broke (default: os._exit(3) a
-    second later)."""
+    second later). warm: the process was started for Omni-Texture (--first-stage), so the first use of a view is paid
+    now on the GPU thread, behind the model's load (warm_up)."""
     app = FastAPI(title="Qwen-Image 2.1 for Spellcast3D", docs_url=None, redoc_url=None, openapi_url=None)
     working = threading.Lock()      # one request at a time: a second one is refused, never queued behind the first
     state = {"broken": False}       # CUDA broke: no more pictures; the process exits
@@ -3378,44 +3375,6 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
         print(f"[spellcast] The albedo of {Path(req.picture).name} in {seconds:.1f} s.", flush=True)
         return JSONResponse({"image": str(Path(req.out)), "seconds": round(seconds, 1)})
 
-    @app.post("/spellcast/warm_up")
-    def warm_up(body: dict[str, Any] = Body(...)) -> JSONResponse:
-        """The first use of an Omni-Texture view paid now (QwenEngine.warm_omnitexture), on the GPU thread: a request
-        that comes meanwhile waits for it there (never "busy"); one under way already makes it needless.
-        -> {"queued"}."""
-        warm = getattr(engine, "warm_omnitexture", None)
-        if warm is None or state["broken"] or not engine.ready or working.locked():
-            return JSONResponse({"queued": False})
-        albedo = body.get("albedo") is not False
-
-        def work() -> None:
-            try:
-                seconds = warm(albedo)
-            except Cancelled:       # the cancel of a request waiting behind it (which stops that one too)
-                print("[spellcast] The warm-up stopped: the pictures waiting behind it were cancelled.", flush=True)
-                return
-            except Exception:
-                traceback.print_exc()
-                # As failed() does for a request (on the GPU thread already: cuda_works directly)
-                if not (engine.ready and cuda_works()):
-                    state["broken"] = True
-                    engine.ready = False
-                    print("[spellcast] The graphics card does not answer Qwen-Image any more after the warm-up's "
-                          "error: it stops now, and the hub starts it again for the next pictures.", flush=True)
-                    exit_later()
-                    return
-                print("[spellcast] The warm-up failed (above); the first view pays its first use instead.",
-                      flush=True)
-                return
-            finally:
-                progress.stop()
-            if seconds is not None:
-                print(f"[spellcast] Warmed up for Omni-Texture in {seconds:.1f} s (a {WARM_SIDE}x{WARM_SIDE} picture "
-                      "and its albedo): the first view starts as fast as the others.", flush=True)
-
-        gpu.submit(work)
-        return JSONResponse({"queued": True})
-
     def failed(failure: JSONResponse, again: str) -> JSONResponse:
         """A request's failure answer. A CUDA error can leave the GPU context unusable, and a model switch that could
         load neither model leaves none (use_model: ready false): then not ready any more (health, and any request
@@ -3430,6 +3389,38 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
         exit_later()
         return error_response(500, BROKEN + " " + again, "restart")
 
+    def warm_up() -> None:
+        """The first use of an Omni-Texture view paid on the GPU thread (QwenEngine.warm_omnitexture), once the load
+        queued there before it is over: a request that comes meanwhile waits behind it (never "busy"), and one
+        served before it makes it needless."""
+        warm_omnitexture = getattr(engine, "warm_omnitexture", None)
+        if warm_omnitexture is None or state["broken"] or not engine.ready:
+            return
+        try:
+            seconds = warm_omnitexture()
+        except Cancelled:       # the cancel of a request waiting behind it (which stops that one too)
+            print("[spellcast] The warm-up stopped: the pictures waiting behind it were cancelled.", flush=True)
+            return
+        except Exception:
+            traceback.print_exc()
+            # As failed() does for a request (on the GPU thread already: cuda_works directly)
+            if not (engine.ready and cuda_works()):
+                state["broken"] = True
+                engine.ready = False
+                print("[spellcast] The graphics card does not answer Qwen-Image any more after the warm-up's "
+                      "error: it stops now, and the hub starts it again for the next pictures.", flush=True)
+                exit_later()
+                return
+            print("[spellcast] The warm-up failed (above); the first view pays its first use instead.", flush=True)
+            return
+        finally:
+            progress.stop()
+        if seconds is not None:
+            print(f"[spellcast] Warmed up for Omni-Texture in {seconds:.1f} s (a {WARM_SIDE}x{WARM_SIDE} picture "
+                  "and its albedo): the first view starts as fast as the others.", flush=True)
+
+    if warm:
+        gpu.submit(warm_up)
     return app
 
 
@@ -3454,6 +3445,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--first-model", choices=MODELS, default=None,
                    help="the model loaded first, when its files are there and this engine draws it: the one the artist "
                         "has picked, so no other is loaded before it (default: the Turbo)")
+    p.add_argument("--first-stage", choices=("images", "omnitexture"), default="images",
+                   help="the stage the hub started it for: for omnitexture the first use of a view is paid once the "
+                        "model is loaded (QwenEngine.warm_omnitexture), so the job's first view runs as fast as the "
+                        "others")
     p.add_argument("--text-encoder", default=manifest.DEFAULT_TEXT_ENCODER,
                    help=f"the text encoder's size: {', '.join(manifest.QWEN_TEXT_ENCODERS)} (a bigger one in --models "
                         "is read in its place when this one is not there)")
@@ -3726,7 +3721,8 @@ def main() -> int:
     info = {"gpu": device["name"], "vram_mb": device["total_mb"], "placement": placement["name"], "quality": quality,
             "sheet_side": sheet_side(placement["picture_mb"]),
             "sdcpp": sdcpp.PINNED_TAG if sdcpp.is_pinned(lib) else sdcpp.commit(lib)}
-    app = build_app(engine, gpu, progress, projects_root, info, cuda_works=cuda.works)
+    app = build_app(engine, gpu, progress, projects_root, info, cuda_works=cuda.works,
+                    warm=args.first_stage == "omnitexture")
     code = 0
     try:
         uvicorn.run(LoopbackGuard(app) if is_loopback(args.host) else app, host=args.host, port=args.port,

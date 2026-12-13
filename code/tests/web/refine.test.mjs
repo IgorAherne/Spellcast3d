@@ -211,7 +211,8 @@ async function mount(props, hi3d = { available: true, code: true }, examples = [
     tools: { pixal3d: { state: 'stopped', message: '', installed: true, supported: true, uses_gpu: true } },
     stage_tools: { mesh: ['pixal3d'] }, install: { running: false, components: {} }, hi3d,
   };
-  store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  // (Hi3D refines in most tests here; a new project's own refiner, Direct3D-V3, has tests of its own below)
+  store.project = { id: 'Props', name: 'Props', props, ui: {}, refine: { refiner: 'hi3d' } };
   store.bust = {};
   store.openStamp = ++opened;          // a model of its own for each test
   hub.calls = [];
@@ -662,7 +663,7 @@ test('a model made from the front view alone is refined as it is, also once the 
   assert.equal(cannotRefine(store.project.props[0]), '');
 });
 
-test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each asked once with their download, sent with every job, named in the panel', async () => {
+test('the project’s refiner: from Hi3D, Direct3D-V3 and its Bold way each asked once with their download, sent with every job, named in the panel', async () => {
   const v = await mount([prop(1, { chosen: true })]);
   store.project.refine = { refiner: 'hi3d', way: 'faithful' };
   store.status.direct3d = { available: false, code: true, downloading: false, done_bytes: 0, total_bytes: 4_488_479_880 };
@@ -672,7 +673,7 @@ test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each 
   const choice = (label, value) => seg(label).byClass('seg-btn').find((b) => b.textContent === value);
   const [general] = v.host.byClass('ot-general');
   assert.match(general.textContent, /^Global Refine SettingsUsed the next time models are refined\./);
-  assert.equal(choice('Refiner', 'Hi3D').classList.contains('on'), true, 'a project starts with Hi3D');
+  assert.equal(choice('Refiner', 'Hi3D').classList.contains('on'), true, 'the project picked Hi3D');
   assert.equal(seg('Way').parentNode.parentNode.hidden, true, 'no way while Hi3D refines');
   // Direct3D-V3 picked: the question with its size; agreed, its download starts and the project keeps the pick
   choice('Refiner', 'Direct3D-V3').click();
@@ -686,7 +687,7 @@ test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each 
   assert.equal(seg('Way').parentNode.parentNode.hidden, false);
   assert.equal(choice('Way', 'Faithful').classList.contains('on'), true, 'Faithful at first');
   assert.match(v.host.textContent, /Direct3D-V3 refines the shape by these pictures:/);
-  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).map((chip) => chip.textContent).join(), 'Powered by Direct3D-V3');
+  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).length, 0, 'no credit chip for Direct3D-V3');
   // its download on the way: a refinement waits
   v.go.click();
   await settle();
@@ -722,6 +723,55 @@ test('the project’s refiner: Hi3D at first; Direct3D-V3 and its Bold way each 
   await v.update();
   assert.equal(seg('Way').parentNode.parentNode.hidden, true);
   assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).map((chip) => chip.textContent).join(), 'Powered by Hi3D 1.0');
+});
+
+test('a new project refines with Direct3D-V3: without its AI models the panel offers their download, and the first refinement asks for it as picking Direct3D-V3 does, starting no job', async () => {
+  const { DEFAULT_REFINER } = await load('stages/rules.js');
+  assert.equal(DEFAULT_REFINER, 'direct3d');
+  const v = await mount([prop(1, { chosen: true })]);
+  store.project.refine = { refiner: 'direct3d', way: 'faithful', unseen: 'keep' };       // as the hub fills a new one
+  store.status.direct3d = { available: false, code: true, downloading: false, done_bytes: 0, total_bytes: 4_488_479_880 };
+  await v.update();
+  const seg = (label) => v.host.all((e) => e.getAttribute?.('aria-label') === label)[0];
+  const choice = (label, value) => seg(label).byClass('seg-btn').find((b) => b.textContent === value);
+  assert.equal(choice('Refiner', 'Direct3D-V3').classList.contains('on'), true);
+  assert.equal(choice('Way', 'Faithful').classList.contains('on'), true);
+  assert.equal(v.host.byClass('hi3d').filter((chip) => !chip.hidden).length, 0, 'no credit chip for Direct3D-V3');
+  const [note] = v.host.byClass('sv-mv-note');
+  assert.equal(note.hidden, false);
+  assert.match(note.textContent, /Direct3D-V3’s AI models need a one-time 4\.5 GB download\..*Download \(4\.5 GB\)/);
+  // either button that refines: the question with its size; cancelled, nothing is asked of the hub
+  for (const start of [() => v.go.click(), () => v.side('Refine this model').click()]) {
+    hub.calls = [];
+    start();
+    await settle();
+    assert.match(dialog().textContent, /Refine with Direct3D-V3\?.*one-time 4\.5 GB download/);
+    press('Cancel');
+    await settle();
+    assert.deepEqual(changes(), []);
+  }
+  // agreed: its download starts, the project keeps Direct3D-V3, and no job is started until it is through
+  v.go.click();
+  await settle();
+  press('Download 4.5 GB');
+  await settle();
+  assert.deepEqual(changes(), ['POST /api/direct3d/download']);
+  store.status.direct3d = { ...store.status.direct3d, downloading: true, done_bytes: 1_122_119_970 };
+  await v.update();
+  assert.match(note.textContent, /Downloading Direct3D-V3’s AI models \(4\.5 GB\)… 25%/);
+  v.go.click();
+  await settle();
+  assert.match(dialog().textContent, /Direct3D-V3 is still downloading/);
+  press('OK');
+  await settle();
+  assert.deepEqual(changes(), ['POST /api/direct3d/download'], 'no job while it downloads');
+  // through: the refinement is Direct3D-V3's
+  store.status.direct3d = { available: true, code: true };
+  await v.update();
+  assert.equal(note.hidden, true);
+  v.go.click();
+  await settle();
+  assert.deepEqual(hub.bodies.at(-1).params, { refine: true, refiner: 'direct3d', refine_way: 'faithful', refine_unseen: 'keep' });
 });
 
 test('the unseen side: the project’s Keep or Redraw under either refiner and way, saved at a click with nothing asked, sent with every job, and the words that hang on it', async () => {
