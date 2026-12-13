@@ -13,6 +13,7 @@ the high poly: spellbake.bake(..., detail=...), highpoly.load_detail, rays.paint
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -184,12 +185,17 @@ def test_worker_processes_bake_the_same_files_with_a_detail(tmp_path: Path, monk
 
 def test_the_crew_is_as_large_as_ram_allows_for_the_scenes_a_worker_builds(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each worker builds the ray scenes for itself: a 4 M-triangle detail with its 300,000-triangle painted model
-    costs it about three times what the painted model alone does, and the crew shrinks to fit the free RAM."""
+    costs it about three times what the painted model alone does, and the crew shrinks to fit the free RAM less what
+    the bake comes to hold besides: the maps in shared memory (720 MB at 4096 px), not yet in use when the crew is
+    sized, and the three maps' fills, side by side in three workers (1280 MB each)."""
     settings = BakeSettings(texture_size=4096, quality=2)
     alone, detailed = bakemod.worker_ram_mb(300_000), bakemod.worker_ram_mb(4_300_000)
     assert 280 <= alone <= 320 and 2.5 * alone <= detailed <= 3.2 * alone
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: 10_000)
-    assert bakemod._crew_size(settings, 32, 300_000) == 16
-    assert bakemod._crew_size(settings, 32, 4_300_000) == (10_000 - bakemod.CREW_LEAVES_MB) // detailed < 16
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + 2 * detailed - 1)
-    assert bakemod._crew_size(settings, 32, 4_300_000) == 0                 # one worker is no crew
+    held = bakemod.held_mb(SimpleNamespace(resolution=4096, layout=bakemod._Layout(emissive=False, height=False)))
+    assert held == 720 + 3 * 1280
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: 16_000)
+    assert bakemod._crew_size(settings, 32, 300_000, held) == 16
+    assert bakemod._crew_size(settings, 32, 4_300_000, held) == (16_000 - bakemod.CREW_LEAVES_MB - held) // detailed
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + held + 2 * detailed)
+    assert bakemod._crew_size(settings, 32, 4_300_000, held) == 2
+    assert bakemod._crew_size(settings, 32, 4_300_000, held + 1) == 0       # one worker is no crew

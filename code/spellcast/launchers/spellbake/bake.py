@@ -95,11 +95,12 @@ CREW_FROM_SIDE = 2048
 # gained 3 %), fewer where RAM is short - a worker holds WORKER_RAM_MB of its own and SCENE_BYTES_PER_FACE for
 # every triangle of the ray scenes it builds (worker_ram_mb: 300 MB with a 300,000-triangle high poly, 870 MB
 # with a 4 M-triangle detail surface and its 300,000-triangle painted model; a 4 M scene measured 580 MB once
-# built, 690 MB while it was), and CREW_LEAVES_MB stay free. None: so decided; a number: that many (0: none), for
-# tests and measurements.
+# built, 690 MB while it was), and CREW_LEAVES_MB stay free besides the maps and their fills (held_mb). None: so
+# decided; a number: that many (0: none), for tests and measurements.
 CREW_SIZE: int | None = None
 WORKER_RAM_MB = 255
 SCENE_BYTES_PER_FACE = 150
+FILL_BYTES_PER_TEXEL = 80
 CREW_LEAVES_MB = 2048
 # The rows of a worker's band: few, so that a band's arrays stay in a core's cache and no worker is left
 # with rows nothing lies in (4096 px at 4 samples: 18.2 s of shading with 64 rows, 12.9 with 16, 11.6 with 4).
@@ -451,26 +452,44 @@ def worker_ram_mb(faces: int) -> int:
     return WORKER_RAM_MB + -(-faces * SCENE_BYTES_PER_FACE // 2 ** 20)
 
 
-def _crew_size(settings: BakeSettings, threads: int, faces: int) -> int:
-    """How many worker processes shade this bake, whose ray scenes have ``faces`` triangles (0: its own process
-    does)."""
+def maps_mb(job: _Job) -> int:
+    """The shared memory the crew's maps take (shared_maps): its pages are filled as the bands are shaded, so the
+    RAM the system calls free does not count them yet when the crew is sized."""
+    return -(-job.resolution ** 2 * (4 * job.layout.width + 4 + 1) // 2 ** 20)
+
+
+def held_mb(job: _Job) -> int:
+    """What a crew's bake comes to hold besides its workers' own: the maps (maps_mb), and the fill of each of _FILLS,
+    side by side in as many workers (a 4096 px map's dilation and push-pull: about 1.25 GB, FILL_BYTES_PER_TEXEL)."""
+    return maps_mb(job) + len(_FILLS) * -(-job.resolution ** 2 * FILL_BYTES_PER_TEXEL // 2 ** 20)
+
+
+def _crew_wanted(settings: BakeSettings) -> bool:
+    return CREW_SIZE is not None or settings.texture_size * settings.supersample >= CREW_FROM_SIDE
+
+
+def _crew_size(settings: BakeSettings, threads: int, faces: int, held_mb: int) -> int:
+    """How many worker processes shade this bake, whose ray scenes have ``faces`` triangles and whose shared memory
+    not yet in use comes to ``held_mb`` (0: its own process does)."""
     if CREW_SIZE is not None:
         return CREW_SIZE
-    if settings.texture_size * settings.supersample < CREW_FROM_SIDE:
+    if not _crew_wanted(settings):
         return 0
     size = threads // 2
     free = crew.free_ram_mb()
     if free is not None:
-        size = min(size, (free - CREW_LEAVES_MB) // worker_ram_mb(faces))
+        size = min(size, (free - CREW_LEAVES_MB - held_mb) // worker_ram_mb(faces))
     return size if size >= 2 else 0
 
 
-def _start_crew(settings: BakeSettings, threads: int, faces: int) -> crew.Crew | None:
-    size = _crew_size(settings, threads, faces)
+def _start_crew(job: _Job, threads: int) -> crew.Crew | None:
+    faces = scene_faces(job.high, job.detail)
+    held = held_mb(job)
+    size = _crew_size(job.settings, threads, faces, held)
     if size < 1:
         return None
-    LOG.info("%d worker processes (%d MB each for %d triangles of ray scenes, %s MB free)", size,
-             worker_ram_mb(faces), faces, crew.free_ram_mb())
+    LOG.info("%d worker processes (%d MB each for %d triangles of ray scenes; %s MB free, %d MB of maps and fills "
+             "to come)", size, worker_ram_mb(faces), faces, crew.free_ram_mb(), held)
     try:
         return crew.Crew(size)
     except crew.CrewError as error:
@@ -478,17 +497,15 @@ def _start_crew(settings: BakeSettings, threads: int, faces: int) -> crew.Crew |
         return None
 
 
-def _bake_texels_with(workers: crew.Crew, job: _Job, ring: float, report: Progress) -> _Maps:
-    """The texels shaded by the crew: the job and the maps in shared memory, each band to a worker that is
-    free."""
+def _bake_texels_with(workers: crew.Crew, job: _Job, parts: dict[str, Any], report: Progress) -> _Maps:
+    """The texels shaded by the crew: the job (``parts``, in shared memory) and the maps in shared memory, each band to
+    a worker that is free."""
     resolution = job.resolution
-    rows = CREW_BAND_ROWS
-    shared, parts = crew.share(job_parts(job, ring, rows))
     block, maps = shared_maps(job)
     maps.block = block
     try:
         workers.everyone({"job": parts, "maps": block.name})
-        answers = workers.each([{"band": index} for index in range(-(-resolution // rows))],
+        answers = workers.each([{"band": index} for index in range(-(-resolution // CREW_BAND_ROWS))],
                                lambda done, of: report(done / of, f"Baking the textures… {100 * done / of:.0f}%"))
         for answer in answers:
             maps.samples += answer["samples"]
@@ -497,18 +514,33 @@ def _bake_texels_with(workers: crew.Crew, job: _Job, ring: float, report: Progre
     except BaseException:
         maps.close()
         raise
-    finally:
-        crew.release(shared)
     return maps
 
 
-def _bake_texels(job: _Job, ring: float, threads: int, report: Progress, workers: crew.Crew | None = None) -> _Maps:
-    if workers is not None:
+def _bake_texels(job: _Job, ring: float, threads: int, report: Progress, cleanup: ExitStack
+                 ) -> tuple[_Maps, crew.Crew | None]:
+    """The texels shaded -> the maps, and the crew that shaded them (to fill them too), or None."""
+    if _crew_wanted(job.settings):
+        # The crew is sized once the bake holds the meshes, their scenes and the job's copy in shared memory, which
+        # the RAM then free has counted; the maps and fills to come are counted in (held_mb). Its start is not
+        # hidden behind the loading then (about a second), but the RAM it is given is there.
+        shared, parts = crew.share(job_parts(job, ring, CREW_BAND_ROWS))
         try:
-            return _bake_texels_with(workers, job, ring, report)
-        except crew.CrewError as error:
-            LOG.warning("the worker processes failed (%s): the bake is shaded in its own process", error)
-            workers.close()
+            workers = _start_crew(job, threads)
+            if workers is not None:
+                cleanup.callback(workers.close)
+                try:
+                    return _bake_texels_with(workers, job, parts, report), workers
+                except crew.CrewError as error:
+                    LOG.warning("the worker processes failed (%s): the bake is shaded in its own process", error)
+                    workers.close()
+        finally:
+            crew.release(shared)
+    return _bake_texels_here(job, ring, threads, report), None
+
+
+def _bake_texels_here(job: _Job, ring: float, threads: int, report: Progress) -> _Maps:
+    """The texels shaded in this process, in chunks on a thread pool."""
     resolution = job.resolution
     threads = min(threads, SHADE_THREADS)
     maps = _Maps(values=np.zeros((resolution * resolution, job.layout.width), dtype=np.float32),
@@ -853,11 +885,6 @@ def _bake(high: str | Path, detail_file: str | Path | None, low: str | Path, out
     high_poly = highpoly.load(high, reporter.stage(_LOAD))
     # Rays run on the chunk threads, so the scenes need no pool of their own.
     detail, paint, detail_warnings = _detail(high_poly, detail_file, reporter.stage(_LOAD))
-    # Started once the meshes are in RAM: their own size is known, and what is free besides. Their start runs
-    # beside the building and preparing below.
-    workers = _start_crew(settings, threads, scene_faces(high_poly, detail))
-    if workers is not None:
-        cleanup.callback(workers.close)
     reporter.stage(_LOAD)(0.9, "Building the ray-tracing structure…")
     with _shape_scene(detail or high_poly.shape) as scene:
         LOG.info("high poly %s: %d triangles, %d materials; shape from %s (%.1f s)", high_poly.name,
@@ -896,7 +923,7 @@ def _bake(high: str | Path, detail_file: str | Path | None, low: str | Path, out
         ring = settings.ring if settings.ring is not None else low_poly.ring
         LOG.info("low poly: %s; ray distance %.3f%% of the size; ring %g px (%.1f s)", low_poly.stats,
                  100 * distance / scene.diag, ring, time.perf_counter() - started)
-        maps = _bake_texels(job, ring, threads, reporter.stage(_BAKE), workers)
+        maps, workers = _bake_texels(job, ring, threads, reporter.stage(_BAKE), cleanup)
         LOG.info("texels baked: %d samples, %d missed, %d by the fallback (%.1f s)", maps.samples, maps.misses,
                  maps.fallbacks, time.perf_counter() - started)
 

@@ -366,7 +366,7 @@ def test_workers_are_for_large_bakes_and_as_many_as_ram_allows(monkeypatch: pyte
     from spellbake import bake as bakemod
 
     size = lambda px, quality, threads=32: bakemod._crew_size(BakeSettings(texture_size=px, quality=quality), threads,   # noqa: E731
-                                                               300_000)
+                                                               300_000, 0)
     worker = bakemod.worker_ram_mb(300_000)
     monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: 64_000)
     assert (size(4096, 2), size(4096, 1), size(2048, 2), size(2048, 1), size(1024, 2)) == (16,) * 5
