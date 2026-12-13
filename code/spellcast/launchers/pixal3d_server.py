@@ -230,6 +230,11 @@ class GenerateRequest(BaseModel):
     # A model refined: what its picture does not show stays as the model has it, the side it shows alone refined (the
     # engine's refine_keep_unseen); False: the refiner makes the whole surface anew
     refine_keep_unseen: bool = False
+    # The model's detail surface (detailfile.py): where the finish writes the full-detail triangles beside the GLB
+    # (None: none is written), and for a model refined, the detail surface of the model it starts from, read in the
+    # place of refine_from's triangles where it can be (mesh_to_refine)
+    detail_path: str | None = None
+    refine_detail: str | None = None
 
 
 class BatchItem(GenerateRequest):
@@ -1312,6 +1317,10 @@ def validate(req: GenerateRequest, projects_root: Path | None = None, work_dir: 
         return "A refined shape is read from its back, or by a part of a picture, only with that picture named."
     if req.refine_keep_unseen and req.refine_from is None:
         return "Only a model that is refined keeps what its picture does not show."
+    if req.refine_detail is not None and (req.refine_from is None or req.refine_imported):
+        return "Only a model this launcher made is refined from its detail surface."
+    if req.detail_path is not None and not req.detail_path.lower().endswith(".npz"):
+        return f"The detail surface's file must end in .npz (got {req.detail_path})."
     if req.decimation_target < 1000:
         return f"Detail must be at least 1000 faces (got {req.decimation_target})."
     if not 256 <= req.texture_size <= 8192:
@@ -1554,7 +1563,8 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
         if getattr(req, "refine_imported", False) else GLB_ROTATION
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
-                                    views=views, inline=inline, work_folder=work_folder, remesh=remesh)
+                                    views=views, inline=inline, work_folder=work_folder, remesh=remesh,
+                                    detail_path=getattr(req, "detail_path", None))
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
@@ -1892,7 +1902,7 @@ class BatchHooks:
         prepared = self.pictures(req, matte)
         if getattr(req.payload, "refine_from", None):
             try:
-                prepared.mesh = mesh_to_refine(req.payload.refine_from)
+                prepared.mesh = mesh_to_refine(req.payload.refine_from, getattr(req.payload, "refine_detail", None))
             except Exception as exc:
                 raise staged_module().PropFailed(f"The 3D model to refine could not be read ({exc}).", "input") from None
             if getattr(req.payload, "shape_picture", None):
@@ -2396,18 +2406,36 @@ def refining(payload: Any) -> dict[str, Any]:
     return {"refine_passes": tuple(payload.refine_passes), **told}
 
 
-def mesh_to_refine(path: str) -> tuple[Any, Any]:
-    """The mesh of a GLB this launcher wrote, for the engine to refine: (points [V, 3] float32, faces [F, 3] int32).
-    The file's points are the engine's own: the turn the GLB step gives a mesh (y and z swapped, y turned over) and
-    GLB_ROTATION undo each other, and nothing scales or moves it - so the refined shape lies where the pictures'
-    conditioning expects it. A point past the engine's cube says the file is not one of ours. Its textures are not
-    read: the shape alone is refined, and they are made again."""
+def mesh_to_refine(path: str, detail: str | None = None) -> tuple[Any, Any]:
+    """The mesh of a GLB this launcher wrote, for the engine to refine: (points [V, 3] float32, faces [F, 3] int32) -
+    the model's detail surface at `detail` where the hub names one (detailfile.py: written in the GLB's frame by the
+    finish, the full-detail triangles the GLB is a reduction of), else the GLB's own triangles; a detail surface that
+    cannot be read leaves the GLB's, and the log says why. The file's points are the engine's own: the turn the GLB
+    step gives a mesh (y and z swapped, y turned over) and GLB_ROTATION undo each other, and nothing scales or moves
+    it - so the refined shape lies where the pictures' conditioning expects it. A point past the engine's cube says
+    the file is not one of ours. Its textures are not read: the shape alone is refined, and they are made again."""
     import numpy as np
-    import trimesh
 
-    mesh = trimesh.load(path, force="mesh", process=False, skip_materials=True)
-    points = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-    faces = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    points = faces = None
+    if detail:
+        import detailfile
+
+        try:
+            points, faces = detailfile.read(detail)
+            print(f"[spellcast] Refining the model's detail surface: {len(faces):,} faces "
+                  f"({Path(detail).name}).", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"[spellcast] The model's detail surface could not be read ({exc}); its GLB's triangles are "
+                  f"refined instead.", flush=True)
+            points = faces = None
+    if faces is None:
+        import trimesh
+
+        mesh = trimesh.load(path, force="mesh", process=False, skip_materials=True)
+        points = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+        faces = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    points = np.ascontiguousarray(points, dtype=np.float32)
+    faces = np.ascontiguousarray(faces, dtype=np.int32)
     if len(faces) == 0:
         raise ValueError("it has no faces")
     furthest = float(np.abs(points).max())

@@ -59,6 +59,8 @@ a second until it ends, as the hub polls. --props lists the props, each one of:
                                          "shape_rect": [x, y, w, h] of it; with "shape_back": true it shows the
                                          model's back, and Hi3D gets the model turned to face it);
                                          "refine_keep_unseen": true keeps what that picture does not show;
+                                         "refine_detail": the model's detail surface (a .detail.npz written
+                                         beside a GLB made here) is refined in the place of its GLB's triangles;
                                          "textured": false makes the shape alone
   mixed4                                 [mv1024, sv1024, mv1024b, sv1536] (design note 10, 4.3.5)
   ten                                    sv1024, mv1024 and 8 more pictures of assets\\images at 1024 (two waves of 8)
@@ -270,6 +272,8 @@ def props_from_file(path: Path) -> list[dict[str, Any]]:
                       "seed": int(entry.get("seed", 0)), "picture": picture, "views": views,
                       "geometry": str(entry.get("geometry", "hi3d" if refine_from else "pixal3d")),
                       "refine_from": folder / str(refine_from) if refine_from else None,
+                      "refine_detail": folder / str(entry["refine_detail"])
+                      if refine_from and not own and entry.get("refine_detail") else None,
                       "refine_passes": [int(grid) for grid in entry.get("refine_passes") or [1536]],
                       "refine_stages": [int(grid) for grid in entry.get("refine_stages") or []],
                       "refine_imported": own, "refine_all_round": own and entry.get("refine_all_round") is True,
@@ -295,6 +299,9 @@ def stage_inputs(props: list[dict[str, Any]], work: Path) -> list[dict[str, Any]
         if prop.get("refine_from"):
             copy["refine_from"] = folder / Path(prop["refine_from"]).name
             shutil.copy2(prop["refine_from"], copy["refine_from"])
+        if prop.get("refine_detail"):
+            copy["refine_detail"] = folder / Path(prop["refine_detail"]).name
+            shutil.copy2(prop["refine_detail"], copy["refine_detail"])
         if prop.get("shape_picture"):
             copy["shape_picture"] = folder / Path(prop["shape_picture"]).name
             shutil.copy2(prop["shape_picture"], copy["shape_picture"])
@@ -356,12 +363,16 @@ def batch_body(props: list[dict[str, Any]], work: Path, batch_id: str, wave_size
                       "decimation_target": int(faces), "texture_size": int(texture),
                       "views": views, "views_dir": str((mesh / "views").resolve()) if views else None,
                       "out_path": str((mesh / f"mesh.{batch_id}.partial.glb").resolve()),
+                      # (the hub always asks for the model's detail surface beside it: adapters/pixal3d.py _request)
+                      "detail_path": str((mesh / f"mesh.{batch_id}.partial.detail.npz").resolve()),
                       **({"geometry": prop["geometry"]} if prop.get("geometry", "pixal3d") != "pixal3d" else {}),
                       **({"refine_from": str(Path(prop["refine_from"]).resolve()), **refined_by(prop)}
                          if prop.get("refine_from") else {}),
                       **({"refine_imported": True} if prop.get("refine_imported") else {}),
                       **({"refine_all_round": True} if prop.get("refine_all_round") else {}),
                       **({"refine_keep_unseen": True} if prop.get("refine_keep_unseen") else {}),
+                      **({"refine_detail": str(Path(prop["refine_detail"]).resolve())}
+                         if prop.get("refine_detail") else {}),
                       **(shape_of(prop) if prop.get("shape_picture") else {}),
                       **({"textured": False} if prop.get("textured") is False else {})})
     return {"batch_id": batch_id, "work_dir": str((project / "temp" / f"mesh-{batch_id}").resolve()),

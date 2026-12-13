@@ -614,6 +614,10 @@ class Batch:
             "slow": list(result.get("slow") or item.slow), "resumed": bool(result.get("resumed") or item.resumed),
             # (said only of a model made without its texture: pixal3d_glb's result)
             **({"textured": False} if result.get("textured") is False else {}),
+            # (the faces of the detail surface written beside the GLB at the request's detail_path: pixal3d_glb's
+            # result; none where none was asked for or it could not be written)
+            **({"detail_faces": int(result["detail_faces"])} if isinstance(result.get("detail_faces"), int)
+               and not isinstance(result.get("detail_faces"), bool) else {}),
             # (said only of a refinement, for the hub's record of its pass: BatchHooks.finish's result - the unseen
             # side redrawn where it could not be kept, the stages Direct3D-V3 ran)
             **({"unseen": "redraw"} if result.get("unseen") == "redraw" else {}),

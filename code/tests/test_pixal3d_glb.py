@@ -1170,6 +1170,49 @@ def test_a_refined_mesh_comes_out_of_the_cube_at_its_own_size_once_its_texture_i
                               np.asarray(plain.visual.material.baseColorTexture)), kind
 
 
+def test_a_refiners_mesh_is_written_as_the_models_detail_surface_beside_the_same_glb(
+        fakes: Fakes, staged_types: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """detail_path: the refiner's decoded mesh (the engine's detail surface) is written there (detailfile.py), every
+    triangle of it, in the GLB's frame - turned as the GLB's points are, the engine's fit into the cube taken out -
+    and the result says its faces; the GLB is byte for byte the one made without it. A detail that cannot be written
+    (a full disk) leaves the same GLB and no detail_faces: the model is kept without one."""
+    import detailfile
+
+    scale = 0.8
+
+    def made(name: str, detail: bool) -> tuple[bytes, dict, Any]:
+        out = tmp_path / name / "mesh" / "mesh.glb"
+        out.parent.parent.mkdir()
+        mesh = decoded()
+        mesh.cube_scale = scale
+        steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
+                                    ROTATION, streak(None), types=staged_types, remesh=False,
+                                    detail_path=str(out.parent / "mesh.detail.npz") if detail else None)
+        with CardMode():
+            result = glbmod.run_all(steps)
+        return out.read_bytes(), result, mesh
+
+    plain_file, plain_result, _ = made("without", False)
+    with_file, result, mesh = made("with", True)
+    assert with_file == plain_file and "detail_faces" not in plain_result
+    assert result == {**plain_result, "detail_faces": int(mesh.faces.shape[0])}
+    points, faces = detailfile.read(tmp_path / "with" / "mesh" / "mesh.detail.npz")
+    assert len(faces) == mesh.faces.shape[0] and len(points) == len(np.unique(mesh.faces.numpy()))
+    v = mesh.vertices.numpy().astype(np.float64)
+    turned = np.stack((v[:, 0], v[:, 2], -v[:, 1]), 1) / scale @ np.asarray(ROTATION, np.float64)[:3, :3].T
+    span = float((turned.max(0) - turned.min(0)).max())
+    gap = np.abs(np.sort(points.astype(np.float64), axis=0) - np.sort(turned[np.unique(mesh.faces.numpy())], axis=0))
+    assert gap.max() <= span / detailfile.STEPS + 1e-6
+    # the disk is full
+    def full(*args: Any, **kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(detailfile, "write", full)
+    failed_file, failed_result, _ = made("full", True)
+    assert failed_file == plain_file and failed_result == plain_result
+    assert not (tmp_path / "full" / "mesh" / "mesh.detail.npz").exists()
+
+
 class _HoleMesh:
     """cumesh.CuMesh where it matters to fill_after_remesh: a square of two faces with a hole beside it, which
     fill_holes closes with a fan around a new vertex put anywhere (as cumesh leaves it), wound against the square."""

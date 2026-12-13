@@ -201,7 +201,8 @@ def test_the_refined_model_takes_the_models_place_and_the_models_before_it_are_k
     store, pid, folder = a_prop(tmp_path)
     store.apply_stage_patch("P", pid, "retopo", {"obj": "retopo/mesh.obj", "stats": {"vertices": 2000}})
     as_made = {"stats": {"seconds": 200.0, "seed": 77, "views": 1, "mode": "single"}, "geometry": "pixal3d",
-               "textured": True, "source": store.get_prop("P", pid)["images"]["chosen"], "unsculpted": None}
+               "textured": True, "source": store.get_prop("P", pid)["images"]["chosen"], "unsculpted": None,
+               "detail": None}
     mesh = refined_once(store, pid, folder)["mesh"]
     assert mesh["glb"] == MODEL and (folder / MODEL).read_bytes() == REFINED + b"\x01"
     assert (folder / "mesh" / UNREFINED).read_bytes() == MADE and mesh["unrefined"] == f"mesh/{UNREFINED}"
@@ -327,7 +328,8 @@ def test_a_model_kept_before_its_record_was_is_picked_as_one_without_a_texture_o
     (folder / "mesh" / UNREFINED).write_bytes(MADE)
     (folder / "mesh" / REFINED_KEPT(2)).write_bytes(REFINED + b"-2")
     was = store.get_prop("P", pid)["mesh"]
-    before = {"stats": was["stats"], "geometry": "pixal3d", "textured": True, "source": was["source"], "unsculpted": None}
+    before = {"stats": was["stats"], "geometry": "pixal3d", "textured": True, "source": was["source"], "unsculpted": None,
+              "detail": None}
     store.apply_stage_patch("P", pid, "mesh", {
         "glb": MODEL, "source": was["source"], "stats": {"seconds": 360.0, "seed": 77}, "unrefined": f"mesh/{UNREFINED}",
         "refined": {"passes": [1536] * 3, "sides": ["front", "back", "front"], "kept": [None, f"mesh/{REFINED_KEPT(2)}"],
@@ -983,6 +985,38 @@ def test_the_launcher_reads_a_model_made_here_and_refuses_another(tmp_path: Path
         server.mesh_to_refine(str(big))
 
 
+def test_the_launcher_refines_the_models_detail_surface_where_it_can_read_it(tmp_path: Path) -> None:
+    """mesh_to_refine with the model's detail surface (detailfile.py): its triangles in the place of the GLB's; one
+    that cannot be read leaves the GLB's; a detail past the cube is refused as the GLB would be. validate refuses a
+    detail for the artist's own model or with nothing to refine, and a detail file of another kind."""
+    trimesh = pytest.importorskip("trimesh")
+    import numpy as np
+
+    server = launcher()
+    import detailfile
+
+    made = tmp_path / "made.glb"
+    trimesh.Trimesh(vertices=[[0.4, -0.4, 0.0], [-0.4, 0.3, 0.2], [0.0, 0.0, -0.45]], faces=[[0, 1, 2]],
+                    process=False).export(made)
+    detail = tmp_path / "made.detail.npz"
+    rng = np.random.default_rng(1)
+    detailfile.write(detail, rng.uniform(-0.4, 0.4, (50, 3)), np.array([[i, i + 1, i + 2] for i in range(48)]))
+    points, faces = server.mesh_to_refine(str(made), str(detail))
+    assert faces.shape == (48, 3) and points.shape == (50, 3) and faces.dtype.name == "int32"
+    detail.write_bytes(b"not one")
+    points, faces = server.mesh_to_refine(str(made), str(detail))
+    assert faces.shape == (1, 3), "the GLB's triangles where the detail cannot be read"
+    detailfile.write(detail, np.array([[3.0, 0, 0], [0, 2.0, 0], [0, 0, 1.0]]), np.array([[0, 1, 2]]))
+    with pytest.raises(ValueError, match="not a model made here"):
+        server.mesh_to_refine(str(made), str(detail))
+    asked = dict(image_path=str(made), out_path=str(tmp_path / "o.glb"), refine_from=str(made), geometry="direct3d",
+                 refine_stages=[1536], resolution=1536)
+    assert server.validate(server.GenerateRequest(**asked, refine_detail=str(detail))) is None
+    assert "detail surface" in (server.validate(server.GenerateRequest(**asked, refine_imported=True,
+                                                                       refine_detail=str(detail))) or "")
+    assert "detail" in (server.validate(server.GenerateRequest(**asked, detail_path=str(tmp_path / "o.glb"))) or "")
+
+
 def test_the_refined_models_glb_goes_back_to_the_artists_place_and_names_the_sides_drawn(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """glb_steps: the GLB of the artist's own model is turned by own_model.back_in_place (out of the cube again), a
@@ -1030,7 +1064,7 @@ def test_the_front_picture_given_is_what_the_launcher_hands_hi3d_and_a_full_card
         pass
 
     monkeypatch.setattr(server, "staged_module", lambda: types.SimpleNamespace(Prepared=Prepared, PropFailed=PropFailed))
-    monkeypatch.setattr(server, "mesh_to_refine", lambda path: "ITS MESH")
+    monkeypatch.setattr(server, "mesh_to_refine", lambda path, detail=None: "ITS MESH")
     hooks = server.BatchHooks.__new__(server.BatchHooks)
     hooks.ahead = server.OpenAhead()
     hooks.still_there = lambda req: None

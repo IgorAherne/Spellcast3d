@@ -25,7 +25,9 @@ cut where the work changes sides:
     gpu  bake      the texels' places on the mesh (nvdiffrast in UV space), moved onto the decoded mesh (its BVH
                    again: the same tree uploaded once more, or built again with an older cumesh), the texture
                    volume sampled there
-    cpu  export    the texture clean-up (cv2.inpaint), the trimesh, the turn, the streak check, the file
+    cpu  export    the texture clean-up (cv2.inpaint), the trimesh, the turn, the streak check, the file; then,
+                   Spellcast3D's own, the model's detail surface beside it where the request names a detail_path
+                   (_write_detail: a refiner's decoded mesh, which the engine reduced to the detail's faces)
 
 Each step is to_glb's (and uv_unwrap's) code in their order, with their dtypes, devices, arguments and
 empty_cache() points; to_glb's verbose and tqdm lines are left out (the launcher runs it with verbose off), its bar
@@ -130,8 +132,10 @@ HELD = ("bvh", "card_mib")                              # bvh or geometry, when 
 #                                                         for the steps after, and the MiB it takes on the card (the
 #                                                         engine's protocol). With host trees, "bvh" alone: the tree
 #                                                         in RAM, nothing on the card
+DETAIL = ("detail_vertices", "detail_faces")            # geometry, for a Pixal3D prop with a detail_path: its decoded
+#                                                         mesh as the detail surface (CPU), for export to write
 MIB = 1 << 20
-UNWRAPPED = ("out_vertices", "out_faces", "out_uvs", "out_normals")      # unwrap
+UNWRAPPED =("out_vertices", "out_faces", "out_uvs", "out_normals")      # unwrap
 BAKED = ("mask", "texels")                              # bake
 
 
@@ -592,8 +596,9 @@ class _Glb:
     def __init__(self, px: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, views: int, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], inline: bool, types: Any, faces: int = 0,
-                 textured: bool = True, remesh: bool = True) -> None:
+                 textured: bool = True, remesh: bool = True, detail_path: str | None = None) -> None:
         self.px = px
+        self.detail_path = str(detail_path) if detail_path else None    # the detail surface's file (_write_detail)
         self.textured = bool(textured)                          # False: no texture volume, flat maps (plain_maps)
         self.remesh = bool(remesh)                              # False: the decoded mesh simplified, not remeshed
         self.faces = int(faces)                                 # of the decoded mesh
@@ -994,7 +999,7 @@ class _Glb:
         import trimesh.visual
         from PIL import Image
 
-        _drop(state, SOURCE + VOXELS)       # bake's input; it is done
+        _drop(state, VOXELS)                # bake's input; it is done (the decoded mesh: once the detail is written)
         pool = _export_pool()
         alpha_mode = 'OPAQUE'
         if self.textured:
@@ -1014,6 +1019,45 @@ class _Glb:
             doubleSided=False,              # to_glb: True if not remesh; the launcher's faces are wound alike either way
         )
         self._write(state, material)
+        # The model's detail surface beside its file (written: its folder is there, and the prop was not deleted)
+        faces = self._write_detail(state)
+        _drop(state, SOURCE + DETAIL)
+        if faces:
+            state["result"]["detail_faces"] = faces
+
+    def _write_detail(self, state: dict) -> int | None:
+        """The model's detail surface at detail_path (detailfile.py), in the GLB's frame - turned as _write turns the
+        mesh, the engine's fit into the cube taken out -: a refiner's decoded mesh as it came (the engine reduced it to
+        the detail surface's faces already: refine.detail_faces), else what geometry made of Pixal3D's decoded mesh
+        (DETAIL). -> its faces, or None: none asked for, or it could not be written - the model is made all the
+        same, without one (the next refinement and the bake read its GLB), and the log says why."""
+        if not self.detail_path:
+            return None
+        if state.get("detail_vertices") is not None:
+            vertices, faces = state["detail_vertices"], state["detail_faces"]
+        elif not self.remesh:
+            vertices, faces = state["source_vertices"], state["source_faces"]
+        else:
+            return None
+        import numpy as np
+        import detailfile                   # launchers/ (this script's folder)
+
+        began = time.perf_counter()
+        try:
+            points = vertices.numpy().astype(np.float64) if hasattr(vertices, "numpy") else \
+                np.asarray(vertices, dtype=np.float64)
+            rows = faces.numpy() if hasattr(faces, "numpy") else np.asarray(faces)
+            points = points[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])      # (_write: y and z swapped, y turned over)
+            turn = np.asarray(self.rotation, dtype=np.float64)
+            points = points @ turn[:3, :3].T + turn[:3, 3]
+            detailfile.write(self.detail_path, points, rows)
+        except (OSError, ValueError) as exc:
+            print(f"[spellcast] The model's detail surface could not be saved ({exc}); the model is kept without "
+                  f"one.", flush=True)
+            return None
+        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model "
+              f"({time.perf_counter() - began:.1f} s).", flush=True)
+        return int(len(rows))
 
     def _maps(self, state: dict, pool: Any) -> tuple[Any, Any, Any, Any]:
         """The baked texels (BAKED) -> the base colour with its alpha and the metallic-roughness map, their gaps
@@ -1129,7 +1173,8 @@ def out_of_cube(rotation: Any, cube_scale: float) -> Any:
 def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], *, views: int = 1, inline: bool = False,
-                 types: Any = None, work_folder: Path | str | None = None, remesh: bool = True) -> Any:
+                 types: Any = None, work_folder: Path | str | None = None, remesh: bool = True,
+                 detail_path: str | None = None) -> Any:
     """The decoded `mesh` (vertices, faces, coords, attrs: the engine's DecodedMesh, or the reference pipeline's
     mesh) -> a FinishSteps whose five steps write the GLB to `out_path` and whose result is what the hub keeps with
     the mesh: {"mode", "views", "warning", "ss_retries", "resolution"} (save_glb's answer and the resolution), and
@@ -1145,7 +1190,9 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     (run_all), so every step reports to_glb's bar and "Saving GLB" as to_glb and save_glb did; under the engine
     only the first step reports (_Glb.report). `types`: what provides FinishSteps and PropFailed (default: the
     fork's pixal3d.staged.types). `remesh`: False for a mesh that is a clean surface already (Hi3D's), which then
-    goes through to_glb's remesh=False branch (see the module's docstring).
+    goes through to_glb's remesh=False branch (see the module's docstring). `detail_path`: where the model's detail
+    surface is written beside the GLB (_Glb._write_detail; None: none), its faces then in the result's
+    "detail_faces".
 
     The mesh's tensors are copied to the CPU when they are not there (the reference pipeline's are on the card;
     its caller can let go of them once this returns). `native_mib` is left to the engine (parts.glb_reserve)."""
@@ -1153,7 +1200,7 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     textured = getattr(mesh, "attrs", None) is not None
     glb = _Glb(px, attr_layout, resolution, decimation_target, texture_size, out_path, multi, views, ss_retries,
                blocked, out_of_cube(rotation, getattr(mesh, "cube_scale", 1.0)), streak_warning, inline, types,
-               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh)
+               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh, detail_path=detail_path)
     state = {"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(),
              "voxels": TextureVoxels(mesh.coords.cpu(), mesh.attrs.cpu(), work_folder) if textured else None}
     known = {f.name for f in dataclasses.fields(types.FinishSteps)}
