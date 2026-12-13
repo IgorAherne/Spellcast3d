@@ -13,7 +13,6 @@ the high poly: spellbake.bake(..., detail=...), highpoly.load_detail, rays.paint
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -198,18 +197,21 @@ def test_worker_processes_bake_the_same_files_with_a_detail(tmp_path: Path, monk
 
 
 def test_the_crew_is_as_large_as_ram_allows_for_the_scenes_a_worker_builds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each worker builds the ray scenes for itself: a 4 M-triangle detail with its 300,000-triangle painted model
-    costs it about three times what the painted model alone does, and the crew shrinks to fit the free RAM less what
-    the bake comes to hold besides: the maps in shared memory (720 MB at 4096 px), not yet in use when the crew is
-    sized, and the three maps' fills, side by side in three workers (1280 MB each)."""
+    """Each worker builds the ray scenes for itself, and three of them fill the maps side by side: the crew is as
+    large as leaves CREW_LEAVES_MB free at its peak, by crew_ram_mb, whose terms were fitted to measured peaks (4096 px
+    without a detail: 4 workers 4.1 GB, 8 workers 5.1 GB). With 8 GB free a bake without a detail gets 11 workers,
+    one with a 4 M-triangle detail 4; with 12 GB free 16 and 11."""
+    plain, detailed = 297_688, 297_688 + 3_999_992
+    assert 3_900 <= bakemod.crew_ram_mb(4, 4096, plain) <= 4_500
+    assert 4_800 <= bakemod.crew_ram_mb(8, 4096, plain) <= 5_400
     settings = BakeSettings(texture_size=4096, quality=2)
-    alone, detailed = bakemod.worker_ram_mb(300_000), bakemod.worker_ram_mb(4_300_000)
-    assert 280 <= alone <= 320 and 2.5 * alone <= detailed <= 3.2 * alone
-    held = bakemod.held_mb(SimpleNamespace(resolution=4096, layout=bakemod._Layout(emissive=False, height=False)))
-    assert held == 720 + 3 * 1280
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: 16_000)
-    assert bakemod._crew_size(settings, 32, 300_000, held) == 16
-    assert bakemod._crew_size(settings, 32, 4_300_000, held) == (16_000 - bakemod.CREW_LEAVES_MB - held) // detailed
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + held + 2 * detailed)
-    assert bakemod._crew_size(settings, 32, 4_300_000, held) == 2
-    assert bakemod._crew_size(settings, 32, 4_300_000, held + 1) == 0       # one worker is no crew
+    sizes = {}
+    for free in (8_000, 12_000):
+        monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: free)
+        sizes[free] = bakemod._crew_size(settings, 32, plain), bakemod._crew_size(settings, 32, detailed)
+    assert sizes == {8_000: (11, 4), 12_000: (16, 11)}
+    two = bakemod.crew_ram_mb(2, 4096, detailed)
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + two)
+    assert bakemod._crew_size(settings, 32, detailed) == 2
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + two - 1)
+    assert bakemod._crew_size(settings, 32, detailed) == 0                  # one worker is no crew

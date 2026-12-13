@@ -366,15 +366,15 @@ def test_workers_are_for_large_bakes_and_as_many_as_ram_allows(monkeypatch: pyte
     from spellbake import bake as bakemod
 
     size = lambda px, quality, threads=32: bakemod._crew_size(BakeSettings(texture_size=px, quality=quality), threads,   # noqa: E731
-                                                               300_000, 0)
-    worker = bakemod.worker_ram_mb(300_000)
+                                                               300_000)
     monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: 64_000)
     assert (size(4096, 2), size(4096, 1), size(2048, 2), size(2048, 1), size(1024, 2)) == (16,) * 5
     assert (size(1024, 1), size(512, 2), size(512, 3)) == (0, 0, 0)       # done before workers would be of use
     assert (size(4096, 2, threads=8), size(4096, 2, threads=3), size(4096, 2, threads=1)) == (4, 0, 0)
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + 5 * worker + 10)
+    five = bakemod.crew_ram_mb(5, 4096, 300_000)
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + five + 10)
     assert size(4096, 2) == 5                                              # what RAM is free for
-    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + worker)
+    monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: bakemod.CREW_LEAVES_MB + bakemod.crew_ram_mb(1, 4096, 300_000))
     assert size(4096, 2) == 0                                              # one worker is no crew
     monkeypatch.setattr(bakemod.crew, "free_ram_mb", lambda: None)
     assert size(4096, 2) == 16

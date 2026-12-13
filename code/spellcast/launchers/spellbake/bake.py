@@ -92,15 +92,15 @@ SHADE_THREADS = 12
 # 11.6 s with 16 workers; 2048 px: 9.3 -> 3.7 s. A smaller bake is done before workers would be of use.
 CREW_FROM_SIDE = 2048
 # The workers: one per two threads the bake may use (a core each, where a core has two; a third more of them
-# gained 3 %), fewer where RAM is short - a worker holds WORKER_RAM_MB of its own and SCENE_BYTES_PER_FACE for
-# every triangle of the ray scenes it builds (worker_ram_mb: 300 MB with a 300,000-triangle high poly, 870 MB
-# with a 4 M-triangle detail surface and its 300,000-triangle painted model; a 4 M scene measured 580 MB once
-# built, 690 MB while it was), and CREW_LEAVES_MB stay free besides the maps and their fills (held_mb). None: so
-# decided; a number: that many (0: none), for tests and measurements.
+# gained 3 %), fewer where RAM is short: as many as leave CREW_LEAVES_MB free at the crew's peak (crew_ram_mb, its
+# terms fitted to measured peaks: 4096 px, no detail, 8 workers 5.0 GB; with a 4 M-triangle detail a worker holds
+# about 0.56 GB more). None: so decided; a number: that many (0: none), for tests and measurements.
 CREW_SIZE: int | None = None
-WORKER_RAM_MB = 255
-SCENE_BYTES_PER_FACE = 150
-FILL_BYTES_PER_TEXEL = 80
+CREW_BASE_MB = 170
+MAPS_BYTES_PER_TEXEL = 4
+FILL_BYTES_PER_TEXEL = 70
+WORKER_RAM_MB = 175
+SCENE_BYTES_PER_FACE = 90
 CREW_LEAVES_MB = 2048
 # The rows of a worker's band: few, so that a band's arrays stay in a core's cache and no worker is left
 # with rows nothing lies in (4096 px at 4 samples: 18.2 s of shading with 64 rows, 12.9 with 16, 11.6 with 4).
@@ -447,30 +447,26 @@ def shade_band(job: _Job, sampler: raster.Sampler, maps: _Maps, index: int) -> t
     return maps.samples - before[0], maps.misses - before[1], maps.fallbacks - before[2]
 
 
-def worker_ram_mb(faces: int) -> int:
-    """The RAM a worker holds of its own when its ray scenes have ``faces`` triangles in all."""
-    return WORKER_RAM_MB + -(-faces * SCENE_BYTES_PER_FACE // 2 ** 20)
-
-
-def maps_mb(job: _Job) -> int:
-    """The shared memory the crew's maps take (shared_maps): its pages are filled as the bands are shaded, so the
-    RAM the system calls free does not count them yet when the crew is sized."""
-    return -(-job.resolution ** 2 * (4 * job.layout.width + 4 + 1) // 2 ** 20)
-
-
-def held_mb(job: _Job) -> int:
-    """What a crew's bake comes to hold besides its workers' own: the maps (maps_mb), and the fill of each of _FILLS,
-    side by side in as many workers (a 4096 px map's dilation and push-pull: about 1.25 GB, FILL_BYTES_PER_TEXEL)."""
-    return maps_mb(job) + len(_FILLS) * -(-job.resolution ** 2 * FILL_BYTES_PER_TEXEL // 2 ** 20)
+def crew_ram_mb(size: int, resolution: int, faces: int) -> int:
+    """What a crew of ``size`` workers adds to the RAM in use, at its peak, for maps ``resolution`` a side and ray
+    scenes of ``faces`` triangles, once it starts (the bake then holds its meshes, scenes and job: the RAM free has
+    counted them). Fitted to the peaks measured at 2048 and 4096 px, crews of 2 to 8, with and without a 4 M-triangle
+    detail (within about 10 %): the maps and the bake's own buffers, the fills of the three maps - side by side in
+    at most three workers, about 1.1 GB each at 4096 px - and each worker's interpreter, bands and ray scenes."""
+    texels = resolution * resolution
+    fills = min(size, len(_FILLS))
+    total = (CREW_BASE_MB * 2 ** 20 + texels * (MAPS_BYTES_PER_TEXEL + fills * FILL_BYTES_PER_TEXEL)
+             + size * (WORKER_RAM_MB * 2 ** 20 + faces * SCENE_BYTES_PER_FACE))
+    return -(-total // 2 ** 20)
 
 
 def _crew_wanted(settings: BakeSettings) -> bool:
     return CREW_SIZE is not None or settings.texture_size * settings.supersample >= CREW_FROM_SIDE
 
 
-def _crew_size(settings: BakeSettings, threads: int, faces: int, held_mb: int) -> int:
-    """How many worker processes shade this bake, whose ray scenes have ``faces`` triangles and whose shared memory
-    not yet in use comes to ``held_mb`` (0: its own process does)."""
+def _crew_size(settings: BakeSettings, threads: int, faces: int) -> int:
+    """How many worker processes shade this bake, whose ray scenes have ``faces`` triangles (0: its own process
+    does): one per two threads, as many as leave CREW_LEAVES_MB free by crew_ram_mb."""
     if CREW_SIZE is not None:
         return CREW_SIZE
     if not _crew_wanted(settings):
@@ -478,18 +474,18 @@ def _crew_size(settings: BakeSettings, threads: int, faces: int, held_mb: int) -
     size = threads // 2
     free = crew.free_ram_mb()
     if free is not None:
-        size = min(size, (free - CREW_LEAVES_MB - held_mb) // worker_ram_mb(faces))
+        while size >= 2 and crew_ram_mb(size, settings.texture_size, faces) > free - CREW_LEAVES_MB:
+            size -= 1
     return size if size >= 2 else 0
 
 
 def _start_crew(job: _Job, threads: int) -> crew.Crew | None:
     faces = scene_faces(job.high, job.detail)
-    held = held_mb(job)
-    size = _crew_size(job.settings, threads, faces, held)
+    size = _crew_size(job.settings, threads, faces)
     if size < 1:
         return None
-    LOG.info("%d worker processes (%d MB each for %d triangles of ray scenes; %s MB free, %d MB of maps and fills "
-             "to come)", size, worker_ram_mb(faces), faces, crew.free_ram_mb(), held)
+    LOG.info("%d worker processes (%d MB in all at their peak for %d triangles of ray scenes; %s MB free)", size,
+             crew_ram_mb(size, job.resolution, faces), faces, crew.free_ram_mb())
     try:
         return crew.Crew(size)
     except crew.CrewError as error:
@@ -522,8 +518,8 @@ def _bake_texels(job: _Job, ring: float, threads: int, report: Progress, cleanup
     """The texels shaded -> the maps, and the crew that shaded them (to fill them too), or None."""
     if _crew_wanted(job.settings):
         # The crew is sized once the bake holds the meshes, their scenes and the job's copy in shared memory, which
-        # the RAM then free has counted; the maps and fills to come are counted in (held_mb). Its start is not
-        # hidden behind the loading then (about a second), but the RAM it is given is there.
+        # the RAM then free has counted; what the crew adds is counted in (crew_ram_mb). Its start is not hidden
+        # behind the loading then (about a second), but the RAM it is given is there.
         shared, parts = crew.share(job_parts(job, ring, CREW_BAND_ROWS))
         try:
             workers = _start_crew(job, threads)
