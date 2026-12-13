@@ -32,6 +32,8 @@ from .sampling import CLAMP_TO_EDGE, MIRRORED_REPEAT, REPEAT, MipPyramid, mip_le
 from .tangents import mikk_tangents, normalize
 
 _WRAPS = (REPEAT, CLAMP_TO_EDGE, MIRRORED_REPEAT)
+# A detail surface's smooth normal further than this from its triangle's own is a fold's (Shape.at).
+FOLD_DEGREES = 60.0
 # The ORM channels a texture may supply.
 _ORM = ("roughness", "metallic", "ao")
 
@@ -119,8 +121,19 @@ class Shape:
     double_sided: np.ndarray | None   # (nF,) bool: a ray may meet the triangle from behind; None: none may
 
     def at(self, prim: np.ndarray, u: np.ndarray, v: np.ndarray, back: np.ndarray) -> ShapeHits:
-        """The shape at hits on triangles ``prim``; ``back`` marks hits on the back of a double-sided triangle."""
-        _, position, _, smooth, faces_normal = _shape_at(self.positions, self.normals, self.faces, prim, u, v)
+        """The shape at hits on triangles ``prim``; ``back`` marks hits on the back of a double-sided triangle.
+
+        A corner whose smooth normal turns more than FOLD_DEGREES from the triangle's own counts with the triangle's
+        normal instead: a point where the surface folds over (a thin flap pinched onto it by the reduction) sums
+        triangles facing both ways, and its normal, nothing like its neighbours', would show as a bright or dark
+        speck all round it."""
+        bary, position, _, _, faces_normal = _shape_at(self.positions, self.normals, self.faces, prim, u, v)
+        corner = self.normals[self.faces[prim]]
+        folded = np.einsum("nkd,nd->nk", corner, faces_normal) < np.cos(np.radians(FOLD_DEGREES))
+        corner = np.where(folded[..., None], faces_normal[:, None, :], corner)
+        smooth = normalize(np.einsum("nk,nkd->nd", bary, corner))
+        lost = np.linalg.norm(smooth, axis=1) == 0
+        smooth[lost] = faces_normal[lost]
         flip = np.where(back, -1.0, 1.0)[:, None]
         return ShapeHits(position=position, smooth_normal=smooth * flip, geometric_normal=faces_normal * flip)
 

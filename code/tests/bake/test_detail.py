@@ -140,6 +140,20 @@ def test_a_sample_whose_paint_is_not_within_reach_is_a_miss(tmp_path: Path) -> N
     assert np.abs(colour[texel_mask(512, 0.55, 0.9)].astype(int) - RED).max() <= 1
 
 
+def test_a_detail_point_where_the_surface_folds_takes_its_triangles_normal() -> None:
+    """A point shared with a flap folded onto the surface sums triangles facing both ways: its smooth normal turns far
+    from its triangles' own and would print a speck; there the triangle's normal is taken, elsewhere the smooth one."""
+    tilted = np.array([np.sin(np.radians(30)), 0.0, np.cos(np.radians(30))])
+    shape = highpoly.Shape(positions=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+                           normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+                           faces=np.array([[0, 1, 2]]), double_sided=None)
+    corner = np.zeros(1, dtype=np.int64), np.zeros(1), np.zeros(1), np.zeros(1, dtype=bool)   # at point 0
+    shape.normals[0] = tilted
+    assert shape.at(*corner).smooth_normal[0] == pytest.approx(tilted)
+    shape.normals[0] = (-0.2, 0.0, -0.98)                                                       # a fold's
+    assert shape.at(*corner).smooth_normal[0] == pytest.approx([0.0, 0.0, 1.0])
+
+
 def test_paint_is_looked_for_along_the_ray_then_along_the_details_normal() -> None:
     """At a point just above a flat painted model, a ray line that runs along it (it grazes the model) finds nothing
     and the detail's normal finds it below; a point farther than the reach finds nothing either way."""
