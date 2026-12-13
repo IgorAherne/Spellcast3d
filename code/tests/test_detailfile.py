@@ -27,6 +27,14 @@ def test_detail_of_names_the_file_beside_the_glb() -> None:
     assert projects.detail_of(Path("a") / "mesh" / "mesh.glb") == Path("a") / "mesh" / "mesh.detail.npz"
 
 
+def test_model_detail_is_the_records_file_unless_sculpted() -> None:
+    detail = {"file": "mesh/mesh.detail.npz", "faces": 4_000_000}
+    assert projects.model_detail({"glb": "mesh/mesh.glb", "detail": detail}) == "mesh/mesh.detail.npz"
+    assert projects.model_detail({"glb": "mesh/mesh.glb"}) is None                          # an older model
+    assert projects.model_detail({"glb": "mesh/mesh.glb", "detail": None}) is None          # not written
+    assert projects.model_detail({"glb": "mesh/mesh.glb", "detail": detail, "sculpted": 17}) is None
+
+
 def test_the_module_imports_without_numpy() -> None:
     code = ("import sys; sys.modules['numpy'] = None; sys.path.insert(0, sys.argv[1]); import detailfile; "
             "print(detailfile.FORMAT)")

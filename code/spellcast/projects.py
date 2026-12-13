@@ -722,6 +722,18 @@ def detail_of(glb: Any) -> Any:
     return (name[:-len(".glb")] if name.endswith(".glb") else name) + DETAIL_SUFFIX
 
 
+def model_detail(mesh: Mapping[str, Any]) -> str | None:
+    """The prop's model's detail surface - the file a refinement starts from and a bake reads its shape from - as the
+    record names it (mesh.detail {"file": project-relative to the prop, "faces"}), or None, where the model's GLB is its
+    shape: a model without one (made before details were kept, the artist's own import, a detail that could not be
+    written) or one the brushes have changed (mesh.sculpted: they change the GLB alone; "Reset shape" brings the
+    detail back)."""
+    detail = mesh.get("detail")
+    if mesh.get("sculpted") or not isinstance(detail, dict) or not isinstance(detail.get("file"), str):
+        return None
+    return detail["file"]
+
+
 def _parked_unsculpted(index: int) -> str:
     """... and the name of its shape as made, where the brushes had changed it."""
     return f"refined-{index}-unsculpted.glb" if index else UNREFINED_UNSCULPTED
