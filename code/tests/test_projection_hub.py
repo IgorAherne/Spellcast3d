@@ -205,8 +205,8 @@ def test_props_get_a_projection_block_that_goes_stale_with_its_inputs(tmp_path: 
     prop = store.add_prop("P", "Barrel")
     pid = prop["id"]
     assert prop["projection"] == {"settings": DEFAULT_STAGE_SETTINGS["projection"], "glb": None, "fbx": None,
-                                  "obj": None, "maps": [], "source_mesh": None, "source_retopo": None,
-                                  "stale": False, "stats": None}
+                                  "obj": None, "maps": [], "source_mesh": None, "source_detail": None,
+                                  "source_retopo": None, "stale": False, "stats": None}
     assert prop["mesh"]["imported"] is None
 
     def stale_after(stage: str, patch: dict[str, Any]) -> bool:
@@ -223,6 +223,19 @@ def test_props_get_a_projection_block_that_goes_stale_with_its_inputs(tmp_path: 
     assert store.apply_stage_patch("P", pid, "retopo", {"session_id": "s2"})["retopo"]["stale"] is True
     assert store.apply_stage_patch("P", pid, "retopo", {"obj": "retopo/retopo.obj"})["retopo"]["stale"] is False
     assert stale_after("projection", {"glb": "projection/bake_003/projection.glb", "stale": True}) is True
+    # The bake's shape comes from the model's detail surface where it has one (projects.model_detail): a detail that
+    # comes, goes or is set aside by the brushes changes the bake; a mesh patch that leaves it as it is does not.
+    detail = {"file": "mesh/mesh.detail.npz", "faces": 4_000_000}
+    assert stale_after("projection", {"glb": "projection/bake_004/projection.glb"}) is False
+    assert stale_after("mesh", {"detail": detail}) is True
+    assert stale_after("projection", {"glb": "projection/bake_005/projection.glb"}) is False
+    assert stale_after("mesh", {"detail": dict(detail), "stats": {"faces": 300_000}}) is False
+    assert stale_after("mesh", {"sculpted": 1}) is True
+    assert stale_after("projection", {"glb": "projection/bake_006/projection.glb"}) is False
+    assert stale_after("mesh", {"detail": None}) is False                  # (sculpted: the GLB was the shape already)
+    assert stale_after("mesh", {"sculpted": None, "detail": detail}) is True
+    assert stale_after("projection", {"glb": "projection/bake_007/projection.glb"}) is False
+    assert stale_after("mesh", {"detail": None}) is True
 
     # A mesh that was not imported (Pixal3D made it) drops the details of an earlier import.
     store.apply_stage_patch("P", pid, "mesh", {"glb": "mesh/imported_001.glb", "imported": {"materials": []}})
@@ -383,6 +396,7 @@ def test_a_projection_job_bakes_on_instant_meshes_and_saves_the_result(tmp_path:
                                         "path": "projection/bake_001/maps/basecolor.png"}
             assert [m["id"] for m in baked["maps"]] == ["basecolor", "normal", "orm"]
             assert (baked["source_mesh"], baked["source_retopo"]) == ("mesh/mesh.glb", "retopo/retopo.obj")
+            assert baked["source_detail"] is None
             assert baked["stale"] is False and baked["stats"]["resolution"] == 4096
             assert baked["settings"] == DEFAULT_STAGE_SETTINGS["projection"]
             second = store.get_prop("Demo", ids[1])["projection"]
@@ -391,10 +405,67 @@ def test_a_projection_job_bakes_on_instant_meshes_and_saves_the_result(tmp_path:
             asked = (await pm.client.get(f"{pm.get(paths.IMESH).base_url}/fake/bakes")).json()
             request = asked[0]["request"]
             assert request == {"high": str((first_dir / "mesh" / "mesh.glb").resolve()),
-                               "low": str((first_dir / "retopo" / "retopo.obj").resolve()),
+                               "low": str((first_dir / "retopo" / "retopo.obj").resolve()), "detail": None,
                                "out_root": str((first_dir / "projection").resolve()),
                                "settings": projection.bake_settings({}), "threads": 6}
             await queue.close()
+
+    asyncio.run(main())
+
+
+def test_a_bake_takes_its_shape_from_the_models_detail_surface_and_its_paint_from_the_high_poly(tmp_path: Path) -> None:
+    """The bake is given the model's detail surface where the record names one the brushes have not set aside
+    (projects.model_detail) - one whose file is gone too: the worker then says so and bakes from the model - and its
+    paint from the high poly, the Omni-Texture where the prop uses one. A detail that changes while the bake runs
+    makes the result stale, as a new model would."""
+    from test_omnitexture_hub import _give_omnitexture
+
+    store, ids = _project(tmp_path, ("Detailed", "Painted", "Sculpted", "Gone", "Changing"))
+    detail = {"file": "mesh/mesh.detail.npz", "faces": 4_000_000}
+    folders = []
+    for pid in ids:
+        folders.append(ready_to_bake(store, "Demo", pid))
+        store.apply_stage_patch("Demo", pid, "mesh", {"detail": dict(detail)})
+        if pid != ids[3]:
+            (folders[-1] / "mesh" / "mesh.detail.npz").write_bytes(b"detail")
+    painted = _give_omnitexture(store, "Demo", ids[1])
+    store.patch_prop("Demo", ids[1], {"omnitexture": {"settings": {"chosen": True}}})
+    store.apply_stage_patch("Demo", ids[2], "mesh", {"sculpted": 1})
+
+    async def main() -> None:
+        adapters = {paths.IMESH: FakeImesh(tmp_path, "--bake-seconds", "1.0")}
+        async with manager(tmp_path, adapters) as pm:
+            async def asked() -> list[dict[str, Any]]:
+                listing = await pm.client.get(f"{pm.get(paths.IMESH).base_url}/fake/bakes")
+                return [entry["request"] for entry in listing.json()]
+
+            queue = JobQueue(pm, store, pm.settings, adapters, pm.client)
+            queue.start()
+            job = await queue.submit("projection", "Demo", ids[:4])
+            final, _, _ = await _follow_job(queue, job["id"], pm)
+            assert final["status"] == "done", final
+            job = await queue.submit("projection", "Demo", ids[4:])
+            while len(await asked()) < 5:                                   # the last bake has started
+                await asyncio.sleep(0.05)
+            (folders[4] / "mesh" / "mesh.detail.npz").write_bytes(b"another detail")
+            final, _, _ = await _follow_job(queue, job["id"], pm)
+            assert final["status"] == "done", final
+            requests = await asked()
+            await queue.close()
+
+        def given(index: int) -> tuple[str, str | None]:
+            return requests[index]["high"], requests[index]["detail"]
+
+        own_detail = [str((folder / "mesh" / "mesh.detail.npz").resolve()) for folder in folders]
+        model = [str((folder / "mesh" / "mesh.glb").resolve()) for folder in folders]
+        assert given(0) == (model[0], own_detail[0])
+        assert given(1) == (str((folders[1] / painted).resolve()), own_detail[1])
+        assert given(2) == (model[2], None)
+        assert given(3) == (model[3], own_detail[3])
+        bakes = [store.get_prop("Demo", pid)["projection"] for pid in ids]
+        assert [bake["source_detail"] for bake in bakes] == [detail["file"], detail["file"], None, detail["file"],
+                                                             detail["file"]]
+        assert [bake["stale"] for bake in bakes] == [False, False, False, False, True]
 
     asyncio.run(main())
 

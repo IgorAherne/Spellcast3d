@@ -207,7 +207,8 @@ STAGE_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
         "settings": {"texture_size": TEXTURE_SIZE, "quality": 2, "ray_distance": None, "ao": True, "height": False,
                      "hard_edge_angle": 60, "tangent_basis": "mikk", "normal_y": "opengl",
                      "repack_uvs": True, "export_obj": True, "export_fbx": True},
-        "outputs": {"glb": None, "fbx": None, "obj": None, "maps": [], "source_mesh": None,
+        # source_detail: the model's detail surface the bake took its shape from (projects.model_detail), or None.
+        "outputs": {"glb": None, "fbx": None, "obj": None, "maps": [], "source_mesh": None, "source_detail": None,
                     "source_retopo": None, "stale": False, "stats": None},
     },
 }
@@ -2312,7 +2313,8 @@ class ProjectStore:
         """Shallow-merge a stage result (from an adapter or the imesh viewer) into prop[stage].
 
         A new mesh or low poly makes the prop's projection out of date ("stale") until it is baked
-        again; a projection result says itself whether it is (its inputs may change while it bakes), and
+        again, and so does a mesh patch that gives the model another detail surface or none (model_detail: the bake's
+        shape); a projection result says itself whether it is (its inputs may change while it bakes), and
         drops "painted" and "painted_maps" (set_painted): the new bake's textures are unpainted.
         A new mesh also makes an existing retopo and Omni-Texture stale (Pixal3D always writes mesh/mesh.glb, so
         their source path alone cannot tell) until a new one arrives. A new Omni-Texture makes the bake stale too
@@ -2354,6 +2356,7 @@ class ProjectStore:
             was_used = omnitexture_used(prop)
             was_current = refinements(block)[1]
             was_detail = (block.get("detail") or {}).get("file") if isinstance(block.get("detail"), dict) else None
+            shape_was = model_detail(block) if stage == "mesh" else None
             block.update(patch)
             prop[stage] = block
             if stage == "mesh" and "glb" in patch and "imported" not in patch:
@@ -2392,6 +2395,8 @@ class ProjectStore:
             if stage != "projection" and _PROJECTION_INPUTS.get(stage) in patch and prop["projection"].get("glb") \
                     and (stage != "omnitexture" or was_used or omnitexture_used(prop)):   # one not used changes no bake
                 prop["projection"]["stale"] = True
+            if stage == "mesh" and model_detail(block) != shape_was and prop["projection"].get("glb"):
+                prop["projection"]["stale"] = True      # the bake's shape came from another file
             if stage == "retopo" and "obj" in patch:
                 block["stale"] = False
                 block["accepted"] = patch.get("accepted") is True
