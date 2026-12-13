@@ -1568,9 +1568,27 @@ async function loadGlb(url, manager, onProgress) {
   gltf.scene.traverse((o) => {
     for (const m of o.isMesh ? [o.material].flat() : []) {
       if (m.userData.spellcast?.tangent_basis === 'mikk' && m.normalMap) patchMikk(m);
+      blendWithDepth(m);
     }
   });
   return gltf.scene;
+}
+
+// Below this alpha a texel changes no 8-bit colour it is blended over (half a step): blendWithDepth leaves it out.
+const CLEAR_ALPHA = 0.5 / 255;
+
+/**
+ * A blended material (glTF BLEND; any other is left as it is) made to write depth, so that the model's near surfaces
+ * hide its far ones: three.js blends without depth writes and draws a mesh's triangles in the file's order, so a far
+ * triangle drawn after a near one covered it and the model looked inside out. A see-through surface still shows what
+ * was drawn before it: the opaque models, other meshes (three.js sorts them back to front) and the back faces of a
+ * double-sided material (drawn in a pass of their own, first); of its own front faces, only those the file lists
+ * earlier. A texel clear enough to show nothing (CLEAR_ALPHA) writes no depth, so a hole stays a hole.
+ */
+export function blendWithDepth(material) {
+  if (!material.transparent) return;
+  material.depthWrite = true;
+  material.alphaTest = Math.max(material.alphaTest, CLEAR_ALPHA);
 }
 
 const WIRE = { color: 0x12151c, opacity: 0.85 };
