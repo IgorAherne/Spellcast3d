@@ -2930,16 +2930,19 @@ def test_both_paths_hand_the_decoded_mesh_to_pixal3d_glb_with_the_launchers_sett
     assert server.glb_steps(px, mesh, layout, 1536, req.model_copy(update={"geometry": "hi3d",
                                                                            "detail_path": "o.detail.npz"}),
                             True, 0, False, False) == "steps"
+    faces = server.detail_faces         # (the engine's rule where the fork is importable, else 0)
     assert taken == [
         ((px, mesh, layout, 1408, 250_000, 4096, "o.glb", True, 2, True, server.GLB_ROTATION, server.streak_warning),
-         {"views": 2, "inline": False, "work_folder": None, "remesh": True, "detail_path": None}),
+         {"views": 2, "inline": False, "work_folder": None, "remesh": True, "detail_path": None,
+          "detail_faces": faces(1408)}),
         ((px, mesh, layout, 1024, 250_000, 4096, "o.glb", False, 0, False, server.GLB_ROTATION,
           server.streak_warning), {"views": 0, "inline": True, "work_folder": None, "remesh": True,
-                                   "detail_path": None}),
+                                   "detail_path": None, "detail_faces": faces(1024)}),
         # a closed surface (a refiner's mesh: the engine's DecodedMesh.closed) is not remeshed (pixal3d_glb's
         # docstring says why); the model's detail surface goes where the request says
         ((px, mesh, layout, 1536, 250_000, 4096, "o.glb", True, 0, False, server.GLB_ROTATION, server.streak_warning),
-         {"views": 2, "inline": False, "work_folder": None, "remesh": False, "detail_path": "o.detail.npz"})]
+         {"views": 2, "inline": False, "work_folder": None, "remesh": False, "detail_path": "o.detail.npz",
+          "detail_faces": faces(1536)})]
 
 
 def test_the_finish_hook_hands_the_engine_the_steps_that_write_the_glb(tmp_path: Path,

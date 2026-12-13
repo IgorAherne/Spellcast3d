@@ -1209,8 +1209,51 @@ def test_a_refiners_mesh_is_written_as_the_models_detail_surface_beside_the_same
 
     monkeypatch.setattr(detailfile, "write", full)
     failed_file, failed_result, _ = made("full", True)
-    assert failed_file == plain_file and failed_result == plain_result
+    assert failed_file == plain_file and failed_result == {**plain_result, "warning": glbmod.DETAIL_MISSING}
     assert not (tmp_path / "full" / "mesh" / "mesh.detail.npz").exists()
+
+
+def test_pixal3d_decoded_mesh_is_kept_as_the_detail_surface_beside_the_same_glb(
+        fakes: Fakes, staged_types: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Pixal3D prop (remeshed) with a detail_path and detail_faces: its decoded mesh, wound one way and reduced to
+    detail_faces by cumesh on the card before the remesh, is written there; the GLB is byte for byte the one made
+    without it. Without detail_faces (a fork from before them) none is made; where cumesh fails on it (the card's
+    memory) the same GLB comes out, without a detail, and the artist is told (DETAIL_MISSING)."""
+    import detailfile
+
+    def made(name: str, detail_faces: int) -> tuple[bytes, dict, Any]:
+        out = tmp_path / name / "mesh" / "mesh.glb"
+        out.parent.parent.mkdir()
+        mesh = decoded()
+        steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
+                                    ROTATION, streak(None), types=staged_types,
+                                    detail_path=str(out.parent / "mesh.detail.npz"), detail_faces=detail_faces)
+        with CardMode():
+            result = glbmod.run_all(steps)
+        return out.read_bytes(), result, mesh
+
+    plain_file, plain_result, _ = made("none-asked", 0)
+    assert "detail_faces" not in plain_result and not (tmp_path / "none-asked" / "mesh" / "mesh.detail.npz").exists()
+    with_file, result, mesh = made("with", 10 ** 9)
+    assert with_file == plain_file and result["detail_faces"] > 0
+    assert result == {**plain_result, "detail_faces": result["detail_faces"]}
+    points, faces = detailfile.read(tmp_path / "with" / "mesh" / "mesh.detail.npz")
+    assert len(faces) == result["detail_faces"]
+
+    import cumesh
+
+    unify, calls = cumesh.CuMesh.unify_face_orientations, []
+
+    def no_room(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:             # (the detail's, before the remesh; the clean-up's after it run as ever)
+            raise RuntimeError("CUDA out of memory (cumesh)")
+        return unify(self, *args, **kwargs)
+
+    monkeypatch.setattr(cumesh.CuMesh, "unify_face_orientations", no_room)
+    failed_file, failed_result, _ = made("no-room", 10 ** 9)
+    assert failed_file == plain_file and "detail_faces" not in failed_result
+    assert failed_result["warning"].endswith(glbmod.DETAIL_MISSING)
 
 
 class _HoleMesh:
