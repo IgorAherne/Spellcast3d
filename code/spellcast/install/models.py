@@ -559,11 +559,12 @@ def hi3d_code() -> Path:
 
 # Direct3D-V3 (DreamTech, MIT): 3D-Refine's default refiner (projects.DEFAULT_REFINER). A download of its own, asked
 # for when the artist first picks it or refines with it ("direct3d": its 1024 and 1536 stages, the picture encoder,
-# the shape encoder where Hi3D's download has not brought it) and when Bold is first picked ("direct3d_bold": the 512 stage Bold starts from), into
-# models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT; their README beside them) and
-# DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside it). Each file: (bytes,
-# SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release while one is empty. The
-# copies are the assets of the Direct3D-V3 fork's "weights" release, whose text says where each file comes from.
+# the shape encoder where Hi3D's download has not brought it) and when Bold is first picked ("direct3d_bold": the 512
+# stage Bold starts from), into models/direct3d: the stages as int8 weights (w8g32, packaged by @MostAadTech, MIT;
+# their README beside them) and DINOv3 ViT-H+/16 as an fp16 copy (Meta, the DINOv3 License, whose text must lie beside
+# it). Each file: (bytes, SHA-256, the address of Spellcast3D's copy); prepare_release.py check refuses a release
+# while one is empty. The copies are the assets of the Direct3D-V3 fork's "weights" release, whose text says where
+# each file comes from.
 _D3D = paths.DIRECT3D_STAGES
 _D3D_COPIES = "https://github.com/IgorAherne/Direct3D-V3/releases/download/weights/"
 DIRECT3D_FILES: dict[str, tuple[int, str, str]] = {
