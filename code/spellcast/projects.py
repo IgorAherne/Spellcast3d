@@ -45,7 +45,7 @@ import unicodedata
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import IO, Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 from . import glbshape, paths
@@ -324,6 +324,10 @@ UNSCULPTED = "unsculpted.glb"
 # model made anew.
 UNREFINED = "unrefined.glb"
 UNREFINED_UNSCULPTED = "unrefined-unsculpted.glb"
+# A model's detail surface (launchers/detailfile.py: the full-detail triangles a refinement starts from and a bake
+# reads its shape from; the GLB is their reduction, the working model) lies beside its GLB under its name (detail_of)
+# and goes wherever the GLB goes.
+DETAIL_SUFFIX = ".detail.npz"
 REFINED_KEPT = "refined-{}.glb".format
 _REFINED_KEPT = re.compile(r"mesh/refined-\d+\.glb")
 # mesh.refined: {"passes": the grids of its passes so far, "sides": the side each read its shape by (refined_sides),
@@ -706,6 +710,16 @@ def parked(index: int) -> str:
     """The name the model `index` (0: the original, n: the n-th pass's) is kept under in the prop's mesh folder while
     another one is the prop's own."""
     return REFINED_KEPT(index) if index else UNREFINED
+
+
+def detail_of(glb: Any) -> Any:
+    """The name of a model's detail surface (launchers/detailfile.py) beside its GLB `glb`: mesh/mesh.glb ->
+    mesh/mesh.detail.npz, mesh/refined-2.glb -> mesh/refined-2.detail.npz. A str gives a str, a path a path of its
+    kind."""
+    if isinstance(glb, PurePath):
+        return glb.with_name(detail_of(glb.name))
+    name = str(glb)
+    return (name[:-len(".glb")] if name.endswith(".glb") else name) + DETAIL_SUFFIX
 
 
 def _parked_unsculpted(index: int) -> str:
