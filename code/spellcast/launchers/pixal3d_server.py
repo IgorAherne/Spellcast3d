@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import gc
 import importlib
+import importlib.util
 import inspect
 import json
 import math
@@ -1689,11 +1690,7 @@ def engine_options(models_root: Path, spill: bool = False) -> Any:
     snapshot = pixal3d_mv.snapshot_dir(models_root)
     if snapshot is None:
         raise FileNotFoundError(f"Pixal3D's model files in {Path(models_root) / pixal3d_mv.REPO_CACHE}")
-    small_paths = builders.default_paths(Path(models_root))
-    moge = moge_checkpoint(Path(models_root))
-    if moge is not None:        # a fresh install's MoGe-2 lies where the builders do not look (moge_checkpoint)
-        small_paths = dataclasses.replace(small_paths, moge=str(moge))
-    small = builders.default_builders(small_paths)
+    small = builders.default_builders(builders.default_paths(Path(models_root)))
     options = staged_module().EngineOptions
     extra = spill_option(options, spill)
     if "hi3d" in {f.name for f in dataclasses.fields(options)}:
@@ -2638,41 +2635,30 @@ READ_AHEAD_SPARE_BYTES = 1536 << 20  # RAM that must stay available beside a net
                                      # (the staged loader's rule)
 
 
-def first_networks(models: Path, first_job: str) -> list[list[Path]]:
-    """The weights files of the networks a batch loads first, as engine_options gives them to staged/builders.py
-    under the models folder, each in a list of its own in the order the read ahead takes them beside the libraries:
-    background removal (with cuDNN after it), MoGe-2 when the first job is a single picture's (moge_checkpoint),
-    DINOv3 (cuBLAS after it). Files that are not there are left out."""
+def first_networks(models: Path, first_job: str, repo: Path) -> list[list[Path]]:
+    """The weights files of the networks a batch loads first, as staged/builders.py finds them under the models
+    folder, each in a list of its own in the order the read ahead takes them beside the libraries: background
+    removal (with cuDNN after it), MoGe-2 when the first job is a single picture's (engine_moge_checkpoint), DINOv3
+    (cuBLAS after it). Files that are not there are left out."""
     rembg, dino = models / "RMBG-2.0" / "model.safetensors", models / "dinov3" / "model.safetensors"
-    moge = moge_checkpoint(models) if first_job == "single" else None
+    moge = engine_moge_checkpoint(repo, models) if first_job == "single" else None
     return [[path] if path is not None and path.is_file() else [] for path in (rembg, moge, dino)]
 
 
-# MoGe-2's checkpoint under the models folder, where the installer puts it (install/models.py moge_manifest: Microsoft's
-# repository at the pinned commit, in the HuggingFace cache) or where an older install has it (MOGE_OLD_HF_REPO, the
-# repository it came from before it moved: the same file). test_pixal3d_launcher.py holds these to the installer's.
-MOGE_PINNED = "hub/models--microsoft--moge-2-vitl/snapshots/5d29d9b5bfe84bf9bb6426e0222894818865d5a8/model.pt"
-MOGE_OLD_REPO = "hub/models--Ruicheng--moge-2-vitl"
-MOGE_BYTES = 1_305_030_700
-
-
-def moge_checkpoint(models: Path) -> Path | None:
-    """MoGe-2's model.pt under the models folder at its size, as the installer's models.moge_checkpoint finds it: the
-    pinned one, else an older install's (refs/main's snapshot, then any snapshot that holds it); None when neither is
-    there. The staged engine's builders know the older place alone, so engine_options gives them this file."""
-    old = models / MOGE_OLD_REPO
+def engine_moge_checkpoint(repo: Path, models: Path) -> Path | None:
+    """MoGe-2's checkpoint under the models folder as the fork finds it (pixal3d/utils/local_models.py
+    moge_checkpoint, which staged/builders.py asks too), or None. The module is loaded from its file: it needs the
+    standard library alone, while importing it through the pixal3d package would import torch and the whole
+    pipeline before the read ahead starts (and the fork is not on the import path yet). A checkout without it: None."""
     try:
-        commit = (old / "refs" / "main").read_text(encoding="utf-8").strip()
-    except OSError:
-        commit = ""
-    others = sorted((old / "snapshots").glob("*/model.pt"), reverse=True) if old.is_dir() else []
-    for path in (models / MOGE_PINNED, *([old / "snapshots" / commit / "model.pt"] if commit else []), *others):
-        try:
-            if os.stat(path).st_size == MOGE_BYTES:
-                return path
-        except OSError:
-            pass
-    return None
+        spec = importlib.util.spec_from_file_location("spellcast_pixal3d_local_models",
+                                                      Path(repo) / "pixal3d" / "utils" / "local_models.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        found = module.moge_checkpoint(str(models / "hub"))
+    except (OSError, AttributeError, ImportError, SyntaxError):
+        return None
+    return Path(found) if found else None
 
 
 def _low_io_priority(handle: Any) -> None:
@@ -2850,7 +2836,7 @@ def main() -> int:
         print(f"[spellcast] Pixal3D's AI models folder is missing ({models}). " + MODELS_MISSING, flush=True)
         return 2
     torch_home = configure_env(repo, low_vram, args.attn_backend, args.sage, args.int8, args.coarse_exact)
-    read_ahead_libraries(first_networks(models, args.first_job))     # beside the imports below
+    read_ahead_libraries(first_networks(models, args.first_job, repo))     # beside the imports below
     print(f"[spellcast] Starting Pixal3D from {repo} on {args.host}:{args.port} (attention {args.attn_backend}). "
           "Its models are read from disk when a 3D model needs them." + fp16acc_note(), flush=True)
     os.chdir(repo)   # app.py mounts StaticFiles("assets") relative to the working directory

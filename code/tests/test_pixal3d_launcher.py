@@ -3047,73 +3047,47 @@ def test_the_finish_hooks_steps_take_the_bar_from_the_decode_to_the_end() -> Non
 
 def test_the_launcher_finds_moge_where_a_fresh_install_and_an_older_one_put_it(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """MoGe-2's checkpoint: the installer's pinned place (Microsoft's repository) on a fresh install, an older install's
-    copy from the repository it moved away from, even where refs/main there names the commit that holds no weights;
-    a file of another size, or none, is no checkpoint. The launcher's names are the installer's."""
-    from spellcast.install import models as install_models
-
-    assert server.MOGE_PINNED == "hub/" + next(iter(install_models.moge_manifest()))
-    assert server.MOGE_OLD_REPO == "hub/" + install_models.hf_repo_folder(Path(), install_models.MOGE_OLD_HF_REPO).name
-    assert server.MOGE_BYTES == install_models.MOGE_PIN[0]
-    monkeypatch.setattr(server, "MOGE_BYTES", 4)
-    fresh, older, empty = tmp_path / "fresh", tmp_path / "older", tmp_path / "empty"
-    (fresh / server.MOGE_PINNED).parent.mkdir(parents=True)
-    (fresh / server.MOGE_PINNED).write_bytes(b"moge")
-    assert server.moge_checkpoint(fresh) == fresh / server.MOGE_PINNED
-    old = older / server.MOGE_OLD_REPO
-    (old / "snapshots" / "old").mkdir(parents=True)
-    (old / "snapshots" / "old" / "model.pt").write_bytes(b"moge")
-    (old / "snapshots" / "moved").mkdir(parents=True)
-    (old / "snapshots" / "moved" / "README.md").write_bytes(b"#")
-    (old / "refs").mkdir()
-    (old / "refs" / "main").write_text("moved", encoding="utf-8")
-    assert server.moge_checkpoint(older) == old / "snapshots" / "old" / "model.pt"
-    assert server.first_networks(older, "single")[1] == [old / "snapshots" / "old" / "model.pt"]
-    (empty / server.MOGE_PINNED).parent.mkdir(parents=True)
-    (empty / server.MOGE_PINNED).write_bytes(b"cut")                # an interrupted copy: another size
-    assert server.moge_checkpoint(empty) is None and server.moge_checkpoint(tmp_path / "nowhere") is None
-
-
-def test_the_engines_builders_get_moge_from_a_fresh_installs_place(tmp_path: Path,
-                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fork's builders look for MoGe-2 in the older install's place alone: engine_options hands them the file
-    moge_checkpoint finds, and leaves their own choice where it finds none."""
-    @dataclasses.dataclass(frozen=True)
-    class ModelPaths:
-        rembg: str
-        moge: str
-
-    builders = types.ModuleType("pixal3d.staged.builders")
-    builders.default_paths = lambda root: ModelPaths(rembg=str(root / "RMBG-2.0"), moge=str(root / "theirs.pt"))
-    builders.default_builders = lambda paths_: {"paths": paths_}
-    staged = types.ModuleType("pixal3d.staged")
-    staged.builders = builders
-    monkeypatch.setitem(sys.modules, "pixal3d", types.ModuleType("pixal3d"))
-    monkeypatch.setitem(sys.modules, "pixal3d.staged", staged)
-    monkeypatch.setitem(sys.modules, "pixal3d.staged.builders", builders)
-
-    @dataclasses.dataclass
-    class EngineOptions:
-        pipeline_dir: Path
-        builders: dict
-
-    monkeypatch.setattr(server, "staged_module", lambda: types.SimpleNamespace(EngineOptions=EngineOptions))
-    monkeypatch.setattr(server, "MOGE_BYTES", 4)
-    models = tmp_path / "models"
-    (models / mv.REPO_CACHE / "snapshots" / "abc").mkdir(parents=True)
-    (models / mv.REPO_CACHE / "refs").mkdir()
-    (models / mv.REPO_CACHE / "refs" / "main").write_text("abc", encoding="utf-8")
-    assert server.engine_options(models).builders["paths"].moge == str(models / "theirs.pt")
-    (models / server.MOGE_PINNED).parent.mkdir(parents=True)
-    (models / server.MOGE_PINNED).write_bytes(b"moge")
-    assert server.engine_options(models).builders["paths"].moge == str(models / server.MOGE_PINNED)
+    """The read ahead's MoGe-2 checkpoint is the fork's answer (pixal3d/utils/local_models.py, which its builders ask
+    too), loaded from the file without the pixal3d package: the installer's pinned place on a fresh install, an older
+    install's copy from the repository MoGe-2 moved away from, even where refs/main there names the commit without
+    weights; a file of another size, or none, is no checkpoint; a checkout without the module gives none. The fork's
+    module runs here as it is, with the checkpoint's size set to the stand-in's."""
+    fork = paths.PIXAL3D_DIR / "pixal3d" / "utils" / "local_models.py"
+    if not fork.is_file():
+        pytest.skip(f"the Pixal3D checkout is not here ({fork})")
+    source = fork.read_text(encoding="utf-8")
+    size = next(line for line in source.splitlines() if line.startswith("MOGE_SIZE = "))
+    repo = tmp_path / "repo"
+    (repo / "pixal3d" / "utils").mkdir(parents=True)
+    (repo / "pixal3d" / "utils" / "local_models.py").write_text(source.replace(size, "MOGE_SIZE = 4"), encoding="utf-8")
+    assert "torch" not in source and "import pixal3d" not in source, "the read ahead runs before the heavy imports"
+    lm = server.engine_moge_checkpoint                              # (repo, models folder)
+    fresh, older, cut = tmp_path / "fresh", tmp_path / "older", tmp_path / "cut"
+    pinned = fresh / "hub" / "models--microsoft--moge-2-vitl" / "snapshots" / \
+        "5d29d9b5bfe84bf9bb6426e0222894818865d5a8" / "model.pt"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_bytes(b"moge")
+    assert lm(repo, fresh) == pinned and server.first_networks(fresh, "single", repo)[1] == [pinned]
+    old = older / "hub" / "models--Ruicheng--moge-2-vitl"
+    for rel, data in (("snapshots/old/model.pt", b"moge"), ("snapshots/moved/README.md", b"#"),
+                      ("refs/main", b"moved")):
+        (old / rel).parent.mkdir(parents=True, exist_ok=True)
+        (old / rel).write_bytes(data)
+    assert lm(repo, older) == old / "snapshots" / "old" / "model.pt"
+    assert server.first_networks(older, "single", repo)[1] == [old / "snapshots" / "old" / "model.pt"]
+    cut_file = cut / pinned.relative_to(fresh)
+    cut_file.parent.mkdir(parents=True)
+    cut_file.write_bytes(b"cut")                                    # an interrupted copy: another size
+    assert lm(repo, cut) is None and lm(repo, tmp_path / "nowhere") is None
+    assert lm(tmp_path / "no-fork", fresh) is None and server.first_networks(fresh, "single", tmp_path)[1] == []
 
 
 def test_the_read_ahead_takes_the_first_networks_in_their_order_and_holds_while_the_engine_reads(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The launcher's read-ahead starts with the networks a batch loads first (background removal, MoGe-2 for a
     single picture's job, DINOv3), and it waits while the engine reads a network (net_load .. net_ready)."""
-    monkeypatch.setattr(server, "MOGE_BYTES", 10)
+    moge = "hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"   # the fork's answer: test above
+    monkeypatch.setattr(server, "engine_moge_checkpoint", lambda repo, models_: models_ / moge)
     models = tmp_path / "models"
     for relative in ("RMBG-2.0/model.safetensors", "dinov3/model.safetensors",
                      "hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"):
@@ -3121,12 +3095,12 @@ def test_the_read_ahead_takes_the_first_networks_in_their_order_and_holds_while_
         (models / relative).write_bytes(b"x" * 10)
     (models / "hub/models--Ruicheng--moge-2-vitl/refs").mkdir(parents=True)
     (models / "hub/models--Ruicheng--moge-2-vitl/refs/main").write_text("abc", encoding="utf-8")
-    single = server.first_networks(models, "single")
+    single = server.first_networks(models, "single", tmp_path)
     assert [[path.relative_to(models).as_posix() for path in step] for step in single] == [
         ["RMBG-2.0/model.safetensors"], ["hub/models--Ruicheng--moge-2-vitl/snapshots/abc/model.pt"],
         ["dinov3/model.safetensors"]]
-    assert server.first_networks(models, "multi")[1] == []
-    assert server.first_networks(tmp_path / "nowhere", "single") == [[], [], []]
+    assert server.first_networks(models, "multi", tmp_path)[1] == []
+    assert server.first_networks(tmp_path / "nowhere", "single", tmp_path) == [[], [], []]
 
     gate = server.ReadAheadGate()
     gate.wait()                                                     # open: no wait

@@ -5177,6 +5177,41 @@ def the_engine_tells_loader_and_store_what_the_specification_says() -> None:
 
 
 @test
+def the_builders_find_moge_where_a_fresh_install_and_an_older_one_put_it() -> None:
+    """default_paths' MoGe-2 checkpoint, by utils/local_models.moge_checkpoint: install.py's pinned place (Microsoft's
+    repository) first; else an older install's copy from the repository it moved away from, even where refs/main there
+    names its commit without weights; the pinned place, missing, when it is in neither or a copy has another size."""
+    from pixal3d.staged import builders
+    from pixal3d.utils import local_models
+
+    size = local_models.MOGE_SIZE
+    local_models.MOGE_SIZE = 4
+    try:
+        fresh, older, cut = SCRATCH / "moge-fresh", SCRATCH / "moge-older", SCRATCH / "moge-cut"
+        pinned = Path(local_models.moge_pinned_path(str(fresh / "hub")))
+        assert builders.default_paths(fresh).moge == str(pinned) and not pinned.exists()
+        pinned.parent.mkdir(parents=True)
+        pinned.write_bytes(b"moge")
+        assert builders.default_paths(fresh).moge == str(pinned)
+        old = older / "hub" / "models--Ruicheng--moge-2-vitl"
+        for rel, data in (("snapshots/old/model.pt", b"moge"), ("snapshots/moved/README.md", b"#"),
+                          ("refs/main", b"moved")):
+            (old / rel).parent.mkdir(parents=True, exist_ok=True)
+            (old / rel).write_bytes(data)
+        assert builders.default_paths(older).moge == str(old / "snapshots" / "old" / "model.pt")
+        (Path(local_models.moge_pinned_path(str(older / "hub"))).parent).mkdir(parents=True)
+        Path(local_models.moge_pinned_path(str(older / "hub"))).write_bytes(b"moge")
+        assert builders.default_paths(older).moge == local_models.moge_pinned_path(str(older / "hub"))
+        cut_file = Path(local_models.moge_pinned_path(str(cut / "hub")))
+        cut_file.parent.mkdir(parents=True)
+        cut_file.write_bytes(b"mo")                                 # an interrupted copy
+        assert local_models.moge_checkpoint(str(cut / "hub")) is None    # not counted as there ...
+        assert builders.default_paths(cut).moge == str(cut_file)          # ... the place install.py fetches it to
+    finally:
+        local_models.MOGE_SIZE = size
+
+
+@test
 def fp16_accumulation_is_off_by_default_and_only_on_the_ampere_profile() -> None:
     """PIXAL3D_FP16ACC (modules/fp16acc.py, an opt-in precision change): unset or off, the engine's convert hook
     hands a flow back untouched (the same modules: the bf16 layers' bits); on, it converts nothing on the turing and
