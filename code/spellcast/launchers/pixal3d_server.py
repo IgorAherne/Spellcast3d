@@ -1564,20 +1564,7 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
                                     views=views, inline=inline, work_folder=work_folder, remesh=remesh,
-                                    detail_path=getattr(req, "detail_path", None),
-                                    detail_faces=detail_faces(resolution))
-
-
-def detail_faces(resolution: int) -> int:
-    """The faces a model's detail surface is reduced to at the grid `resolution`: the engine's own rule
-    (pixal3d.staged.refine.detail_faces, which reduces a refiner's mesh to them), so Pixal3D's decoded mesh gets as
-    many; 0 with a fork from before detail surfaces (a Pixal3D prop then gets none)."""
-    try:
-        from pixal3d.staged import refine
-    except Exception:  # noqa: BLE001 - no engine on the path (a check), or one that cannot be imported here
-        return 0
-    rule = getattr(refine, "detail_faces", None)
-    return int(rule(int(resolution))) if rule is not None else 0
+                                    detail_path=getattr(req, "detail_path", None))
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:

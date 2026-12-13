@@ -1203,6 +1203,12 @@ def test_a_refiners_mesh_is_written_as_the_models_detail_surface_beside_the_same
     span = float((turned.max(0) - turned.min(0)).max())
     gap = np.abs(np.sort(points.astype(np.float64), axis=0) - np.sort(turned[np.unique(mesh.faces.numpy())], axis=0))
     assert gap.max() <= span / detailfile.STEPS + 1e-6
+    # every triangle wound as the engine handed it over (the GLB's turn is a rotation: refine.facing_out holds)
+    def volume(p: Any, f: Any) -> float:
+        p = np.asarray(p, dtype=np.float64)
+        return float(np.einsum("ij,ij->i", p[f[:, 0]], np.cross(p[f[:, 1]], p[f[:, 2]])).sum() / 6)
+
+    assert volume(points, faces) == pytest.approx(volume(turned, mesh.faces.numpy()), rel=1e-3, abs=1e-9)
     # the disk is full
     def full(*args: Any, **kwargs: Any) -> None:
         raise OSError(28, "No space left on device")
@@ -1213,102 +1219,21 @@ def test_a_refiners_mesh_is_written_as_the_models_detail_surface_beside_the_same
     assert not (tmp_path / "full" / "mesh" / "mesh.detail.npz").exists()
 
 
-def test_pixal3d_decoded_mesh_is_kept_as_the_detail_surface_beside_the_same_glb(
-        fakes: Fakes, staged_types: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A Pixal3D prop (remeshed) with a detail_path and detail_faces: its decoded mesh, wound one way and reduced to
-    detail_faces by cumesh on the card before the remesh, is written there; the GLB is byte for byte the one made
-    without it. Without detail_faces (a fork from before them) none is made; where cumesh fails on it (the card's
-    memory) the same GLB comes out, without a detail, and the artist is told (DETAIL_MISSING)."""
-    import detailfile
-
-    def made(name: str, detail_faces: int) -> tuple[bytes, dict, Any]:
+def test_a_pixal3d_model_keeps_no_detail_surface(fakes: Fakes, staged_types: Any, tmp_path: Path) -> None:
+    """A Pixal3D prop (remeshed) keeps no detail surface, whatever the request names: none is written, the result and
+    the GLB are those of a request that names none, and the artist is told nothing (its GLB is its shape)."""
+    def made(name: str, detail: bool) -> tuple[bytes, dict]:
         out = tmp_path / name / "mesh" / "mesh.glb"
         out.parent.parent.mkdir()
-        mesh = decoded()
-        steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
-                                    ROTATION, streak(None), types=staged_types,
-                                    detail_path=str(out.parent / "mesh.detail.npz"), detail_faces=detail_faces)
+        steps = glbmod.finish_steps(Px(), decoded(), LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0,
+                                    False, ROTATION, streak(None), types=staged_types,
+                                    detail_path=str(out.parent / "mesh.detail.npz") if detail else None)
         with CardMode():
             result = glbmod.run_all(steps)
-        return out.read_bytes(), result, mesh
+        return out.read_bytes(), result
 
-    plain_file, plain_result, _ = made("none-asked", 0)
-    assert "detail_faces" not in plain_result and not (tmp_path / "none-asked" / "mesh" / "mesh.detail.npz").exists()
-    with_file, result, mesh = made("with", 10 ** 9)
-    assert with_file == plain_file and result["detail_faces"] > 0
-    assert result == {**plain_result, "detail_faces": result["detail_faces"]}
-    points, faces = detailfile.read(tmp_path / "with" / "mesh" / "mesh.detail.npz")
-    assert len(faces) == result["detail_faces"]
-
-    import cumesh
-
-    unify, calls = cumesh.CuMesh.unify_face_orientations, []
-
-    def no_room(self: Any, *args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:             # (the detail's, before the remesh; the clean-up's after it run as ever)
-            raise RuntimeError("CUDA out of memory (cumesh)")
-        return unify(self, *args, **kwargs)
-
-    monkeypatch.setattr(cumesh.CuMesh, "unify_face_orientations", no_room)
-    failed_file, failed_result, _ = made("no-room", 10 ** 9)
-    assert failed_file == plain_file and "detail_faces" not in failed_result
-    assert failed_result["warning"].endswith(glbmod.DETAIL_MISSING)
-
-
-def _ball(n: int = 12, centre: tuple = (0.0, 0.0, 0.0), radius: float = 0.2) -> tuple:
-    """A closed ball wound outward (a UV sphere welded at its poles)."""
-    rings = [(np.cos(t), np.sin(t)) for t in np.linspace(0, np.pi, n + 1)[1:-1]]
-    points = [[0, radius, 0]] + [[radius * s * np.cos(p), radius * c, radius * s * np.sin(p)]
-                                 for c, s in rings for p in np.linspace(0, 2 * np.pi, 2 * n, endpoint=False)] \
-        + [[0, -radius, 0]]
-    m = 2 * n
-    faces = [[0, 1 + (j + 1) % m, 1 + j] for j in range(m)]
-    for i in range(len(rings) - 1):
-        for j in range(m):
-            a, b = 1 + i * m + j, 1 + i * m + (j + 1) % m
-            faces += [[a, b, b + m], [a, b + m, a + m]]
-    last = len(points) - 1
-    faces += [[last, 1 + (len(rings) - 1) * m + j, 1 + (len(rings) - 1) * m + (j + 1) % m] for j in range(m)]
-    return np.asarray(points) + np.asarray(centre), np.asarray(faces)
-
-
-def test_a_detail_surface_faces_out_and_its_pockets_face_their_voids() -> None:
-    """outward: a model's skin (its largest part) wound inward comes back turned over as a whole, so its skin faces
-    out and a closed pocket inside it (wound towards its void, as marching cubes wind one) keeps facing the void; a
-    surface facing out stays the array it was. The detail writer runs every detail through it."""
-    def volume(v: Any, f: Any) -> float:
-        return float(np.einsum("ij,ij->i", v[f[:, 0]], np.cross(v[f[:, 1]], v[f[:, 2]])).sum() / 6)
-
-    skin_v, skin_f = _ball(n=16, radius=0.4)
-    pocket_v, pocket_f = _ball(n=6, centre=(0.1, 0.05, 0), radius=0.05)
-    vertices = np.concatenate((skin_v, pocket_v))
-    good = np.concatenate((skin_f, pocket_f[:, [0, 2, 1]] + len(skin_v)))        # skin out, pocket towards its void
-    same, none = glbmod.outward(vertices, good)
-    assert same is good and none == 0, "a pocket is not turned by a test of its own"
-    out, turned = glbmod.outward(vertices, good[:, [0, 2, 1]])                    # the whole wound inward
-    assert turned == len(good) and np.array_equal(out, good)
-    assert volume(skin_v, out[:len(skin_f)]) > 0 and volume(pocket_v - pocket_v.mean(0),
-                                                            out[len(skin_f):] - len(skin_v)) < 0
-
-
-def test_a_detail_written_inward_comes_out_facing_out(fakes: Fakes, staged_types: Any, tmp_path: Path) -> None:
-    """A refiner's mesh handed over wound inward: its detail file faces out (the writer's promise), while the GLB is
-    the same file as from the mesh as it came."""
-    import detailfile
-
-    out = tmp_path / "in" / "mesh" / "mesh.glb"
-    out.parent.mkdir(parents=True)
-    mesh = decoded()
-    mesh.faces = mesh.faces[:, [0, 2, 1]].contiguous()
-    steps = glbmod.finish_steps(Px(), mesh, LAYOUT, RESOLUTION, DECIMATION, TEXTURE, str(out), False, 0, False,
-                                ROTATION, streak(None), types=staged_types, remesh=False,
-                                detail_path=str(out.parent / "mesh.detail.npz"))
-    with CardMode():
-        glbmod.run_all(steps)
-    points, faces = detailfile.read(out.parent / "mesh.detail.npz")
-    again, turned = glbmod.outward(points, faces)
-    assert turned == 0, "every part of the file faces out already"
+    assert made("asked", True) == made("not-asked", False)
+    assert not (tmp_path / "asked" / "mesh" / "mesh.detail.npz").exists()
 
 
 class _HoleMesh:

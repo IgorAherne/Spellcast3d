@@ -114,8 +114,8 @@ FILL_AFTER_REMESH_PERIMETER = 0.06
 # the same.
 SKINNY_WEIGHT = 1.0
 RASTER_CHUNK = 100000                 # faces rasterized at a time (to_glb's own figure)
-# What the artist is told of a model whose detail surface could not be made or saved (the card's memory, a full disk):
-# it is made all the same, and its own mesh is what a refinement starts from and a bake reads.
+# What the artist is told of a refined model whose detail surface could not be saved (a full disk): it is made all the
+# same, and its own mesh is what a refinement starts from and a bake reads.
 DETAIL_MISSING = ("Its full-detail surface could not be kept, so refining and baking this model use the mesh "
                   "you see.")
 # A model made without its texture: the base colour, roughness and metallic of every texel (the page's bare clay,
@@ -136,10 +136,8 @@ HELD = ("bvh", "card_mib")                              # bvh or geometry, when 
 #                                                         for the steps after, and the MiB it takes on the card (the
 #                                                         engine's protocol). With host trees, "bvh" alone: the tree
 #                                                         in RAM, nothing on the card
-DETAIL = ("detail_vertices", "detail_faces")            # geometry, for a Pixal3D prop with a detail_path: its decoded
-#                                                         mesh as the detail surface (CPU), for export to write
 MIB = 1 << 20
-UNWRAPPED =("out_vertices", "out_faces", "out_uvs", "out_normals")      # unwrap
+UNWRAPPED = ("out_vertices", "out_faces", "out_uvs", "out_normals")      # unwrap
 BAKED = ("mask", "texels")                              # bake
 
 
@@ -600,11 +598,9 @@ class _Glb:
     def __init__(self, px: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, views: int, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], inline: bool, types: Any, faces: int = 0,
-                 textured: bool = True, remesh: bool = True, detail_path: str | None = None,
-                 detail_faces: int = 0) -> None:
+                 textured: bool = True, remesh: bool = True, detail_path: str | None = None) -> None:
         self.px = px
         self.detail_path = str(detail_path) if detail_path else None    # the detail surface's file (_write_detail)
-        self.detail_faces = int(detail_faces or 0)      # what Pixal3D's decoded mesh is reduced to for it (_detail_of)
         self.textured = bool(textured)                          # False: no texture volume, flat maps (plain_maps)
         self.remesh = bool(remesh)                              # False: the decoded mesh simplified, not remeshed
         self.faces = int(faces)                                 # of the decoded mesh
@@ -705,14 +701,6 @@ class _Glb:
         # copy back from the card, and no second copy in RAM beside DECODED's until unwrap lets those go.
         source_vertices = decoded_vertices
         source_faces = decoded_faces
-        # Pixal3D's decoded mesh as the model's detail surface (the remesh below makes the working mesh), made from a
-        # CuMesh of its own before the BVH and the remesh take the card (_detail_of)
-        detail = {}
-        if self.remesh:
-            del mesh                        # its buffers go before the detail's and the remesh's allocations
-            torch.cuda.empty_cache()
-            if self.detail_path and self.detail_faces:
-                detail = self._detail_of(cumesh, vertices, faces)
         # Build BVH for the current mesh to guide remeshing - unless the bvh step built it on the worker thread.
         # A host tree is uploaded for this step (a tenth of a second; what the upload takes on the card is inside
         # the hook's reserve, as the build's own upload was); an older cumesh's cuBVH uploads as it is built.
@@ -725,6 +713,8 @@ class _Glb:
         self.report(BARS[1], 2, 6, always=True)
 
         if self.remesh:
+            del mesh                        # its buffers go before the remesh's heavy allocation
+            torch.cuda.empty_cache()
             shell = self._remesh(cumesh, vertices, faces, aabb, grid_size, bvh)
         # The decoded mesh is not needed until the bake. A host tree lets go of its card copy and stays in RAM for
         # the bake (geometry's caller keeps it in the state); an older cumesh's tree is kept on the card for the
@@ -779,37 +769,7 @@ class _Glb:
         return {"source_vertices": source_vertices, "source_faces": source_faces, "num_charts": int(num_charts),
                 "chart_vertices": chart_vertices, "chart_faces": chart_faces,
                 "chart_vertex_offset": chart_vertex_offset, "chart_face_offset": chart_face_offset,
-                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held, **detail}
-
-    def _detail_of(self, cumesh: Any, vertices: Any, faces: Any) -> dict:
-        """Pixal3D's decoded mesh (`vertices`, `faces` on the card) as the model's detail surface: its triangles wound
-        one way (the decode's face every way, patch by patch) and reduced by cumesh to detail_faces, in a CuMesh of
-        its own that is let go of before the BVH and the remesh take the card. -> DETAIL's tensors on the CPU, or
-        nothing where the card has no room for it or it fails: the model is made all the same, without a detail
-        surface (export says so)."""
-        import torch
-
-        began = time.perf_counter()
-        mesh = None
-        try:
-            mesh = cumesh.CuMesh()
-            mesh.init(vertices, faces)
-            mesh.unify_face_orientations()
-            if mesh.num_faces > self.detail_faces:
-                mesh.simplify(self.detail_faces, verbose=False)
-            made_vertices, made_faces = mesh.read()
-            found = {"detail_vertices": made_vertices.cpu(), "detail_faces": made_faces.cpu()}
-            del made_vertices, made_faces
-        except Exception as exc:  # noqa: BLE001 - the card's memory or cumesh: the model is made without one
-            print(f"[spellcast] The model's detail surface could not be made ({str(exc)[:200]}); the model is made "
-                  f"without one.", flush=True)
-            return {}
-        finally:
-            del mesh
-            torch.cuda.empty_cache()
-        print(f"[spellcast] Detail surface: {int(found['detail_faces'].shape[0]):,} faces of the decoded mesh "
-              f"({time.perf_counter() - began:.1f} s).", flush=True)
-        return found
+                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held}
 
     @staticmethod
     def _remesh(cumesh: Any, vertices: Any, faces: Any, aabb: Any, grid_size: Any, bvh: Any) -> list:
@@ -1063,29 +1023,23 @@ class _Glb:
         self._write(state, material)
         # The model's detail surface beside its file (written: its folder is there, and the prop was not deleted)
         faces = self._write_detail(state)
-        _drop(state, SOURCE + DETAIL)
+        _drop(state, SOURCE)
         if faces:
             state["result"]["detail_faces"] = faces
-        elif self.detail_path and (not self.remesh or self.detail_faces):    # (one was asked for and could be made)
+        elif self.detail_path and not self.remesh:      # (a refined model's, asked for and not written)
             said = state["result"].get("warning")
             state["result"]["warning"] = f"{said} {DETAIL_MISSING}" if said else DETAIL_MISSING
 
     def _write_detail(self, state: dict) -> int | None:
-        """The model's detail surface at detail_path (detailfile.py), in the GLB's frame - turned as _write turns the
-        mesh, the engine's fit into the cube taken out -: a refiner's decoded mesh as it came (the engine reduced it to
-        the detail surface's faces already: refine.detail_faces), else what geometry made of Pixal3D's decoded mesh
-        (DETAIL). Every detail file is wound one way and faces out (`outward`, in the GLB's frame):
-        what reads it - the Keep step's given shape, the bake's rays and normals - counts on that and turns nothing
-        itself. -> its faces, or None: none asked for, or it could not be written - the model is made all the
-        same, without one (the next refinement and the bake read its GLB), and the log says why."""
-        if not self.detail_path:
+        """A refined model's detail surface at detail_path (detailfile.py): the refiner's decoded mesh as it came (the
+        engine reduced it to the detail surface's faces and turned it to face out: refine.detail_faces,
+        refine.facing_out), in the GLB's frame - turned as _write turns the mesh (a rotation: no winding changes), the
+        engine's fit into the cube taken out. A Pixal3D model (remeshed) has none: its GLB is its shape. -> its
+        faces, or None: none asked for or none to write, or it could not be written - the model is made all the same,
+        without one (the next refinement and the bake read its GLB), and the log says why."""
+        if not self.detail_path or self.remesh:
             return None
-        if state.get("detail_vertices") is not None:
-            vertices, faces = state["detail_vertices"], state["detail_faces"]
-        elif not self.remesh:
-            vertices, faces = state["source_vertices"], state["source_faces"]
-        else:
-            return None
+        vertices, faces = state["source_vertices"], state["source_faces"]
         import numpy as np
         import detailfile                   # launchers/ (this script's folder)
 
@@ -1097,15 +1051,13 @@ class _Glb:
             points = points[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])      # (_write: y and z swapped, y turned over)
             turn = np.asarray(self.rotation, dtype=np.float64)
             points = points @ turn[:3, :3].T + turn[:3, 3]
-            rows, turned = outward(points, rows)        # (every part facing out: the bake and the Keep step count on it)
             detailfile.write(self.detail_path, points, rows)
         except (OSError, ValueError) as exc:
             print(f"[spellcast] The model's detail surface could not be saved ({exc}); the model is kept without "
                   f"one.", flush=True)
             return None
-        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model"
-              + (f", {turned:,} of them turned to face out" if turned else "")
-              + f" ({time.perf_counter() - began:.1f} s).", flush=True)
+        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model "
+              f"({time.perf_counter() - began:.1f} s).", flush=True)
         return int(len(rows))
 
     def _maps(self, state: dict, pool: Any) -> tuple[Any, Any, Any, Any]:
@@ -1196,37 +1148,6 @@ class _Glb:
         return dict(state["result"])
 
 
-def outward(vertices: Any, faces: Any) -> tuple[Any, int]:
-    """`faces` [F, 3] facing out: the surface wound one way already (a refiner's closed surface; Pixal3D's decode after
-    cumesh's unify_face_orientations), turned over as a whole where its LARGEST connected part - the model's own skin
-    - has a signed volume about its middle below zero, so that a ray from outside meets a front face and a normal
-    points away from the inside. The smaller parts follow the whole: a closed pocket inside the model (marching cubes
-    leave hundreds, each wound towards its void, as it must be) would be turned the wrong way by a test of its own.
-    (The faces, a new array where it was turned; how many faces were turned.)"""
-    import numpy as np
-    from scipy import sparse
-    from scipy.sparse import csgraph
-
-    v = np.asarray(vertices, dtype=np.float64)
-    f = np.asarray(faces)
-    if not len(f):
-        return f, 0
-    n = len(v)
-    rows = np.concatenate((f[:, 0], f[:, 1]))
-    cols = np.concatenate((f[:, 1], f[:, 2]))
-    graph = sparse.coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n)).tocsr()
-    parts, label = csgraph.connected_components(graph, directed=False)
-    part = label[f[:, 0]]
-    counts = np.bincount(part, minlength=parts).astype(np.float64)
-    middle = np.stack([np.bincount(part, weights=v[f[:, 0], k], minlength=parts) for k in range(3)], 1) / \
-        np.maximum(counts, 1)[:, None]
-    a, b, c = (v[f[:, k]] - middle[part] for k in range(3))
-    volume = np.bincount(part, weights=np.einsum("ij,ij->i", a, np.cross(b, c)), minlength=parts)
-    if volume[int(np.argmax(counts))] >= 0:
-        return f, 0
-    return np.ascontiguousarray(f[:, [0, 2, 1]]), int(len(f))
-
-
 def plain_maps(size: int) -> tuple[Any, Any]:
     """The maps of a model made without its texture, `size` a side: its base colour with its alpha (PLAIN_COLOUR,
     opaque) and its metallic-roughness map (green: roughness, blue: metallic), the same in every texel."""
@@ -1254,7 +1175,7 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
                  out_path: str, multi: bool, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], *, views: int = 1, inline: bool = False,
                  types: Any = None, work_folder: Path | str | None = None, remesh: bool = True,
-                 detail_path: str | None = None, detail_faces: int = 0) -> Any:
+                 detail_path: str | None = None) -> Any:
     """The decoded `mesh` (vertices, faces, coords, attrs: the engine's DecodedMesh, or the reference pipeline's
     mesh) -> a FinishSteps whose five steps write the GLB to `out_path` and whose result is what the hub keeps with
     the mesh: {"mode", "views", "warning", "ss_retries", "resolution"} (save_glb's answer and the resolution), and
@@ -1270,10 +1191,9 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     (run_all), so every step reports to_glb's bar and "Saving GLB" as to_glb and save_glb did; under the engine
     only the first step reports (_Glb.report). `types`: what provides FinishSteps and PropFailed (default: the
     fork's pixal3d.staged.types). `remesh`: False for a mesh that is a clean surface already (Hi3D's), which then
-    goes through to_glb's remesh=False branch (see the module's docstring). `detail_path`: where the model's detail
-    surface is written beside the GLB (_Glb._write_detail; None: none), its faces then in the result's
-    "detail_faces"; `detail_faces`: what Pixal3D's decoded mesh is reduced to for it (the engine's
-    refine.detail_faces; 0: a remeshed prop gets none).
+    goes through to_glb's remesh=False branch (see the module's docstring). `detail_path`: where a refined model's
+    detail surface is written beside the GLB (_Glb._write_detail; None, or a remeshed Pixal3D prop: none), its faces
+    then in the result's "detail_faces".
 
     The mesh's tensors are copied to the CPU when they are not there (the reference pipeline's are on the card;
     its caller can let go of them once this returns). `native_mib` is left to the engine (parts.glb_reserve)."""
@@ -1281,8 +1201,7 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     textured = getattr(mesh, "attrs", None) is not None
     glb = _Glb(px, attr_layout, resolution, decimation_target, texture_size, out_path, multi, views, ss_retries,
                blocked, out_of_cube(rotation, getattr(mesh, "cube_scale", 1.0)), streak_warning, inline, types,
-               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh, detail_path=detail_path,
-               detail_faces=detail_faces)
+               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh, detail_path=detail_path)
     state = {"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(),
              "voxels": TextureVoxels(mesh.coords.cpu(), mesh.attrs.cpu(), work_folder) if textured else None}
     known = {f.name for f in dataclasses.fields(types.FinishSteps)}
