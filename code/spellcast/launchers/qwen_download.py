@@ -34,8 +34,9 @@ Exit codes (EXIT_*; spellcast/model_downloads.py repeats them): 0 the files are 
 what arrived is kept), 3 a file arrived in full but is not the pinned one (its SHA-256 differs: a proxy or an antivirus
 may be changing it), 4 the drive is full, 5 the folder cannot be written (access denied: an antivirus, Controlled
 folder access, a read-only folder), 6 a file has no address yet (a build whose own copies are not hosted), 7 the server
-does not give a file out (HTTP 401, 403, 404, 410), 8 this PC refused the server's certificate; 2 is argparse's, a bad
-command line. What happened is printed for the hub's log (model_downloads.MODELS' log names, in code/logs).
+refuses a file (HTTP 401, 403), 8 this PC refused the server's certificate, 9 the server has no such file at its
+address (HTTP 404, 410: models.GONE); 2 is argparse's, a bad command line. What happened is printed for the hub's
+log (model_downloads.MODELS' log names, in code/logs).
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ from spellcast import certs  # noqa: E402
 from spellcast.install import models  # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED, EXIT_NO_SOURCE = 0, 1, 3, 4, 5, 6
-EXIT_NOT_SERVED, EXIT_CERTIFICATE = 7, 8
+EXIT_NOT_SERVED, EXIT_CERTIFICATE, EXIT_GONE = 7, 8, 9
 RETRY_DELAY = 30.0          # seconds before an interrupted download is tried again
 MAX_STALLED_ATTEMPTS = 10   # attempts in a row that brought no new bytes before it gives up
 _DISK_FULL_WINERRORS = {112, 39}    # ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
@@ -148,8 +149,8 @@ def download_one(folder: Path, name: str, pin: tuple[int, str], source: str | tu
             say(f"{e}. A proxy or an antivirus may be changing it.")
             return EXIT_CHECKSUM
         except models.NotServed as e:
-            say(f"{e}: " + ("there is no such file there." if e.code in (404, 410) else "the server refuses it."))
-            return EXIT_NOT_SERVED
+            say(f"{e}: " + ("there is no such file there." if e.gone else "the server refuses it."))
+            return EXIT_GONE if e.gone else EXIT_NOT_SERVED
         except certs.Refused as e:
             say(str(e))
             return EXIT_CERTIFICATE

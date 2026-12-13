@@ -156,7 +156,7 @@ def test_the_full_model_is_there_only_whole(tmp_path: Path, monkeypatch: pytest.
 
 def test_the_exit_codes_are_the_scripts() -> None:
     names = ("EXIT_OK", "EXIT_FAILED", "EXIT_CHECKSUM", "EXIT_DISK_FULL", "EXIT_DENIED", "EXIT_NO_SOURCE",
-             "EXIT_NOT_SERVED", "EXIT_CERTIFICATE")
+             "EXIT_NOT_SERVED", "EXIT_CERTIFICATE", "EXIT_GONE")
     codes = [getattr(qwen_download, name) for name in names]
     assert codes == [getattr(model_downloads, name) for name in names]
     assert len(set(codes)) == len(codes) and 2 not in codes                                   # 2: argparse's
@@ -235,8 +235,8 @@ def test_the_download_runs_once_and_ends_with_the_file(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("code, message", [
     (1, "most often because the internet connection dropped"), (3, "not the expected file"),
-    (4, "ran out of space"), (5, "access denied"), (7, "the server answered that a file is not there"),
-    (8, "refused the security certificate"), (9, "stopped unexpectedly (exit code 9)"),
+    (4, "ran out of space"), (5, "access denied"), (7, "the server refuses to give out a file"),
+    (8, "refused the security certificate"), (9, "no longer exists"), (10, "stopped unexpectedly (exit code 10)"),
     (0, "its file is not there")])
 def test_a_failed_download_says_why_and_continues_when_started_again(tmp_path: Path, code: int, message: str) -> None:
     dl = Download(tmp_path, exit=code, part="some")
@@ -363,6 +363,8 @@ def test_the_script_retries_until_it_stops_getting_anywhere(tmp_path: Path, monk
             raise OSError(f"{dst.name}: Access is denied (0 of 210 bytes)") from PermissionError(13, "Access is denied")
         if outcome == "not there":
             raise models.NotServed(f"{dst.name}: the server answered HTTP 404 for {url}", 404)
+        if outcome == "refused":
+            raise models.NotServed(f"{dst.name}: the server answered HTTP 403 for {url}", 403)
         if outcome == "certificate":
             raise certs.Refused("This computer refused the security certificate of huggingface.co")
         part.unlink(missing_ok=True)
@@ -382,6 +384,8 @@ def test_the_script_retries_until_it_stops_getting_anywhere(tmp_path: Path, monk
     outcomes[:] = ["denied"]                                            # at once: no 10 tries 30 s apart
     assert qwen_download.main(argv) == qwen_download.EXIT_DENIED and not outcomes
     outcomes[:] = ["not there", "done"]                                 # at once, too: no other try changes it
+    assert qwen_download.main(argv) == qwen_download.EXIT_GONE and outcomes == ["done"]
+    outcomes[:] = ["refused", "done"]
     assert qwen_download.main(argv) == qwen_download.EXIT_NOT_SERVED and outcomes == ["done"]
     outcomes[:] = ["certificate", "done"]
     assert qwen_download.main(argv) == qwen_download.EXIT_CERTIFICATE and outcomes == ["done"]
