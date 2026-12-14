@@ -1017,6 +1017,31 @@ def test_the_launcher_refines_the_models_detail_surface_where_it_can_read_it(tmp
     assert "detail" in (server.validate(server.GenerateRequest(**asked, detail_path=str(tmp_path / "o.glb"))) or "")
 
 
+def test_the_launcher_reads_the_given_model_with_the_normals_its_file_holds(tmp_path: Path) -> None:
+    """given_model, for the side of it a refinement kept: a model made here - its file's points as they are (the
+    engine's), its faces, and the normals the FILE holds, which are not the ones its faces give (a sculpted model's,
+    or one whose hidden copies were dropped after they were computed); the artist's own - fitted into the cube as
+    the engine was given it."""
+    trimesh = pytest.importorskip("trimesh")
+    import numpy as np
+    from types import SimpleNamespace
+
+    server = launcher()
+    made = tmp_path / "made.glb"
+    held = np.array([[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.6, 0.8]])
+    trimesh.Trimesh(vertices=[[0.4, -0.4, 0.0], [-0.4, 0.3, 0.2], [0.0, 0.0, -0.45], [0.2, 0.2, 0.2]],
+                    faces=[[0, 1, 2], [0, 2, 3]], vertex_normals=held, process=False).export(made)
+    points, faces, normals = server.given_model(SimpleNamespace(refine_from=str(made), refine_imported=False))
+    assert points.dtype.name == "float32" and np.allclose(points[1], [-0.4, 0.3, 0.2], atol=1e-7)
+    assert faces.tolist() == [[0, 1, 2], [0, 2, 3]] and np.allclose(normals, held, atol=1e-6)
+    own = tmp_path / "own.glb"
+    trimesh.Trimesh(vertices=[[3.0, 0, 0], [0, 2.0, 0], [0, 0, 1.0]], faces=[[0, 1, 2]], process=False).export(own)
+    points, faces, normals = server.given_model(SimpleNamespace(refine_from=str(own), refine_imported=True))
+    fitted = server.own_model.read(str(own))
+    assert np.array_equal(points, fitted.points) and float(np.abs(points).max()) <= 0.5
+    assert np.array_equal(faces, fitted.faces) and normals.shape == (3, 3)
+
+
 def test_the_refined_models_glb_goes_back_to_the_artists_place_and_names_the_sides_drawn(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """glb_steps: the GLB of the artist's own model is turned by own_model.back_in_place (out of the cube again), a

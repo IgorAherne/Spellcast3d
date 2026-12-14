@@ -1543,7 +1543,7 @@ def streak_warning(glb: Any) -> str | None:
 
 def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req: GenerateRequest, multi: bool,
               ss_retries: int, blocked: bool, remesh: bool, inline: bool = False,
-              work_folder: Path | None = None) -> Any:
+              work_folder: Path | None = None, kept: bool = False) -> Any:
     """A decoded mesh - the reference pipeline's or the staged engine's (pixal3d.staged DecodedMesh) -> the
     steps that clean, unwrap and bake it into the GLB at the request's out_path, turned to face +Z (GLB_ROTATION) -
     and a refined model of the artist's own put back where theirs was (own_model.back_in_place) -,
@@ -1557,14 +1557,17 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
     double-walled where thin); False for one closed surface (the engine's DecodedMesh.closed: a refiner's mesh), which
     is simplified only. A prop the artist deleted meanwhile fails (kind "input") before
     its file is written, and its folder is not made again. `work_folder`: the prop's folder in a batch's work folder,
-    where its texture volume waits for the bake (pixal3d_glb.TextureVoxels); None keeps it in RAM."""
+    where its texture volume waits for the bake (pixal3d_glb.TextureVoxels); None keeps it in RAM. `kept`: the mesh
+    is a refinement's that kept the surface of the model it was given where its picture does not show it; that
+    model's own triangles there stay as they are (given_model, pixal3d_glb.own_triangles)."""
     views = len(req.views or []) or (len(pixal3d_mv.VIEW_ORDER) if multi else 0)     # (an own model's drawn sides)
     turn = own_model.back_in_place(GLB_ROTATION, *own_model.place(req.refine_from)) \
         if getattr(req, "refine_imported", False) else GLB_ROTATION
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
                                     views=views, inline=inline, work_folder=work_folder, remesh=remesh,
-                                    detail_path=getattr(req, "detail_path", None))
+                                    detail_path=getattr(req, "detail_path", None),
+                                    given=functools.partial(given_model, req) if kept else None)
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
@@ -1671,9 +1674,12 @@ def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
 
 def keep_unseen_words(note: Any) -> str | None:
     """What the artist is told when a refinement asked to keep what its picture does not show could not (the
-    engine's notes "keep_unseen": kept False) and the refiner's surface was handed over everywhere, else None."""
-    if not isinstance(note, dict) or note.get("kept") is not False:
+    engine's notes "keep_unseen": kept False) and the refiner's surface was handed over everywhere, or kept it but
+    could not hold the given model's own triangles there out of its reduction (own False), else None."""
+    if not isinstance(note, dict):
         return None
+    if note.get("kept") is not False:
+        return pixal3d_glb.UNHELD_WARNING if note.get("own") is False else None
     if note.get("by") == "card":
         return ("What the picture does not show could not be kept with the video memory free on this PC, so it was "
                 "redrawn: close other programs and refine again to keep it.")
@@ -2011,21 +2017,24 @@ class BatchHooks:
         notes = notes or {}
         keep_in_ram = os.environ.get("PIXAL3D_VOXELS_ON_DISK", "").lower() in ("0", "off", "false", "no")
         folder = self.work_dir / req.id if self.work_dir is not None and not keep_in_ram else None
+        unseen = notes.get("keep_unseen") if isinstance(notes.get("keep_unseen"), dict) else {}
         steps = glb_steps(self.px, mesh, mesh.attr_layout, int(mesh.resolution), payload, req.multi,
                           int(notes.get("ss_retries") or 0), bool(notes.get("ss_blocked")), not mesh.closed,
-                          work_folder=folder)
+                          work_folder=folder, kept=unseen.get("kept") is True and unseen.get("own") is not False)
         cap = notes.get("memory_cap")
         lower = lower_detail_words(cap) if isinstance(cap, dict) and cap.get("resolution") != cap.get("without") \
             else None
         staged = notes.get("direct3d") if isinstance(notes.get("direct3d"), dict) else None
-        redrawn = keep_unseen_words(notes.get("keep_unseen"))
-        if lower or staged or redrawn:
+        unkept = keep_unseen_words(unseen)
+        redrawn = unseen.get("kept") is False
+        if lower or staged or unkept:
             # The engine made the prop at less detail than the token cap allows, to fit the card or the RAM
             # (parts.resolution_fits), Direct3D-V3 gave up a stage for the card's memory, or a refinement could not
-            # keep what its picture does not show: the artist is told with the model, as for a streaked one. A
-            # Direct3D-V3 refinement says which stages made it, and one that redrew the unseen side says so.
+            # keep what its picture does not show (or not as the model's own triangles): the artist is told with the
+            # model, as for a streaked one. A Direct3D-V3 refinement says which stages made it, and one that redrew
+            # the unseen side says so.
             inner = steps.result
-            words = [lower, direct3d_retreat_words(staged), redrawn]
+            words = [lower, direct3d_retreat_words(staged), unkept]
 
             def result(state: dict[str, Any]) -> dict[str, Any]:
                 made = dict(inner(state))
@@ -2442,6 +2451,23 @@ def mesh_to_refine(path: str, detail: str | None = None) -> tuple[Any, Any]:
     if furthest > 0.55:
         raise ValueError(f"it is not a model made here: it reaches {furthest:.2f} from its middle, past the 0.5 of one")
     return points, faces
+
+
+def given_model(payload: Any) -> tuple[Any, Any, Any]:
+    """The model a refinement was given, as the engine had it - (points [V, 3] float32, faces [F, 3], vertex normals
+    [V, 3]), numpy, in the engine's frame -, for the side of it the refinement kept (pixal3d_glb.own_triangles): a GLB
+    of ours as mesh_to_refine reads it, with the normals it holds (its scene's one mesh: trimesh computes them again
+    for a mesh it forces or dumps out of a scene); the artist's own fitted into the cube as own_model.read has it."""
+    import numpy as np
+    import trimesh
+
+    if getattr(payload, "refine_imported", False):
+        model = own_model.read(payload.refine_from)
+        return model.points, model.faces, model.normals
+    scene = trimesh.load(payload.refine_from, force="scene", process=False, skip_materials=True)
+    (mesh,) = scene.geometry.values()           # (a GLB of ours: one mesh, its node unmoved)
+    return (np.asarray(mesh.vertices, dtype=np.float32), np.asarray(mesh.faces, dtype=np.int64),
+            np.asarray(mesh.vertex_normals, dtype=np.float32))
 
 
 def drawn_all_round(payload: Any, several: bool) -> bool:
