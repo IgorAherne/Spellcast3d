@@ -45,11 +45,11 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES,
-                        REFINE_UNSEEN, REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, detail_of,
-                        direct3d_stages, effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source,
-                        model_detail, parked, refine_passes, refine_side, refine_textured, refined_after, refinements,
-                        tileable_prop)
+from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
+                        DIRECT3D_WAYS, GEOMETRIES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_UNSEEN, REFINERS,
+                        UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, detail_of, direct3d_stages, effective_views,
+                        front_given, mesh_fresh, mesh_geometry, mesh_source, model_detail, parked, refine_faces,
+                        refine_passes, refine_side, refine_textured, refined_after, refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -192,6 +192,10 @@ class Pixal3DAdapter(ToolAdapter):
                                                           or settings["refine_unseen"] not in REFINE_UNSEEN):
             raise StageError("A refinement keeps or redraws what its picture does not show. Reload the page and pick "
                              "again.")
+        if settings.get("refine_faces") is not None and (settings.get("refine") is not True
+                                                         or not refine_faces(settings["refine_faces"])):
+            raise StageError(f"A refined model has {REFINE_FACES_MIN:,} to {REFINE_FACES_MAX:,} triangles. Reload the "
+                             "page and set it again.")
 
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
@@ -354,8 +358,10 @@ class Pixal3DAdapter(ToolAdapter):
         refinement's turn is the back's (projects.refine_side), the prop's picture of its back (back_picture;
         shape_back: Hi3D gets the model turned to face it); else the Front picture the artist gave, or none named - the
         prop's own. What that picture does not show is kept as the model has it, or redrawn, as the job's
-        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The artist's own model is its texture
-        picture's source too: Pixal3D draws it (refine_imported) -
+        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The refined part is reduced as finely as a
+        model of the job's "refine_faces" triangles (the stage's default where it names none), never by the 3D stage's
+        High-poly detail, which measures a model that stage makes (projects.DEFAULT_REFINE_FACES). The artist's own
+        model is its texture picture's source too: Pixal3D draws it (refine_imported) -
         from the four sides where the prop's settings say so (refine_all_round). StageError where there is no model, or
         the artist's own has no Front picture."""
         made = prop.get("mesh") or {}
@@ -390,6 +396,7 @@ class Pixal3DAdapter(ToolAdapter):
         else:                           # (the prop's own front: the picture, or the first view, its model was made from)
             shape = {}
         return {"resolution": passes[-1], **how,
+                "decimation_target": int(params.get("refine_faces", DEFAULT_REFINE_FACES)),
                 "textured": refine_textured(made) and params.get("textured") is not False,
                 "refine_from": str(model.resolve()),
                 "refine_keep_unseen": params.get("refine_unseen", DEFAULT_REFINE_UNSEEN) == "keep", **own, **shape,

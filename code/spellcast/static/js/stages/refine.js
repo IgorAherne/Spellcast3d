@@ -1,10 +1,10 @@
 // "3D-Refine All": a second pass over the 3D models the artist chooses. Direct3D-V3 - or Hi3D, the project's pick
 // under "Global Refine Settings" at the panel's foot (project.refine: the refiner, Direct3D-V3's way, Faithful or
-// Bold, and whether what the picture does not show is kept as the model has it or redrawn; sent with every refine
-// job) - takes a model that exists and carves it finer by the prop's picture - cleaner surfaces, crisper edges -,
-// then the model's texture is made again on the new shape. It is the 3D stage's work with
-// one parameter more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their errors are
-// the 3D stage's. The panel's Front and Back slots (omniexamples.js,
+// Bold, whether what the picture does not show is kept as the model has it or redrawn, and the refined part's
+// triangles; sent with every refine job) - takes a model that exists and carves it finer by the prop's picture -
+// cleaner surfaces, crisper edges -, then the model's texture is made again on the new shape. It is the 3D stage's
+// work with one parameter more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their
+// errors are the 3D stage's. The panel's Front and Back slots (omniexamples.js,
 // the pictures Omni-Texture's slots hold too) show the pictures the refiner reads the shape by: the prop's own, or ones
 // the artist gives in their place. It reads one picture, the model's front: so a model refined once more is read by the
 // picture of its back where the prop has one - the 3D generator turns it round for that -, then by its front again
@@ -23,11 +23,11 @@
 // the prop's own model, whichever it is. The Smooth and Sharpen brushes of the 3D stage (sculptbar.js) work on it.
 
 import { api, propApi } from '../api.js';
-import { h, plural } from '../dom.js';
+import { formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, bump, getProp, jobFor, projectId, store } from '../store.js';
 import { downloadHi3d, queueSettings, replaceProp, setRefine, startJob } from '../actions.js';
-import { rowField, segmented, spinner } from '../controls.js';
+import { rowField, segmented, sliderField, spinner } from '../controls.js';
 import { attempt } from '../ui.js';
 import { ring } from '../shell/anim.js';
 import {
@@ -38,8 +38,9 @@ import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
 import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
-  DEFAULT_REFINER, REFINE_SIDES, frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide,
-  refineTextured, refinedBy, refinedCurrent, refinedModels, refinedSides, refinedUnseen, tileable,
+  DEFAULT_REFINER, DEFAULT_REFINE_FACES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_SIDES, frontGiven, meshFresh,
+  meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy, refinedCurrent, refinedModels,
+  refinedSides, refinedUnseen, tileable,
 } from './rules.js';
 import { createExamplesBox } from './omniexamples.js';
 import { createSculptBar } from './sculptbar.js';
@@ -113,6 +114,12 @@ const UNSEEN_CHOICES = [
     + 'usually comes out smoother.' },
 ];
 const UNSEEN_DONE = { keep: 'Kept', redraw: 'Redrawn' };
+// How finely the refined part is reduced (project.refine.faces: a whole model's triangles at that density; the hub
+// gives the refined part its share of them by area), on a log scale as the 3D stage's High-poly detail.
+const FACES = 'Refined detail';
+const FACES_HINT = 'As fine as a model of this many triangles, where it is refined; what was kept stays as it was. '
+  + 'More keeps finer detail and takes longer: up to two minutes more a model at 4M.';
+const FACES_SAVE_MS = 400;      // (a drag saves once, when it rests)
 /**
  * The open project's refiner, Direct3D-V3's way and what is done with the unseen side (project.refine, the hub's:
  * projects.refine_settings, which also holds the defaults).
@@ -121,6 +128,7 @@ const refinerOf = () => store.project?.refine?.refiner ?? DEFAULT_REFINER;
 const boldOf = () => refinerOf() === 'direct3d' && store.project?.refine?.way === 'bold';
 const unseenOf = () => store.project?.refine?.unseen;
 const keepOf = () => unseenOf() === 'keep';
+const facesOf = () => store.project?.refine?.faces;
 /** The words of `texts` ({keep, redraw}) for the project's unseen side. */
 const asUnseen = (texts) => texts[keepOf() ? 'keep' : 'redraw'];
 
@@ -165,6 +173,7 @@ export async function refine(ids, textured = true) {
   await startJob('mesh', ids, { params: { refine: true, refiner,
     ...(refiner === 'direct3d' ? { refine_way: boldOf() ? 'bold' : 'faithful' } : {}),
     ...(unseenOf() ? { refine_unseen: unseenOf() } : {}),
+    ...(facesOf() ? { refine_faces: facesOf() } : {}),
     ...(textured ? {} : { textured: false }) } });
 }
 
@@ -410,12 +419,27 @@ function buildProp(prop) {
   const [, boldHint] = wayField.children;
   const unseen = segmented(UNSEEN_CHOICES, unseenOf(), (v) => attempt(() => setRefine({ unseen: v })));
   unseen.setAttribute('aria-label', 'Unseen side');
+  let facesSave = null;
+  const faces = sliderField(FACES, {
+    value: facesOf() ?? DEFAULT_REFINE_FACES,
+    toPos: (v) => Math.round((Math.log(v / REFINE_FACES_MIN) / Math.log(REFINE_FACES_MAX / REFINE_FACES_MIN)) * 1000),
+    fromPos: (pos) => Math.round((REFINE_FACES_MIN * (REFINE_FACES_MAX / REFINE_FACES_MIN) ** (pos / 1000)) / 10_000)
+      * 10_000,
+    format: (v) => `${formatCount(v)} tris`,
+    onInput: (v) => {
+      store.project.refine.faces = v;           // (the next refinement's, at once; the hub's once the drag rests)
+      clearTimeout(facesSave);
+      facesSave = setTimeout(() => attempt(() => setRefine({ faces: v })), FACES_SAVE_MS);
+    },
+    hint: FACES_HINT,
+    row: true,
+  });
   const hi3dCredit = poweredByHi3d();
   const download = hi3dDownloadNote(() => render(),
     () => (refinerOf() === 'direct3d' ? downloadMissing(boldOf()) : downloadHi3d()));
   const general = h('div', { class: 'ot-general' }, h('div', { class: 'ot-general-title' }, GENERAL),
     h('div', { class: 'hint' }, GENERAL_HINT), rowField('Refiner', refiner), wayField, rowField('Unseen side', unseen),
-    hi3dCredit, download);
+    faces, hi3dCredit, download);
   const el = h('div', { class: 'sv sv-refine' }, h('div', { class: 'sv-media' }, pane.el),
     h('div', { class: 'sv-side' },
       h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, bare, facts, general),
@@ -454,6 +478,7 @@ function buildProp(prop) {
       boldHint.textContent = asUnseen(BOLD);
       boldHint.hidden = !boldOf();
       unseen.set(unseenOf());
+      faces.set(facesOf() ?? DEFAULT_REFINE_FACES);
       hi3dCredit.hidden = by !== 'hi3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));

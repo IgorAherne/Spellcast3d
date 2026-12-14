@@ -838,3 +838,51 @@ test('a refined model’s record says which refiner made it, and whether it kept
   assert.deepEqual(refinedBy(p), ['hi3d', 'direct3d']);
   assert.deepEqual(refinedBy(prop(1, { refined: 2 })), ['hi3d', 'hi3d'], 'a pass noted before the choice: Hi3D');
 });
+
+test('the refined detail: the project’s triangles for the refined part, 1M by default and up to 4M, saved once a drag rests, sent with every job, the 3D stage’s High-poly detail left alone', async () => {
+  const { DEFAULT_REFINE_FACES, REFINE_FACES_MIN, REFINE_FACES_MAX } = await load('stages/rules.js');
+  assert.deepEqual([REFINE_FACES_MIN, DEFAULT_REFINE_FACES, REFINE_FACES_MAX], [50_000, 1_000_000, 4_000_000]);
+  const p = prop(1, { chosen: true, mesh: { settings: { refine_chosen: true, decimation_target: 300_000 } } });
+  const v = await mount([p]);
+  store.project.refine = { refiner: 'hi3d', way: 'faithful', unseen: 'keep', faces: 1_000_000 };   // as the hub fills a new one
+  await v.update();
+  const [general] = v.host.byClass('ot-general');
+  const range = general.all((e) => e.tagName === 'INPUT' && e.getAttribute('aria-label') === 'Refined detail')[0];
+  const row = range.parentNode.parentNode;
+  const readout = () => row.byClass('field-value')[0].textContent;
+  assert.equal(readout(), '1M tris');
+  assert.equal(row.byClass('hint')[0].textContent, 'As fine as a model of this many triangles, where it is refined; '
+    + 'what was kept stays as it was. More keeps finer detail and takes longer: up to two minutes more a model at 4M.');
+  const go = async () => {
+    v.go.click();
+    await settle();
+    store.jobs = [];
+    await v.update();
+    return hub.bodies.at(-1).params;
+  };
+  assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep', refine_faces: 1_000_000 });
+  // dragged to the right end: the readout follows at once, the hub hears of it once, when the drag rests
+  hub.calls = [];
+  for (const pos of [800, 900, 1000]) {
+    range.value = pos;
+    range.fire('input');
+  }
+  assert.equal(readout(), '4M tris');
+  await settle();
+  assert.deepEqual(changes(), [], 'nothing saved while it moves');
+  await new Promise((resolve) => realTimeout(resolve, 500));
+  await settle();
+  assert.deepEqual([changes(), hub.bodies.at(-1)], [['PATCH /api/projects/Props'], { refine: { faces: 4_000_000 } }]);
+  assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep', refine_faces: 4_000_000 });
+  range.value = 0;
+  range.fire('input');
+  assert.equal(readout(), '50k tris');
+  assert.equal(store.project.props[0].mesh.settings.decimation_target, 300_000, 'the 3D stage’s figure stays');
+  await new Promise((resolve) => realTimeout(resolve, 500));
+  await settle();
+  // a project the hub has not filled in: the slider at the default, and the job leaves the figure to the hub
+  store.project.refine = { refiner: 'hi3d', way: 'faithful', unseen: 'keep' };
+  await v.update();
+  assert.equal(readout(), '1M tris');
+  assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep' });
+});

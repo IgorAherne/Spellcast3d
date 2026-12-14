@@ -359,11 +359,18 @@ DEFAULT_DIRECT3D_WAY = "faithful"
 # refine_keep_unseen.
 REFINE_UNSEEN: tuple[str, ...] = ("keep", "redraw")
 DEFAULT_REFINE_UNSEEN = "keep"
+# How finely a refined model's refined part is reduced (a job's "refine_faces", the launcher's decimation_target for a
+# refinement): as in a model of that many triangles - the part gets its share of them by its area -, and what it kept
+# of the model it was given comes on top, as it was. Its own figure, not the 3D stage's
+# High-poly detail (mesh.settings.decimation_target): a refiner's surface holds detail a model the 3D stage makes
+# cannot, so more of its triangles keep more of it - and take longer to unwrap. rules.js REFINE_FACES_* mirror these.
+REFINE_FACES_MIN, REFINE_FACES_MAX = 50_000, 4_000_000
+DEFAULT_REFINE_FACES = 1_000_000
 # project.json "refine": what holds for the whole 3D-Refine stage of a project (refine_settings), sent with each of its
 # refine jobs. A project starts with Direct3D-V3, whose AI models the page asks to download at its first refinement
 # where they are not here yet.
-DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY,
-                                  "unseen": DEFAULT_REFINE_UNSEEN}
+DEFAULT_REFINE: dict[str, Any] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY,
+                                  "unseen": DEFAULT_REFINE_UNSEEN, "faces": DEFAULT_REFINE_FACES}
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
 # as they are while a 3D job has the prop (server.py check_shape_pictures_stay).
 REFINE_SIDES = ("front", "back")
@@ -812,13 +819,20 @@ def direct3d_stages(way: Any, grid: int) -> tuple[int, ...]:
     return (512, *(stage for stage in (1024, 1536) if stage <= grid)) if way == "bold" else (grid,)
 
 
-def refine_settings(value: Any) -> dict[str, str]:
-    """A project's "refine" as it is read or sent, repaired: a refiner of REFINERS, a way of DIRECT3D_WAYS and what is
-    done with the unseen side (REFINE_UNSEEN), the defaults (DEFAULT_REFINE) for what names none."""
+def refine_faces(value: Any) -> bool:
+    """Whether `value` is a refined model's triangles the stage offers (REFINE_FACES_MIN..REFINE_FACES_MAX)."""
+    return isinstance(value, int) and not isinstance(value, bool) and REFINE_FACES_MIN <= value <= REFINE_FACES_MAX
+
+
+def refine_settings(value: Any) -> dict[str, Any]:
+    """A project's "refine" as it is read or sent, repaired: a refiner of REFINERS, a way of DIRECT3D_WAYS, what is
+    done with the unseen side (REFINE_UNSEEN) and the refined part's triangles (refine_faces), the defaults
+    (DEFAULT_REFINE) for what names none."""
     value = value if isinstance(value, dict) else {}
     return {"refiner": value.get("refiner") if value.get("refiner") in REFINERS else DEFAULT_REFINER,
             "way": value.get("way") if value.get("way") in DIRECT3D_WAYS else DEFAULT_DIRECT3D_WAY,
-            "unseen": value.get("unseen") if value.get("unseen") in REFINE_UNSEEN else DEFAULT_REFINE_UNSEEN}
+            "unseen": value.get("unseen") if value.get("unseen") in REFINE_UNSEEN else DEFAULT_REFINE_UNSEEN,
+            "faces": value.get("faces") if refine_faces(value.get("faces")) else DEFAULT_REFINE_FACES}
 
 
 def refined_by(mesh: Mapping[str, Any]) -> list[str]:
@@ -1923,13 +1937,16 @@ class ProjectStore:
 
     def patch_project(self, project: str, changes: dict[str, Any]) -> dict[str, Any]:
         """PATCH /api/projects/{project}: {"ui": {...}} (nested dicts are merged) and {"refine": {"refiner", "way",
-        "unseen"}} (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
+        "unseen", "faces"}} (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
         if not isinstance(changes, dict) or set(changes) - {"ui", "refine"} \
                 or not all(isinstance(changes[key], dict) for key in changes):
             raise ProjectError('Only the project\'s "ui" state and 3D-Refine settings can be changed here.')
         refine = changes.get("refine") or {}
+        if "faces" in refine and not refine_faces(refine["faces"]):
+            raise ProjectError(f"A refined model has {REFINE_FACES_MIN:,} to {REFINE_FACES_MAX:,} triangles. Reload "
+                               "the page and set it again.")
         valid = {"refiner": REFINERS, "way": DIRECT3D_WAYS, "unseen": REFINE_UNSEEN}
-        if any(key not in valid or value not in valid[key] for key, value in refine.items()):
+        if any(key not in valid or value not in valid[key] for key, value in refine.items() if key != "faces"):
             raise ProjectError("3D-Refine is done by Hi3D or Direct3D-V3, Faithful or Bold, keeping or redrawing the "
                                "unseen side. Reload the page and pick again.")
         with self._editing(project) as data:

@@ -163,6 +163,13 @@ export const REFINERS = ['hi3d', 'direct3d'];
 export const DEFAULT_REFINER = 'direct3d';
 export const DIRECT3D_WAYS = ['faithful', 'bold'];
 /**
+ * How finely a refined model's refined part is reduced, as a whole model's triangles (the project's refine.faces), its
+ * own figure beside the 3D stage's High-poly detail (projects.REFINE_FACES_MIN, REFINE_FACES_MAX, DEFAULT_REFINE_FACES).
+ */
+export const REFINE_FACES_MIN = 50_000;
+export const REFINE_FACES_MAX = 4_000_000;
+export const DEFAULT_REFINE_FACES = 1_000_000;
+/**
  * The stages Direct3D-V3 runs for a refinement at the tile's grid (1024 or 1536) in `way`: Faithful that grid's stage
  * alone (1024 where 1536 does not fit the card), Bold the stages from 512 up to that grid (projects.direct3d_stages).
  */

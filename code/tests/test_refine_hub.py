@@ -20,8 +20,9 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_STAGES, DIRECT3D_WAYS,
-                                MADE_AGAIN, REFINE_PASSES, REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
+from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
+                                DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN, REFINE_FACES_MAX, REFINE_FACES_MIN,
+                                REFINE_PASSES,REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
                                 UNSCULPTED,
                                 ProjectError, ProjectStore, direct3d_stages, mesh_grid, mesh_source, parked,
                                 refine_choices, refine_passes, refined_by, refined_models, refined_unseen, refinements)
@@ -1204,17 +1205,17 @@ def test_the_refine_settings_are_the_projects_direct3d_at_first(tmp_path: Path) 
     store = ProjectStore(tmp_path / "projects")
     store.create_project("P")
     assert store.get_project("P")["refine"] == DEFAULT_REFINE == \
-        {"refiner": "direct3d", "way": "faithful", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "faithful", "unseen": "keep", "faces": 1_000_000}
     assert store.patch_project("P", {"refine": {"refiner": "hi3d"}})["refine"] == \
-        {"refiner": "hi3d", "way": "faithful", "unseen": "keep"}
+        {"refiner": "hi3d", "way": "faithful", "unseen": "keep", "faces": 1_000_000}
     assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["refiner"] == "hi3d", "Hi3D picked stays"
     assert store.patch_project("P", {"refine": {"refiner": "direct3d", "way": "bold"}})["refine"] == \
-        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
     for wrong in ({"refiner": "vecshape"}, {"way": "wild"}, {"seed": 1}):
         with pytest.raises(ProjectError):
             store.patch_project("P", {"refine": wrong})
     assert ProjectStore(tmp_path / "projects").get_project("P")["refine"] == \
-        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
     file = tmp_path / "projects" / "P" / "project.json"
     data = json.loads(file.read_text(encoding="utf-8"))
     del data["refine"]
@@ -1236,7 +1237,7 @@ def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
     assert (REFINE_UNSEEN, DEFAULT_REFINE_UNSEEN, store.get_project("P")["refine"]["unseen"]) == \
         (("keep", "redraw"), "keep", "keep")
     assert store.patch_project("P", {"refine": {"unseen": "redraw"}})["refine"] == \
-        {"refiner": "direct3d", "way": "faithful", "unseen": "redraw"}
+        {"refiner": "direct3d", "way": "faithful", "unseen": "redraw", "faces": 1_000_000}
     for wrong in ("guess", True, None):
         with pytest.raises(ProjectError, match="unseen side"):
             store.patch_project("P", {"refine": {"unseen": wrong}})
@@ -1245,7 +1246,46 @@ def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
     data = json.loads(file.read_text(encoding="utf-8"))
     data["refine"] = {"refiner": "direct3d", "way": "bold"}
     file.write_text(json.dumps(data), encoding="utf-8")
-    assert store.get_project("P")["refine"] == {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+    assert store.get_project("P")["refine"] == \
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
+
+
+def test_a_refined_models_triangles_are_the_projects_and_not_the_3d_stages(tmp_path: Path) -> None:
+    """project.json "refine"."faces" (projects.refine_faces): a million for a new project and for one saved before
+    there was the figure, up to four million; PATCH changes it alone and refuses what is none. A refinement asks the
+    launcher for the job's "refine_faces" (a million where it names none: a job of a page from before), while a model the
+    3D stage makes keeps the prop's High-poly detail; check_settings refuses a figure out of range or without refine."""
+    store, pid, folder = a_prop(tmp_path)
+    assert (REFINE_FACES_MIN, DEFAULT_REFINE_FACES, REFINE_FACES_MAX) == (50_000, 1_000_000, 4_000_000)
+    assert store.get_project("P")["refine"]["faces"] == 1_000_000
+    assert store.patch_project("P", {"refine": {"faces": 4_000_000}})["refine"]["faces"] == 4_000_000
+    for wrong in (4_000_001, 49_999, 2.5e6, "1000000", True, None):
+        with pytest.raises(ProjectError, match="50,000 to 4,000,000 triangles"):
+            store.patch_project("P", {"refine": {"faces": wrong}})
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["faces"] == 4_000_000
+    file = tmp_path / "projects" / "P" / "project.json"
+    data = json.loads(file.read_text(encoding="utf-8"))
+    for saved, read in ((None, 1_000_000), (12, 1_000_000), (500_000, 500_000)):
+        data["refine"] = {"refiner": "direct3d", "way": "faithful", "unseen": "keep",
+                          **({} if saved is None else {"faces": saved})}
+        file.write_text(json.dumps(data), encoding="utf-8")
+        assert store.get_project("P")["refine"]["faces"] == read, saved
+
+    adapter = Pixal3DAdapter()
+    prop = store.get_prop("P", pid)
+    assert prop["mesh"]["settings"]["decimation_target"] == 300_000
+
+    def asked(params: dict[str, Any]) -> int:
+        return adapter._request(prop, params, folder).body["decimation_target"]
+
+    assert asked({"refine": True, "refine_faces": 2_500_000}) == 2_500_000
+    assert asked({"refine": True}) == 1_000_000
+    assert asked({"decimation_target": 300_000}) == 300_000, "the 3D stage's own model: its High-poly detail"
+    adapter.check_settings("mesh", {"refine": True, "refine_faces": 4_000_000})
+    for wrong in ({"refine": True, "refine_faces": 5_000_000}, {"refine": True, "refine_faces": "lots"},
+                  {"refine_faces": 1_000_000}):
+        with pytest.raises(StageError, match="triangles"):
+            adapter.check_settings("mesh", wrong)
 
 
 def test_a_refinement_keeps_what_its_picture_does_not_show_unless_the_job_says_redraw(tmp_path: Path) -> None:
