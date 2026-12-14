@@ -64,7 +64,7 @@ from .adapters import base
 from .adapters.base import (AfterContext, BatchContext, BatchItem, StageContext, StageError, ToolAdapter,
                             ToolNeedsRestart)
 from .procman import READY, ProcessManager, ToolError, ToolProcess, descendants
-from .projects import ProjectError, ProjectStore, check_retopo_settings, chosen_tool, now_iso
+from .projects import ProjectError, ProjectStore, check_retopo_settings, chosen_tool, job_steps, now_iso
 from .settings import SettingsStore
 
 log = logging.getLogger(__name__)
@@ -369,6 +369,8 @@ class JobQueue:
             data = await asyncio.to_thread(self.store.get_project, project)
         except ProjectError as e:
             raise JobError(str(e), e.status_code) from e
+        if stage == "mesh":     # the project's samplers' steps as they are now, for every prop the job makes
+            params = {**(params or {}), "steps": job_steps(data, (params or {}).get("refine") is True)}
         props = {p["id"]: p for p in data["props"]}
         prop_ids = list(dict.fromkeys(prop_ids))
         missing = [p for p in prop_ids if p not in props]

@@ -886,3 +886,37 @@ test('the refined detail: the project’s triangles for the refined part, 1M by 
   assert.equal(readout(), '1M tris');
   assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep' });
 });
+
+test('Steps among the Global Refine Settings: the project\'s count for its refiner, the refiner\'s own shown as the default, saved at once; a refined model names its count only when it was not the default', async () => {
+  const p = prop(1, { refined: 1, mesh: { refined: { passes: [1536], refiners: ['direct3d'], unseen: ['keep'],
+    kept: [null], current: 1 } } });
+  const v = await mount([p]);
+  store.project.refine = { refiner: 'direct3d', way: 'faithful', unseen: 'keep' };
+  store.status.direct3d = { available: true, code: true };
+  await v.update();
+  const [general] = v.host.byClass('ot-general');
+  const [box] = general.byClass('count-input');
+  const [input] = box.all((e) => e.tagName === 'INPUT');
+  const note = () => box.byClass('count-note')[0].textContent;
+  assert.equal(box.parentNode.children[0].textContent, 'Steps');
+  assert.deepEqual([input.value, note(), input.min, input.max], ['15', '(default)', 8, 40]);
+  assert.equal(box.parentNode.parentNode.children.at(-1).textContent, 'More steps take proportionally longer and give a '
+    + 'cleaner, crisper surface; fewer are quicker but rougher.');
+  assert.doesNotMatch(v.host.textContent, /Steps\d/, 'a refinement of the default count says nothing of it');
+  input.value = '25';
+  input.fire('change');
+  await settle();
+  assert.deepEqual([changes().at(-1), hub.bodies.at(-1)], ['PATCH /api/projects/Props', { steps: { refine: { direct3d: 25 } } }]);
+  await v.update();
+  assert.deepEqual([input.value, note()], ['25', '(default 15)']);
+  store.project.refine = { refiner: 'hi3d', way: 'faithful', unseen: 'keep' };
+  await v.update();
+  assert.deepEqual([input.value, note(), input.min, input.max], ['25', '(default)', 12, 50], 'Hi3D: its own count');
+  input.value = '3';                         // fewer than the least: the least
+  input.fire('change');
+  await settle();
+  assert.deepEqual(hub.bodies.at(-1), { steps: { refine: { hi3d: 12 } } });
+  store.project.props[0].mesh.stats = { seconds: 600, seed: 7, steps: 25 };
+  await v.update();
+  assert.match(v.host.textContent, /Unseen sideKeptSteps25Made in10 min/);
+});

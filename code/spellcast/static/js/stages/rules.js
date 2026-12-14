@@ -200,6 +200,34 @@ export function refinedUnseen(box) {
   return [...Array(Math.max(0, passes.length - done.length)).fill('redraw'), ...done];
 }
 
+// ---- the samplers' steps: the project's, for each model of the 3D stage and of 3D-Refine ---------------------------
+
+/**
+ * Each model's own count of steps, the least and the most the project may set (projects.SAMPLER_STEPS), and what
+ * the setting's hint tells the artist of them (as measured on the shape each model makes).
+ */
+export const STEPS = {
+  pixal3d: {
+    default: 12, min: 6, max: 32,
+    hint: 'More steps take proportionally longer and change small details, but come out no finer; fewer are quicker '
+      + 'and a little softer.',
+  },
+  hi3d: {
+    default: 25, min: 12, max: 50,
+    hint: 'More steps take proportionally longer for slightly crisper detail; half as many look nearly the same, '
+      + 'in half the time.',
+  },
+  direct3d: {
+    default: 15, min: 8, max: 40,
+    hint: 'More steps take proportionally longer and give a cleaner, crisper surface; fewer are quicker but rougher.',
+  },
+};
+/**
+ * The steps `model` samples with in the project's `stage` ('mesh' or 'refine'): the project's count (project.steps;
+ * projects.steps_settings), else the model's own.
+ */
+export const stepsOf = (project, stage, model) => project?.steps?.[stage]?.[model] ?? STEPS[model].default;
+
 // ---- views: the sides of the object a prop's pictures show ------------------------------------------
 
 /**
