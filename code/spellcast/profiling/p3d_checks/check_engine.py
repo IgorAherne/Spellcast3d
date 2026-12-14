@@ -300,8 +300,8 @@ def install_hi3d_fakes() -> None:
         return torch.unique(grid, dim=0), {"center": center, "scale": scale, "res": structure}
 
     def sample(transformer: Any, steps: Any, tokens: Any, coords: Any, index: int, total: int, generator: Any,
-               device: Any, tick: Any, kv_cache: bool = False) -> tuple:
-        CURRENT.tap("hi3d_sample", index=index, total=total, tokens=coords.shape[0], kv_cache=kv_cache)
+               device: Any, tick: Any, kv_cache: bool = False, count: int = 0) -> tuple:
+        CURRENT.tap("hi3d_sample", index=index, total=total, tokens=coords.shape[0], kv_cache=kv_cache, count=count)
         assert transformer.name == hi3d.TRANSFORMERS[index] and steps == "fake hi3d scheduler"
         feats = torch.randn(coords.shape[0], 32, generator=generator) * 0.1 + tokens.float().mean() \
             + transformer.weight + index
@@ -381,7 +381,8 @@ def install_direct3d_fakes() -> None:
 
     def sample(denoiser: Any, coords: Any, context: Any, generator: Any, stage: int, config: dict,
                tick: Any, *, exact: bool) -> Any:
-        CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows)
+        CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows,
+                    sampling=dict(config["sampling"]))
         CURRENT.tap("d3d_exact", exact=exact)
         assert denoiser.name == direct3d.NETWORKS[stage] and config["image_size"] == stage
         sdf = torch.randn(coords.shape[0], 8, generator=generator) * 0.1 + float(context.mean()) + denoiser.weight
@@ -3685,6 +3686,39 @@ def a_refining_request_runs_hi3ds_last_passes_on_the_mesh_it_was_given() -> None
 
 
 @test
+def the_steps_a_request_names_reach_the_samplers_that_make_its_shape_and_no_others() -> None:
+    """sampler_params' steps: Pixal3D's flows sample with the request's counts laid over the pipeline file's, Hi3D's
+    passes with its "hi3d" count (hi3d.steps_of) and Direct3D-V3's stages with its "direct3d" count laid over the
+    checkpoint's sampling (direct3d.sampling_of); a request that names none samples with the file's, the scheduler's
+    (hi3d.STEPS) and the checkpoint's own - and the props beside one that names some are made as alone."""
+    from pixal3d.staged import hi3d
+
+    stepped = {"ss": {}, "shape": {"steps": 20}, "tex": {}}           # (as the launcher's samplers_of asks)
+    world = World()
+    world.run([request("A", sampler_params=stepped), request("E")])
+    assert world.states() == {"A": "done", "E": "done"}, world.results
+    counts = {(entry[3], entry[1]): entry[4]["steps"] for entry in world.log if entry[0] == "sample"}
+    assert counts == {(("ss", "A"), "ss"): 12, (("lr", "A"), "shape"): 20, (("hr", "A"), "shape"): 20,
+                      (("tex", "A"), "tex"): 12, (("ss", "E"), "ss"): 12, (("lr", "E"), "shape"): 12,
+                      (("hr", "E"), "shape"): 12, (("tex", "E"), "tex"): 12}, counts
+    expect_alone(world, "E")
+    for asked, count in (({}, hi3d.STEPS), ({"hi3d": {"steps": 42}}, 42)):
+        world = World()
+        passes: list[int] = []
+        world.taps["hi3d_sample"] = [lambda count, **_: passes.append(count)]
+        world.run([request("H", sampler_params={"ss": {}, "shape": {}, "tex": {}, **asked})], hi3d=True)
+        assert world.states() == {"H": "done"} and passes == [count] * hi3d.PASSES[1536], (asked, passes)
+    for asked, sampling in (({}, {"steps": 3}), ({"direct3d": {"steps": 25}}, {"steps": 25})):
+        world = World()
+        stages: list[dict] = []
+        world.taps["d3d_sample"] = [lambda sampling, **_: stages.append(sampling)]
+        world.run([request("R", refine_stages=(1024, 1536), sampler_params={"ss": {}, "shape": {}, "tex": {},
+                                                                              **asked})], direct3d=True)
+        assert world.states() == {"R": "done"} and stages == [sampling] * 2, (asked, stages)
+        assert world.engine.direct3d_stages[1536]["sampling"] == {"steps": 3}, "the checkpoint's own stays"
+
+
+@test
 def a_shape_refined_by_a_picture_of_its_back_goes_through_hi3d_turned_half_round_and_comes_back() -> None:
     """PropRequest.refine_from_back: Hi3D's passes get the given mesh turned half round about Y - the picture is of
     its front then -, and the mesh they make is turned back. So it is, point for point, the half turn of what the same
@@ -4574,7 +4608,7 @@ def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() 
     sampled: list[int] = []
     world = World()
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
     kept = memory.sample_mib
     try:
         memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens == counted.get(1536) else 1
@@ -4602,7 +4636,7 @@ def a_finished_sampling_is_never_lost_to_its_surface() -> None:
         seen: list = []
         sampled: list = []
         world.taps["d3d_extract"] = [lambda stage, tables, beside: seen.append((tables, beside))]
-        world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+        world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
         world.run([request("R")], direct3d=True, paired=False)
         assert world.states() == {"R": "done"} and sampled == [1536], (world.results, sampled)
         # the first try beside the stage's network, every later one with it let go
@@ -4694,7 +4728,7 @@ def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
     for stages in ((512, 1024, 1536), (1024, 1536), (512,)):
         world = World()
         sampled: list[tuple] = []
-        world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+        world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
         world.run([request("R", refine_stages=stages), request("R2", refine_stages=stages, seed=7), request("A")],
                   direct3d=True)
         assert world.states() == {"R": "done", "R2": "done", "A": "done"}, world.results
@@ -4771,7 +4805,7 @@ def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
         expect_alone(world, "A")
     rows_seen: list = []
     world = World()
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: rows_seen.append((stage, rows))]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: rows_seen.append((stage, rows))]
     world.fail_step[("d3d_s1024", "R", 1)] = [oom()]
     world.run([request("R", refine_stages=(1024,))], direct3d=True, paired=False)
     assert world.states() == {"R": "done"}, world.results
@@ -4811,7 +4845,7 @@ def d3d_give_way(stages: tuple, stage: int, way: str) -> Any:
         world.surface_ooms = {stage: len(direct3d.SURFACE_TRIES)}
     world.ram_room = 1 << 30
     sampled: list = []
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append((stage, rows))]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append((stage, rows))]
     world.sampled = sampled
     try:
         world.run([request("R", refine_stages=stages)], direct3d=True, paired=False)
