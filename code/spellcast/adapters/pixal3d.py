@@ -334,6 +334,11 @@ class Pixal3DAdapter(ToolAdapter):
                              "texture size of this prop in 3D.") from None
         if params.get("refine"):
             body.update(self._refining(prop, params, prop_dir))
+        # the samplers' steps the job's project sets for the model that makes the shape (projects.job_steps); none
+        # named: its own count
+        steps = (params.get("steps") or {}).get(body["geometry"])
+        if steps is not None:
+            body["steps"] = steps
         out = prop_dir / "mesh" / "mesh.glb"
         out.parent.mkdir(parents=True, exist_ok=True)
         for stale in (*out.parent.glob("mesh.*.partial.glb"), *out.parent.glob(detail_of("mesh.*.partial.glb"))):
@@ -413,7 +418,9 @@ class Pixal3DAdapter(ToolAdapter):
                  "views": _count(result.get("views"), used),
                  "mode": result["mode"] if result.get("mode") in MODES else "multi" if used > 1 else "single",
                  "warning": " ".join(warnings) or None,
-                 "ss_retries": _count(result.get("ss_retries"), 0)}
+                 "ss_retries": _count(result.get("ss_retries"), 0),
+                 # the samplers' steps where the project set them (else the model's own count: not noted)
+                 **({"steps": request.body["steps"]} if "steps" in request.body else {})}
         patch = {"glb": f"mesh/{request.out.name}", "source": mesh_source(prop.get("images") or {}), "stats": stats,
                  "geometry": request.body["geometry"],
                  # (as Pixal3D says it made it: one that knows no such choice made the texture)

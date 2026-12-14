@@ -14,21 +14,22 @@
 // "Powered by Hi3D 1.0" (a link to its site: Hi3D's licence asks for it) while Hi3D is picked (3D-Refine, Hi3D's
 // own stage, shows it always). Hi3D's AI models come with the installation (hi3d.js): picking Hi3D while they are not on this PC
 // asks first (agreeToHi3d), and the note under Shape follows their download for a prop set to Hi3D.
-// Under More: "Faster 3D generation" (faster.js), the hub's, on RTX 30xx and newer only.
+// Under More: the project's Steps for the prop's Shape (project.steps.mesh; every model it makes from then on), and
+// "Faster 3D generation" (faster.js), the hub's, on RTX 30xx and newer only.
 
 import { formatBytes, formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, getProp, jobFor, projectId, store } from '../store.js';
-import { downloadMultiview, queueSettings, startJob } from '../actions.js';
-import { progressBar, rowField, segmented, seedInput, sliderField, spinner } from '../controls.js';
+import { downloadMultiview, queueSettings, setSteps, startJob } from '../actions.js';
+import { countInput, progressBar, rowField, segmented, seedInput, sliderField, spinner } from '../controls.js';
 import { ShellRefusal, attempt, confirmDialog, toast } from '../ui.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox,
   gateLine, gateOpen, jobState, liveDeps, modelHeld, stageJob, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
-  asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
-  planCount, planSummary, smallViewsHint, tileable,
+  STEPS, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
+  planCount, planSummary, smallViewsHint, stepsOf, tileable,
 } from './rules.js';
 import { fasterSwitch } from './faster.js';
 import { agreeToHi3d, hi3dDownloadNote, hi3dNote, poweredByHi3d } from './hi3d.js';
@@ -341,7 +342,12 @@ function buildProp(prop) {
   ], s.texture_size ?? 4096, (v) => set({ texture_size: v }));
   const seed = seedInput(s.seed ?? 0, (v) => set({ seed: v }), { randomMeansMinusOne: false });
   const faster = fasterSwitch('mesh');     // the hub's, for every prop (faster.js)
-  const more = h('details', { class: 'fold' }, h('summary', null, 'More'), h('div', { class: 'sv-group' }, faster));
+  // The project's steps for the prop's Shape: every 3D model the project makes from now on (rules.stepsOf).
+  const steps = countInput((n) => attempt(() => setSteps('mesh', meshGeometry(cur()), n)));
+  steps.input.setAttribute('aria-label', 'Steps');
+  const stepsHint = h('span');
+  const more = h('details', { class: 'fold' }, h('summary', null, 'More'),
+    h('div', { class: 'sv-group' }, rowField('Steps', steps, stepsHint), faster));
   const settingsGroup = h('div', { class: 'sv-group' },
     shapeField,
     hi3dBox,
@@ -406,6 +412,7 @@ function buildProp(prop) {
       typeof st.seconds === 'number' ? `Made in ${duration(st.seconds)}` : '',
       !p.mesh?.imported && st.seed != null ? `Seed ${st.seed}` : '',
       !p.mesh?.imported && st.views >= 2 ? `${st.views} views` : '',
+      st.steps ? `${st.steps} steps` : '',
       p.mesh?.glb && !meshTextured(p) ? NO_TEXTURE : '',
     ].filter(Boolean).join(' · ');
   }
@@ -478,7 +485,9 @@ function buildProp(prop) {
     go.sync();
     syncShape(p);
     syncQuality();
-    more.hidden = !faster.applies();
+    steps.set(stepsOf(store.project, 'mesh', meshGeometry(p)), STEPS[meshGeometry(p)]);
+    stepsHint.textContent = STEPS[meshGeometry(p)].hint;
+    faster.hidden = !faster.applies();
     faster.sync();
     syncNotes(p);
     heading.set(p, p.mesh?.imported ? 'Your own 3D model' : statsLine(p),

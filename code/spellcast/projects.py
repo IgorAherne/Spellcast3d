@@ -364,6 +364,13 @@ DEFAULT_REFINE_UNSEEN = "keep"
 # where they are not here yet.
 DEFAULT_REFINE: dict[str, str] = {"refiner": DEFAULT_REFINER, "way": DEFAULT_DIRECT3D_WAY,
                                   "unseen": DEFAULT_REFINE_UNSEEN}
+# project.json "steps": the samplers' steps of the 3D stage ("mesh", for each Shape) and of 3D-Refine ("refine", for
+# each refiner), {"mesh": {"pixal3d": 20}, ...} - a model the project names none for samples with its own count
+# (steps_settings). Each model's own count, and the least and the most offered: (default, least, most). The launcher
+# maps a count onto the model's samplers (pixal3d_server.samplers_of); rules.js STEPS gives the same.
+SAMPLER_STEPS: dict[str, tuple[int, int, int]] = {"pixal3d": (12, 6, 32), "hi3d": (25, 12, 50),
+                                                   "direct3d": (15, 8, 40)}
+STEPS_MODELS: dict[str, tuple[str, ...]] = {"mesh": GEOMETRIES, "refine": REFINERS}
 # The sides whose pictures a refinement reads a shape by, in turn (refine_side). Their slots (Omni-Texture's too) stay
 # as they are while a 3D job has the prop (server.py check_shape_pictures_stay).
 REFINE_SIDES = ("front", "back")
@@ -819,6 +826,30 @@ def refine_settings(value: Any) -> dict[str, str]:
     return {"refiner": value.get("refiner") if value.get("refiner") in REFINERS else DEFAULT_REFINER,
             "way": value.get("way") if value.get("way") in DIRECT3D_WAYS else DEFAULT_DIRECT3D_WAY,
             "unseen": value.get("unseen") if value.get("unseen") in REFINE_UNSEEN else DEFAULT_REFINE_UNSEEN}
+
+
+def steps_settings(value: Any) -> dict[str, dict[str, int]]:
+    """A project's "steps" as it is read or sent, repaired: for each stage of STEPS_MODELS the counts of its models
+    that are whole numbers within their SAMPLER_STEPS range and not the model's own count (which is said by none)."""
+    value = value if isinstance(value, dict) else {}
+    out: dict[str, dict[str, int]] = {}
+    for stage, models in STEPS_MODELS.items():
+        given = value.get(stage) if isinstance(value.get(stage), dict) else {}
+        out[stage] = {model: count for model, count in given.items() if model in models and steps_allowed(model, count)
+                      and count != SAMPLER_STEPS[model][0]}
+    return out
+
+
+def steps_allowed(model: str, count: Any) -> bool:
+    """Whether `count` is a step count the project may set for `model` (SAMPLER_STEPS)."""
+    _, least, most = SAMPLER_STEPS[model]
+    return isinstance(count, int) and not isinstance(count, bool) and least <= count <= most
+
+
+def job_steps(project: Mapping[str, Any], refine: bool) -> dict[str, int]:
+    """The step counts a 3D job of the project is made with ("steps": by its 3D-Refine settings where it refines, by
+    the 3D stage's where it makes models): {model: count} of the models it names one for."""
+    return dict(steps_settings(project.get("steps"))["refine" if refine else "mesh"])
 
 
 def refined_by(mesh: Mapping[str, Any]) -> list[str]:
@@ -1611,11 +1642,13 @@ def _pack(data: dict[str, Any], prop: dict[str, Any], file_name: str | None = No
 def _normalize(data: dict[str, Any], folder_name: str) -> dict[str, Any]:
     """Fill keys missing from older or hand-edited project.json files. Adds "id" (the folder name); "geometry", the
     project's Shape for new props, is Pixal3D's where the file names none; "refine", its 3D-Refine settings, the
-    defaults where the file has none (refine_settings)."""
+    defaults where the file has none (refine_settings); "steps", its samplers' steps, none where it names none
+    (steps_settings)."""
     data["id"] = folder_name
     data["untitled"] = data.get("untitled") is True
     data["geometry"] = data["geometry"] if data.get("geometry") in GEOMETRIES else DEFAULT_GEOMETRY
     data["refine"] = refine_settings(data.get("refine"))
+    data["steps"] = steps_settings(data.get("steps"))
     name = data.get("name")
     if not data["untitled"] or not isinstance(name, str) or not name.strip():
         data["name"] = UNTITLED if data["untitled"] else folder_name
@@ -1923,10 +1956,17 @@ class ProjectStore:
 
     def patch_project(self, project: str, changes: dict[str, Any]) -> dict[str, Any]:
         """PATCH /api/projects/{project}: {"ui": {...}} (nested dicts are merged) and {"refine": {"refiner", "way",
-        "unseen"}} (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's)."""
-        if not isinstance(changes, dict) or set(changes) - {"ui", "refine"} \
+        "unseen"}} (the 3D-Refine stage's settings, refine_settings: each key given replaces the project's) and {"steps":
+        {"mesh" | "refine": {model: count | null}}} (the samplers' steps, steps_settings: null is the model's own)."""
+        if not isinstance(changes, dict) or set(changes) - {"ui", "refine", "steps"} \
                 or not all(isinstance(changes[key], dict) for key in changes):
-            raise ProjectError('Only the project\'s "ui" state and 3D-Refine settings can be changed here.')
+            raise ProjectError('Only the project\'s "ui" state, 3D-Refine settings and steps can be changed here.')
+        steps = changes.get("steps") or {}
+        if any(stage not in STEPS_MODELS or not isinstance(counts, dict)
+               or any(model not in STEPS_MODELS[stage] or (count is not None and not steps_allowed(model, count))
+                      for model, count in counts.items()) for stage, counts in steps.items()):
+            raise ProjectError("The steps must be a whole number within the range the setting shows. Reload the page "
+                               "and set them again.")
         refine = changes.get("refine") or {}
         valid = {"refiner": REFINERS, "way": DIRECT3D_WAYS, "unseen": REFINE_UNSEEN}
         if any(key not in valid or value not in valid[key] for key, value in refine.items()):
@@ -1934,6 +1974,8 @@ class ProjectStore:
                                "unseen side. Reload the page and pick again.")
         with self._editing(project) as data:
             data["refine"] = {**data["refine"], **refine}
+            data["steps"] = steps_settings({stage: {**data["steps"][stage], **steps.get(stage, {})}
+                                            for stage in STEPS_MODELS})
             ui = data["ui"]
             for key, value in (changes.get("ui") or {}).items():
                 if isinstance(value, dict) and isinstance(ui.get(key), dict):

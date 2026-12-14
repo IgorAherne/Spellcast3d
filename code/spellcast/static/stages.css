@@ -50,6 +50,9 @@
 .switch-title { font-weight: 600; font-size: 13.5px; }
 
 .seed { display: flex; gap: 6px; }
+.count-input { display: flex; align-items: center; gap: 8px; }
+.count-input .input.count { width: 72px; }
+.count-input .count-note { margin: 0; white-space: nowrap; }
 
 .range {
   -webkit-appearance: none; appearance: none; width: 100%; height: 22px; background: transparent; cursor: pointer; margin: 0;

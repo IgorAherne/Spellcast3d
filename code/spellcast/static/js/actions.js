@@ -814,6 +814,19 @@ export async function setRefine(patch) {
   if (projectId() === id) store.project.refine = saved.refine;
 }
 
+/**
+ * The project's samplers' steps for `model` in `stage` ('mesh' or 'refine'): `count`, or null for the model's own;
+ * used by the jobs started from now on (projects.steps_settings).
+ */
+export async function setSteps(stage, model, count) {
+  const id = projectId();
+  const steps = store.project.steps ?? {};
+  store.project.steps = { ...steps, [stage]: { ...steps[stage], [model]: count ?? undefined } };
+  emit('project', { hard: false });
+  const saved = await api('PATCH', projectApi(id), { steps: { [stage]: { [model]: count } } });
+  if (projectId() === id) store.project.steps = saved.steps;
+}
+
 // The Images stage's models that are a download of their own: its route and its key in /api/status.
 const MODEL_DOWNLOADS = {
   full: ['/api/qwen/full/download', 'qwen_full'],

@@ -487,18 +487,71 @@ test('every setting of the 3D panel is on one line, its control beside its name;
   const { host } = mount(prop('pixal3d'));
   const rows = host.byClass('field-row').map((row) => [row.children[0].textContent,
     row.children.slice(1).map((c) => (c.classList.contains('seg') ? c.all((e) => e.tagName === 'BUTTON').map((b) => b.textContent).join('|')
-      : c.classList.contains('field-value') ? 'value' : c.tagName === 'INPUT' ? c.getAttribute('type') : 'seed'))]);
+      : c.classList.contains('field-value') ? 'value' : c.tagName === 'INPUT' ? c.getAttribute('type')
+        : c.classList.contains('count-input') ? 'count' : 'seed'))]);
   assert.deepEqual(rows, [
     ['Shape', ['Hi3D|Pixal3D']],
     ['Quality', ['Standard 1K|High 1.5K']],
     ['High-poly detail', ['range', 'value']],
     ['Texture size', ['1K|2K|4K']],
     ['Seed', ['seed']],
+    ['Steps', ['count']],         // under More
   ]);
   for (const row of host.byClass('field-row')) assert.equal(row.children[0].classList.contains('field-label'), true);
   assert.equal(host.byClass('field-value')[0].textContent, '300k tris');
   // Hi3D's credit keeps a line of its own under the Shape, inside its field.
   const [shape] = host.byClass('sv-shape');
   assert.deepEqual(shape.children.map((c) => c.className.split(' ')[0]), ['field-row', 'chip']);
+  MESH.unmount();
+});
+
+test('Steps under More: the project\'s count for the prop\'s Shape, its own count shown as the default, saved for every model the project makes from then on, and named among a model\'s facts only when it is not the default', async () => {
+  const sent = [];
+  globalThis.fetch = async (path, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (init.method && init.method !== 'GET') sent.push([init.method, path, body]);
+    return { status: 200, text: async () => JSON.stringify(path === '/api/projects/Props'
+      ? { ...store.project, steps: { mesh: { ...body.steps.mesh }, refine: {} } } : {}) };
+  };
+  const made = prop('pixal3d', 'pixal3d');
+  made.mesh.stats = { seconds: 90, seed: 3 };
+  const { host, update } = mount(made);
+  const [box] = host.byClass('count-input');
+  const [input] = box.all((e) => e.tagName === 'INPUT');
+  const note = () => box.byClass('count-note')[0].textContent;
+  const [fold] = host.all((e) => e.tagName === 'DETAILS' && e.contains(box));
+  assert.equal(fold.children[0].textContent, 'More');
+  assert.equal(box.showing, true, 'on every card');
+  assert.deepEqual([input.value, note(), input.min, input.max], ['12', '(default)', 6, 32]);
+  assert.equal(input.getAttribute('aria-label'), 'Steps');
+  const hint = () => box.parentNode.parentNode.lastChild.textContent;
+  assert.equal(hint(), 'More steps take proportionally longer and change small details, but come out no finer; '
+    + 'fewer are quicker and a little softer.');
+  const heading = () => host.byClass('sv-heading')[0]?.textContent ?? host.textContent;
+  assert.doesNotMatch(heading(), /steps/, 'a model of the default count says nothing of it');
+  input.value = '20';
+  input.fire('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent.at(-1), ['PATCH', '/api/projects/Props', { steps: { mesh: { pixal3d: 20 } } }]);
+  update();
+  assert.deepEqual([input.value, note()], ['20', '(default 12)']);
+  input.value = '500';                       // more than the most: the most
+  input.fire('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent.at(-1)[2], { steps: { mesh: { pixal3d: 32 } } });
+  input.value = '';                          // emptied: the Shape's own count again
+  input.fire('change');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent.at(-1)[2], { steps: { mesh: { pixal3d: null } } });
+  assert.deepEqual([input.value, note()], ['12', '(default)']);
+  // Hi3D as the Shape: its own count and range, the project's for Hi3D
+  store.project.props[0].mesh.settings.geometry = 'hi3d';
+  store.project.steps = { mesh: { hi3d: 42 }, refine: {} };
+  update();
+  assert.deepEqual([input.value, note(), input.min, input.max], ['42', '(default 25)', 12, 50]);
+  assert.match(hint(), /^More steps take proportionally longer for slightly crisper detail; half as many look nearly/);
+  store.project.props[0].mesh.stats = { seconds: 90, seed: 3, steps: 42 };
+  update();
+  assert.match(heading(), /42 steps/);
   MESH.unmount();
 });
