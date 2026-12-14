@@ -18,7 +18,7 @@ charset-normalizer==3.5.1
 click==8.5.0
 # (Windows alone: tqdm's and typer's dependency there)
 colorama==0.4.6 ; sys_platform == "win32"
-cumesh==0.0.1.post7+cu128torch2.8
+cumesh==0.0.1.post8+cu128torch2.8
 cumm-cu126==0.7.11
 diffusers==0.37.1
 easydict==1.13

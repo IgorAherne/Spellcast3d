@@ -55,7 +55,8 @@ EIGEN_URL, EIGEN_PIN = patch.PINS["eigen"]
 # same edits on upstream's main of 2026-03 - its CUDA stream handling for Blackwell, the M=0 guard, its Windows build,
 # cubvh's namespace - built from the user's fork; post5: cuBVH's tree built on several threads, the same tree byte
 # for byte; post6: the ray-stab's inside test for any subset of a call's points, the same verdicts bit for bit;
-# post7: xatlas's chart growing and task scheduler faster, the same atlas byte for byte)
+# post7: xatlas's chart growing and task scheduler faster, the same atlas byte for byte; post8: simplify's locked
+# vertices, the mesh's first ones kept as they are, the same mesh as before with none locked)
 # and the local label of the torch build: pip installs a wheel over
 # an installed one only when its version is greater, and Pixal3D's install.py installs the wheels of its whl folder
 # on every run. It lives in the fork's pyproject.toml (hunk local-version).
@@ -324,7 +325,9 @@ def main() -> int:
                    "ray-stab's inside test for any subset of a call's points (raystab_inside: each point's rays "
                    "seeded from its index in the full query, the same verdicts bit for bit) and an any-hit ray_hits "
                    "query (equal to ray_trace's hit >= 0); xatlas's chart growing and task scheduler faster (the "
-                   "same atlas byte for byte); Pixal3D's memory edits of remeshing.py (chunked BVH "
+                   "same atlas byte for byte); simplify's locked vertices (the mesh's first locked_vertices "
+                   "vertices kept as they are; none locked: the same mesh as before); Pixal3D's memory edits of "
+                   "remeshing.py (chunked BVH "
                    "queries and frees, value-neutral). Upstream's own Windows build (setup.py since f149d59) as it is",
             "hunks": [{"id": h["id"], "file": h["file"], "commit": h["commit"]} for h in patch.HUNKS],
             "structure": patch.STRUCTURE,
