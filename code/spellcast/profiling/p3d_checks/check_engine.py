@@ -3973,7 +3973,7 @@ def a_kept_surface_leads_with_the_given_shapes_own_triangles() -> None:
     """unseen.kept counts the triangles of its surface that are the given shape's own (their three welded corners a
     triangle of it) and puts them first: a smooth ball kept behind a lumpy one's front has them on its back, none
     after them, and is still one closed surface; the same shape kept everywhere (its picture shows nothing of it) is
-    mostly its own triangles."""
+    its own triangles, every one, wound as they were."""
     import numpy as np
     import torch
     from pixal3d.staged import unseen
@@ -4000,7 +4000,10 @@ def a_kept_surface_leads_with_the_given_shapes_own_triangles() -> None:
         made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
         vertices, faces, own = unseen.own_vertices(surfaces, weight, grid, *made)
         mine = theirs(vertices, faces)
-        assert mine[:own].all() and not mine[own:].any() and own > len(faces) // 2, (own, len(faces))
+        # ... every one of them: where the merge leaves a quad's other diagonal, the shape's own go in its place
+        assert mine.all() and own == len(faces) == len(smooth_faces) and closed(faces), (own, len(faces))
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        assert ((np.cross(b - a, c - a) * (a + b + c)).sum(1) > 0).all(), "a triangle turned inwards"
     finally:
         unseen.SOFT_VOXELS = soft
 
