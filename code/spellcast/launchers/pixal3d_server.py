@@ -88,6 +88,8 @@ REFINE_PASSES = ((1024,), (1536,), (1024, 1536), (1536, 1536))
 # The stages Direct3D-V3 refines a model in (the engine's PropRequest.refine_stages; the hub's
 # projects.DIRECT3D_STAGES): a 1536 stage alone that does not fit the card gives way to the 1024 one.
 DIRECT3D_STAGES = ((512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
+# The most sampling steps a request may name (BatchItem.steps); the hub offers fewer (projects.STEPS_RANGE)
+MAX_STEPS = 100
 FIRST_JOBS = {"single": "sv", "multi": "mv"}   # --first-job (adapters/pixal3d.py MODES) -> pixal3d_mv's mode
 
 # Progress session id of hub generations in app.py's file-based progress store.
@@ -235,6 +237,8 @@ class GenerateRequest(BaseModel):
     # place of refine_from's triangles where it can be (mesh_to_refine)
     detail_path: str | None = None
     refine_detail: str | None = None
+    # The steps of the samplers that make the shape (a batch only: samplers_of); None: each sampler's own count
+    steps: int | None = None
 
 
 class BatchItem(GenerateRequest):
@@ -1108,6 +1112,22 @@ def sampler_params(defaults: dict[str, Any], prefix: str) -> dict[str, Any]:
             "rescale_t": defaults[f"{prefix}_rescale_t"]}
 
 
+def samplers_of(defaults: dict[str, Any], payload: Any) -> dict[str, Any]:
+    """The engine's sampler settings of a prop (PropRequest.sampler_params): Pixal3D's own page's for its three flows
+    (ui_defaults), and where the request names its `steps`, that count for the samplers that carve its shape -
+    Pixal3D's shape flows (at 512 and at the request's grid), Hi3D's passes or Direct3D-V3's stages, as its geometry
+    is. The sparse structure keeps its own count (another count there makes another blocked-out shape, never a finer
+    one) and so does the texture flow (more steps paint the same texture)."""
+    samplers = {"ss": sampler_params(defaults, "ss"), "shape": sampler_params(defaults, "shape_slat"),
+                "tex": sampler_params(defaults, "tex_slat")}
+    steps = getattr(payload, "steps", None)
+    if steps is None:
+        return samplers
+    if payload.geometry == "pixal3d":
+        return {**samplers, "shape": {**samplers["shape"], "steps": steps}}
+    return {**samplers, payload.geometry: {"steps": steps}}
+
+
 class GpuWorker:
     """The one thread that runs everything that loads or moves Pixal3D's models: the staged engine
     (its making, every batch, each of its hooks), init_models(), the reference generations and the
@@ -1325,6 +1345,8 @@ def validate(req: GenerateRequest, projects_root: Path | None = None, work_dir: 
         return f"Detail must be at least 1000 faces (got {req.decimation_target})."
     if not 256 <= req.texture_size <= 8192:
         return f"Texture size must be between 256 and 8192 pixels (got {req.texture_size})."
+    if req.steps is not None and not 1 <= req.steps <= MAX_STEPS:
+        return f"The sampling steps must be between 1 and {MAX_STEPS} (got {req.steps})."
     return pixal3d_mv.validate_views(views)
 
 
@@ -1577,8 +1599,9 @@ def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
         f"{pixal3d_mv.VIEW_NAMES.get(v.azimuth, v.azimuth)} {v.image_path}" + (f" {v.rect}" if v.rect else "")
         for v in pixal3d_mv.ordered(views))
     texture = req.texture_size if getattr(req, "textured", True) else f"none, flat maps of {req.texture_size}"
+    steps = f", {req.steps} sampling steps" if getattr(req, "steps", None) is not None else ""
     print(f"[spellcast] Mesh for {prop + ': ' if prop else ''}{source} (quality {req.resolution}, seed {seed}, "
-          f"detail {req.decimation_target}, texture {texture})", flush=True)
+          f"detail {req.decimation_target}, texture {texture}{steps})", flush=True)
 
 
 # ---- batches on the staged engine ---------------------------------------------------------------
@@ -2197,7 +2220,8 @@ class BatchRunner:
                                             payload.resolution, error,
                                             geometry=payload.geometry, textured=without_texture(payload) is None,
                                             refine=len(refining(payload).get("refine_passes", ())),
-                                            stages=tuple(refining(payload).get("refine_stages", ()))))
+                                            stages=tuple(refining(payload).get("refine_stages", ())),
+                                            steps=payload.steps))
             if error is None:
                 plans[payload.id] = (payload, payload.seed, multi)
         batch = pixal3d_batch.Batch(body.batch_id, items, failure_words, marker=work_dir / pixal3d_batch.ON_CARD,
@@ -2312,10 +2336,9 @@ class BatchRunner:
         if spill != self.spill or models_on_disk(self.models_root) != self.on_disk:
             self._rebuild(spill)
         tokens = self.px.CASCADE_MAX_NUM_TOKENS
-        samplers = {"ss": sampler_params(self.defaults, "ss"), "shape": sampler_params(self.defaults, "shape_slat"),
-                    "tex": sampler_params(self.defaults, "tex_slat")}
         props = []
         for prop_id, (payload, seed, multi) in plans.items():
+            samplers = samplers_of(self.defaults, payload)
             geometry = {"geometry": payload.geometry} if payload.geometry != "pixal3d" else {}
             props.append(types.PropRequest(
                 id=prop_id, seed=seed, resolution=payload.resolution, multi=multi,

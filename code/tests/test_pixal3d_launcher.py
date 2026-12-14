@@ -1937,6 +1937,65 @@ def test_the_engine_is_asked_for_each_prop_as_the_reference_path_would_make_it(r
     assert results["p_a"]["seed"] == props["p_a"].seed and results["p_c"]["resolution"] == 1536
 
 
+def test_the_steps_a_request_names_go_to_the_samplers_that_make_its_shape_and_into_its_fingerprint(rig: Rig) -> None:
+    """A prop's "steps": Pixal3D's shape flows sample with them, the sparse structure and the texture flow keep their
+    own counts; the fingerprint follows them, so a checkpoint of one count is never resumed by another. A prop that
+    names none is asked for exactly as before."""
+    plain, stepped = rig.prop("p_a"), rig.prop("p_b", steps=20)
+    assert rig.post([plain, stepped]).status_code == 202
+    props = {p.id: p for p in rig.engine.runs[0]["props"]}
+    sampler = {"steps": 12, "guidance_strength": 7.5, "guidance_rescale": 0.7, "rescale_t": 5.0}
+    assert props["p_a"].sampler_params == {"ss": sampler, "shape": sampler, "tex": sampler}
+    assert props["p_b"].sampler_params == {"ss": sampler, "shape": {**sampler, "steps": 20}, "tex": sampler}
+    item = server.BatchItem.model_validate
+
+    def hash_of(prop: dict[str, Any]) -> str:
+        return server.fingerprint(item(prop), 7, False, server.samplers_of(DEFAULTS, item(prop)), 49152)
+
+    assert hash_of(plain) == server.fingerprint(item(plain), 7, False, {"ss": sampler, "shape": sampler,
+                                                                        "tex": sampler}, 49152)
+    assert hash_of(plain) != hash_of({**plain, "steps": 20}) != hash_of({**plain, "steps": 24})
+    assert hash_of(plain) == hash_of({**plain, "steps": 12})      # the same samplers: the same latents
+    assert props["p_a"].request_hash == hash_of(plain)
+
+
+@pytest.mark.parametrize("geometry", ["hi3d", "direct3d"])
+def test_hi3d_and_direct3d_take_the_steps_as_their_own_samplers_count(geometry: str) -> None:
+    """A refiner's (or Hi3D's shape's) steps go to its own sampler (the engine's sampler_params[geometry]); Pixal3D's
+    flows, the sparse structure under Hi3D's shape and the texture, keep their counts."""
+    base = {"image_path": "a.png", "out_path": "b.glb", "id": "p", "geometry": geometry}
+    plain = server.samplers_of(DEFAULTS, server.BatchItem.model_validate(base))
+    stepped = server.samplers_of(DEFAULTS, server.BatchItem.model_validate({**base, "steps": 40}))
+    assert stepped == {**plain, geometry: {"steps": 40}} and geometry not in plain
+
+
+def test_steps_are_whole_numbers_from_one_to_the_launchers_most(project: Path) -> None:
+    root = project.resolve()
+    assert server.validate(request(root, steps=1), root) is None
+    assert server.validate(request(root, steps=server.MAX_STEPS), root) is None
+    for wrong in (0, server.MAX_STEPS + 1):
+        assert server.validate(request(root, steps=wrong), root) == \
+            f"The sampling steps must be between 1 and {server.MAX_STEPS} (got {wrong})."
+
+
+def test_a_props_bar_gives_its_sampling_parts_a_share_that_follows_their_steps() -> None:
+    """The shares of a prop's bar are the parts' times: its samplers' parts take that much more or less of it with
+    other steps; with its model's own count the bar is today's to the last digit."""
+    for geometry, stages, own in (("pixal3d", (), 12), ("hi3d", (), 25), ("direct3d", (1536,), 15)):
+        today = batch.parts_of(geometry, 1536, stages=stages)
+        assert batch.parts_of(geometry, 1536, stages=stages, steps=own) == today
+        doubled = batch.parts_of(geometry, 1536, stages=stages, steps=own * 2)
+        width = {part.key: part.end - part.start for part in today}
+        grown = {part.key: part.end - part.start for part in doubled}
+        sampled = [key for key in width if key in batch.SAMPLED[geometry]]
+        assert sampled and [part.key for part in doubled] == [part.key for part in today]
+        assert doubled[-1].end == 1.0
+        others = [key for key in width if key not in sampled]
+        ratio = (grown[sampled[0]] / grown[others[0]]) / (width[sampled[0]] / width[others[0]])
+        assert ratio == pytest.approx(2, rel=0.01)
+    assert batch.parts_of("pixal3d", 1536) is batch.PARTS
+
+
 def test_a_props_bar_rests_at_the_end_of_each_part_and_never_goes_back(rig: Rig) -> None:
     seen: list[dict[str, Any]] = []
     rig.engine.watch = lambda: seen.append(rig.runner.batches.get("j1").snapshot())
