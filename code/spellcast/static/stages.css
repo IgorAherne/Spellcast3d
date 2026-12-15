@@ -205,9 +205,9 @@
 .sv-stats-wrap:has(> .sv-stats-pair) { container-type: inline-size; }
 .sv-stats-pair > .sv-stats { display: contents; }
 .sv-stats-pair dd { overflow-wrap: anywhere; }     /* (a long value wraps in its own column) */
-@container (min-width: 330px) {
-  .sv-stats-pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 18px; }
-  .sv-stats-pair > .sv-stats { display: grid; align-content: start; padding: 0; border: 0; border-radius: 0; }
+@container (min-width: 310px) {
+  .sv-stats-pair { grid-template-columns: minmax(0, max-content) minmax(0, max-content); justify-content: space-between; column-gap: 16px; }
+  .sv-stats-pair > .sv-stats { display: grid; align-content: start; column-gap: 10px; padding: 0; border: 0; border-radius: 0; }
 }
 
 /* While a prop's job is queued or running: over its picture / model. */
