@@ -18,7 +18,6 @@ import { attempt } from '../ui.js';
 import { progressBar, segmented, spinner } from '../controls.js';
 import { FASTER, fasterOn } from './faster.js';
 import { carryPlan, finishedStage, planCount, planSummary, reaches, rowPlan, stageBegun } from './rules.js';
-
 import { scalePop } from '../shell/anim.js';
 
 // A view that replaced another one fades in (the shell's motion, quicker with reduced motion).
@@ -139,9 +138,9 @@ export function stageButton(className, onclick, { corner = true, waitsForTiles =
     count.textContent = n && !busy ? String(n) : '';
     count.hidden = !count.textContent;
     if (busy !== undefined) el.classList.toggle('working', busy);
-    const shown = busy ? 'working' : name;
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
+    const drawn = busy ? 'working' : name;
+    if (glyph.dataset.icon !== drawn) {
+      glyph.dataset.icon = drawn;
       glyph.replaceChildren(busy ? spinner() : name ? icon(name) : '');
     }
   };
