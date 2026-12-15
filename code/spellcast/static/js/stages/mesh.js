@@ -26,7 +26,8 @@ import { countInput, progressBar, rowField, segmented, seedInput, sliderField, s
 import { ShellRefusal, attempt, confirmDialog, toast } from '../ui.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox,
-  gateLine, gateOpen, jobState, liveDeps, modelHeld, pressStage, stageJob, stagePressed, texturesBox, texturesOn, thumbUrl, toolGate,
+  gateLine, gateOpen, jobState, liveDeps, modelHeld, pressStage, stageButton, stageJob, stagePressed, texturesBox,
+  texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
   DEFAULT_DETAIL, STEPS, STEPS_TITLE, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
@@ -163,11 +164,8 @@ async function dropped(files) {
  * one (asked first: every 3D model made from a picture is made anew). Hidden where this computer makes no 3D models.
  */
 function goButtons() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ms-glyph' });
   let starting = false;
-  const whole = h('button', { type: 'button', class: 'btn primary ms-go stage-go', onclick: () => go() }, glyph, words, count);
+  const whole = stageButton('ms-go', () => go());
   const textures = texturesBox('mesh', () => sync());
   const el = h('div', { class: 'ms-go-row' }, whole, textures);
 
@@ -206,15 +204,8 @@ function goButtons() {
     const n = planCount(todo.length ? todo : again, 'mesh');
     whole.disabled = busy || !n;
     textures.sync();
-    whole.classList.toggle('working', busy);
-    words.textContent = busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate 3D' : 'Generate 3D again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'cube';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('cube'));
-    }
+    whole.show({ words: busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate 3D' : 'Generate 3D again',
+      icon: 'cube', count: n, busy });
     const does = todo.length ? planSummary(todo) : n ? `${planSummary(again)} Every one is made anew.` : '';
     whole.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
       : n ? `${does} ${texturesOn('mesh') ? 'Each gets its shape and its texture.'

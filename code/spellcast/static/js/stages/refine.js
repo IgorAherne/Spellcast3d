@@ -28,12 +28,12 @@ import { formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, bump, getProp, jobFor, projectId, store } from '../store.js';
 import { downloadHi3d, queueSettings, replaceProp, setRefine, setSteps, startJob } from '../actions.js';
-import { countInput, rowField, segmented, sliderField, spinner } from '../controls.js';
+import { countInput, rowField, segmented, sliderField } from '../controls.js';
 import { attempt } from '../ui.js';
-import { ring } from '../shell/anim.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine,
-  gateOpen, jobState, modelHeld, pressStage, stageJob, stagePressed, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
+  gateOpen, jobState, modelHeld, popStageButton, pressStage, stageButton, stageJob, stagePressed, statsBlock,
+  texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
 import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
@@ -196,7 +196,7 @@ async function pickRefine(patch) {
 
 let host = null;
 let ctx = null;
-let view = null;         // the prop view on screen: {key, el, go (the corner's button row), update(prop), destroy()}
+let view = null;         // the prop view on screen: {key, el, update(prop), destroy()}
 let shownId = null;      // the prop shown last, kept while nobody picks another
 let lastView = DEFAULT_VIEW;
 
@@ -224,11 +224,12 @@ function status(prop) {
  * in the model's file before any job reads it: actions.js startJob.)
  */
 function goButtons() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ms-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary ms-go stage-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('ms-go', () => go(), {
+    // Nothing chosen on the tiles, and nothing else holds it (a job at work, its tool): the pointer on it rings them.
+    waitsForTiles: () => !starting && !stageJob('mesh') && gateOpen(toolGate('mesh'))
+      && !boxesOf().some(refineChosen) && boxesOf().some(canChoose),
+  });
   const textures = texturesBox('refine', () => sync());
   const el = h('div', { class: 'ms-go-row' }, btn, textures);
 
@@ -250,15 +251,7 @@ function goButtons() {
     const busy = starting || (!n && !!stageJob('mesh'));
     btn.disabled = busy || !n || !gateOpen(toolGate('mesh'));
     textures.sync();
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'Refining…' : GO;
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'sparkles';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('sparkles'));
-    }
+    btn.show({ words: busy ? 'Refining…' : GO, icon: 'sparkles', count: n, busy });
     const refused = [...new Set(boxesOf().filter(refineChosen).map(cannotRefine).filter(Boolean))];
     btn.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
       : n ? `${REFINER_NAME[refinerOf()]} refines the 3D model of ${plural(n, 'chosen prop')} as it is now (a refined `
@@ -267,7 +260,6 @@ function goButtons() {
         : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : PICK;
   }
   el.sync = sync;
-  el.button = btn;
   return el;
 }
 
@@ -450,7 +442,7 @@ function buildProp(prop) {
       h('div', { class: 'sv-foot' }, error, gate, sidesFoot, one)));
 
   return {
-    key: id, el, go,
+    key: id, el,
     update(p) {
       const made = p.mesh || {};
       const cannot = cannotRefine(p);
@@ -585,7 +577,7 @@ export default {
     if (!prop || !canChoose(prop)) return;
     queueSettings(id, 'mesh', value === SKIP ? { refine_chosen: false } : { refine_chosen: true, refine_passes: [Number(value)] });
     render();
-    if (value !== SKIP) ring(view?.go?.button);     // what the pick is for: the button that refines the chosen props
+    if (value !== SKIP) popStageButton(host);     // what the pick is for: the button that refines the chosen props
   },
 
   /** The prop the workbench shows. */

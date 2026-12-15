@@ -24,7 +24,8 @@ import { attempt, confirmDialog, toast } from '../ui.js';
 import { licenseChip, licenseLine } from '../licenses.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn,
-  focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, stageJob, stagePressed, thumbUrl, toolGate,
+  focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, stageButton, stageJob, stagePressed, thumbUrl,
+  toolGate,
 } from './common.js';
 import { modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
@@ -234,11 +235,18 @@ function methodBar(id, ...extra) {
  * job per method); "… again" once none does (asked first: every clean mesh is made anew).
  */
 function goButton() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'rt-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary rt-go stage-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('rt-go', () => go(), { waitsForTiles: () => !starting && !working() && noSizes() });
+
+  /**
+   * The props it could retopologize - a 3D model, its method's tool able to take work, no job of it - have no size in
+   * the boxes on their tiles: that is all it waits for.
+   */
+  function noSizes() {
+    const could = boxesOf().filter((p) => !!p.mesh?.glb && !tileable(p) && !jobFor('retopo', p.id)
+      && gateOpen(toolGate('retopo', retopoMethod(p))));
+    return could.length > 0 && could.every((p) => !retopoSizes(p).length);
+  }
 
   async function go() {
     if (starting) return;
@@ -270,15 +278,8 @@ function goButton() {
     const busy = starting || (!todo.length && working());
     const n = planCount(todo.length ? todo : again, 'retopo');
     btn.disabled = busy || !n;
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'Retopologizing…' : todo.length || !again.length ? 'Retopo All' : 'Retopo All again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'grid';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('grid'));
-    }
+    btn.show({ words: busy ? 'Retopologizing…' : todo.length || !again.length ? 'Retopo All' : 'Retopo All again',
+      icon: 'grid', count: n, busy });
     btn.title = busy ? 'The props are being retopologized. Their tiles say how far each one is.'
       : todo.length ? `${planSummary(todo, toolName)} Each gets a clean mesh of every size in the boxes on its `
         + 'tile that it lacks.'

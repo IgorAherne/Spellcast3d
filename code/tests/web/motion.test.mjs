@@ -60,27 +60,25 @@ test('the choices of earlier versions read as full motion', async () => {
   }
 });
 
-test('arriving at a stage: the tiles ring first, the stage\'s own button pops once after the ring - at once without one, never with gentle motion', async () => {
+test('a stage\'s own button pops: up and down again once in half a second, nothing else on it; with gentle motion not at all', async () => {
   saved.clear();
-  const { POP_AFTER_RING, cueArrival, setMotionPref } = await freshAnim();
+  const { POP_MS, scalePop, setMotionPref } = await freshAnim();
   const played = [];
   const button = {
     animate(frames, timing) {
-      played.push([frames.map((f) => f.transform), timing.delay, timing.duration, timing.iterations ?? 1]);
+      played.push([frames.map((f) => f.transform), frames.some((f) => f.boxShadow), timing.delay ?? 0, timing.duration,
+        timing.iterations ?? 1]);
       return { finished: Promise.resolve(), playState: 'finished' };
     },
   };
-  const rings = [];
-  await cueArrival(() => { rings.push('ring'); return true; }, button);
-  assert.equal(POP_AFTER_RING, 700);
-  assert.deepEqual(played, [[['none', 'scale(1.12)', 'none'], 700, 340, 1]], 'one pop, as the ring (900 ms) fades');
-  await cueArrival(() => false, button);
-  assert.equal(played.at(-1)[1], 0, 'nothing rang: the button pops at once');
-  await cueArrival(() => true, null);
-  assert.equal(played.length, 2, 'no button that can act: no pop');
+  await scalePop(button);
+  assert.equal(POP_MS, 500);
+  assert.deepEqual(played, [[['none', 'scale(1.18)', 'none'], false, 0, 500, 1]], 'one swell and back, no ring');
+  await scalePop(null);
+  assert.equal(played.length, 1, 'no button: nothing');
   setMotionPref('reduced');
-  await cueArrival(() => { rings.push('ring'); return true; }, button);
-  assert.deepEqual([played.length, rings.length], [2, 2], 'gentle motion: the ring (it does not move), no pop');
+  await scalePop(button);
+  assert.equal(played.length, 1, 'gentle motion: no pop, and no ring in its place');
   setMotionPref('full');
 });
 

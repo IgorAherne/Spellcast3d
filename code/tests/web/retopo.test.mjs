@@ -400,6 +400,96 @@ test('boxes brought down to one size that is made: the hub picks it at the save,
 
 // ---- Retopo All, the clean meshes, the pick ----------------------------------------------------------------
 
+// ---- a stage's own button: one maker, one way it is found and popped ------------------------------------------------
+
+/** What animates while `run` and the `wait` ms after it go on: [element, its moves, ms after the start]. */
+async function animated(run, wait) {
+  const played = [];
+  const { animate } = FakeEl.prototype;
+  const t0 = Date.now();
+  FakeEl.prototype.animate = function (frames, timing) {
+    played.push([this, frames.map((f) => f.transform || f.boxShadow).join(' '), Date.now() - t0]);
+    return animate.call(this, frames, timing);
+  };
+  try {
+    run();
+    await new Promise((resolve) => realTimeout(resolve, wait));
+    await settle();
+  } finally {
+    FakeEl.prototype.animate = animate;
+  }
+  return played;
+}
+const POP = 'none scale(1.18) none';
+
+test('a stage\'s own button made by its one maker pops as the cues before it fade - pressable or not, in a stage added later too; a hidden one, or a button made otherwise, never', async () => {
+  const { popAfterCues, stageButton } = await load('stages/common.js');
+  // A stage added later: its button made by the maker, pressable or not yet, beside a button made by hand.
+  const host = new FakeEl('div');
+  const mine = stageButton('my-go', () => {});
+  mine.show({ words: 'Do it all', icon: 'grid', count: 2 });
+  mine.disabled = true;
+  const other = new FakeEl('button');
+  other.className = 'btn primary';
+  host.append(other, mine);
+  assert.deepEqual([mine.textContent, mine.classList.contains('stage-go')], ['Do it all2', true]);
+  // After a ring of 900 ms: not while it is on, then as it fades (at three quarters of it), and only that button.
+  let played = await animated(() => popAfterCues([900, 0], host), 450);
+  assert.deepEqual(played, [], 'nothing while the ring is on');
+  played = await animated(() => {}, 400);
+  assert.deepEqual(played.map(([el, moves]) => [el, moves]), [[mine, POP]], 'then the button, once');
+  // Nothing rang: at once. Hidden, or in a box that is: not at all.
+  played = await animated(() => popAfterCues([0, 0], host), 0);
+  assert.deepEqual(played.map(([el, moves]) => [el, moves]), [[mine, POP]]);
+  mine.hidden = true;
+  assert.deepEqual(await animated(() => popAfterCues([0], host), 0), []);
+  mine.hidden = false;
+  host.hidden = true;
+  assert.deepEqual(await animated(() => popAfterCues([0], host), 0), []);
+});
+
+test('arriving at Retopo: its "Retopo All" pops after the size boxes\' ring, and never rings itself', async () => {
+  const { popAfterCues } = await load('stages/common.js');
+  const { host, go } = await mount([prop('a', 'lato2'), prop('b', 'lato2')]);
+  const played = await animated(() => popAfterCues([900], host), 800);
+  assert.deepEqual(played.map(([el, moves]) => [el, moves]), [[go(), POP]]);
+  assert.ok(played[0][2] >= 650, `as the ring fades (${played[0][2]} ms)`);
+});
+
+test('the pointer on "Retopo All" while no tile has a size rings their boxes, once each time it comes; not while it waits for anything else, nor once it can act', async () => {
+  const { on } = await load('store.js');
+  const asked = [];
+  const off = on('beckon-tiles', () => asked.push('ring'));
+  try {
+    const { go, update } = await mount([prop('a', 'lato2', {}, []), prop('b', 'lato2', {}, [])]);
+    const hover = () => {
+      go().fire('pointerenter');
+      go().fire('pointermove');
+    };
+    assert.equal(go().disabled, true);
+    hover();
+    go().fire('pointerleave');
+    hover();
+    assert.deepEqual(asked, ['ring', 'ring'], 'no size anywhere: the boxes ring, once each time it comes');
+    // its tool cannot run here; a job at work; a size given (it can act): no ring
+    store.status.tools.lato2 = { ...store.status.tools.lato2, installed: false, state: 'not_installed' };
+    update();
+    hover();
+    store.status.tools.lato2 = { ...store.status.tools.lato2, installed: true, state: 'stopped' };
+    store.jobs = [hubJob({ id: 'j_1', stage: 'retopo', tool: 'lato2', status: 'running', prop_ids: ['a'], progress: {} })];
+    update();
+    hover();
+    store.jobs = [];
+    store.project.props[0].retopo.settings.sizes = [2];
+    update();
+    assert.equal(go().disabled, false);
+    hover();
+    assert.equal(asked.length, 2);
+  } finally {
+    off();
+  }
+});
+
 test('going down to Retopo starts no retopology; Retopo All queues one job per method for the props that lack a size', async () => {
   const props = [prop('a'), prop('b', 'triflow', {}, [4, 22]), prop('c', 'lato2'), prop('d', 'lato2'), prop('e', 'imesh'),
     made(prop('f', 'lato2'), 'lato2', { 2: 2000 }, { picked: 2 }),

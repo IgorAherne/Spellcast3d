@@ -522,6 +522,26 @@ test('until "Generate 3D" is pressed in the project, the viewport points at it a
   globalThis.setTimeout = realTimeout;
 });
 
+test('arriving at 3D: "Generate 3D" pops at once - the tiles there set nothing, so nothing rings before it - and never rings itself', async () => {
+  const { popAfterCues } = await load('stages/common.js');
+  const { host } = mount(prop('pixal3d'));
+  const [go] = host.byClass('ms-go');
+  const played = [];
+  const { animate } = FakeEl.prototype;
+  FakeEl.prototype.animate = function (frames, timing) {
+    played.push([this === go, frames.map((f) => f.transform || f.boxShadow).join(' ')]);
+    return animate.call(this, frames, timing);
+  };
+  try {
+    popAfterCues([0], host);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  } finally {
+    FakeEl.prototype.animate = animate;
+  }
+  assert.deepEqual(played, [[true, 'none scale(1.18) none']]);
+  MESH.unmount();
+});
+
 test('every setting of the 3D panel is on one line, its control beside its name; the quality reads 1K and 1.5K', () => {
   const { host } = mount(prop('pixal3d'));
   const rows = host.byClass('field-row').map((row) => [row.children[0].textContent,

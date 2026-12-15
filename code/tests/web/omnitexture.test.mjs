@@ -500,18 +500,24 @@ test('"Skip | Include" on a tile chooses the prop for Omni-Texture; a click on t
   assert.equal(OMNI.tileCheck, undefined, 'no box beside the tile');
   assert.equal(OMNI.pickTile, undefined, 'a click on the tile only opens the prop');
   assert.equal(OMNI.tileMark, undefined, 'no golden outline');
-  // Include rings the button it is for, once ("Omni-Texture the chosen"); Skip rings nothing.
+  // Include pops the button it is for, once ("Omni-Texture the chosen"): up and down again, no ring on it; Skip pops
+  // nothing.
   const rung = [];
   const { animate } = FakeEl.prototype;
-  FakeEl.prototype.animate = function (frames, timing) { rung.push([this.classList.contains('ot-go'), timing?.iterations]); return animate.call(this); };
+  FakeEl.prototype.animate = function (frames, timing) {
+    rung.push([this.classList.contains('ot-go'), frames.map((f) => f.transform || f.boxShadow).join(' '), timing?.duration]);
+    return animate.call(this);
+  };
   OMNI.chooseTile('p_1', 'include');
+  await settle();
   assert.equal(store.project.props[0].omnitexture.settings.chosen, true);
   assert.deepEqual([choice().value, choice().chosen], ['include', true], 'its tile is outlined');
-  assert.deepEqual(rung, [[true, 1]]);
+  assert.deepEqual(rung, [[true, 'none scale(1.18) none', 500]]);
   // Arriving here asks for the image generator alone, and only while a chosen prop waits for it; it takes the card
   // from no tool, and the retopology tool is never asked for from here (Retopo asks as the artist arrives there).
   assert.deepEqual(OMNI.warmWish(), { tool: 'qwen', stage: 'omnitexture' });
   OMNI.chooseTile('p_1', 'skip');
+  await settle();
   assert.equal(OMNI.warmWish(), null);
   assert.equal(choice().value, 'skip');
   assert.equal(rung.length, 1);
@@ -1076,6 +1082,59 @@ test('until "Omni-Texture the chosen" is pressed in the project, a chosen prop\'
   assert.equal(own.hidden, false);
   OMNI.unmount();
   await new Promise((resolve) => realTimeout(resolve, 450));     // (the project's ui saved after its pause, in this test)
+});
+
+test('the pointer on "Omni-Texture the chosen" while no tile includes a prop rings their "Skip | Include", once each time it comes; not while a job paints, nor once one is included', async () => {
+  const { on } = await load('store.js');
+  const asked = [];
+  const off = on('beckon-tiles', () => asked.push('ring'));
+  try {
+    const stage = await mount([plain(), { ...plain(), id: 'p_2', name: 'Crate' }]);
+    const go = () => stage.host.byClass('ot-go')[0];
+    const hover = () => {
+      go().fire('pointerenter');
+      go().fire('pointermove');
+    };
+    assert.equal(go().disabled, true);
+    hover();
+    go().fire('pointerleave');
+    hover();
+    assert.deepEqual(asked, ['ring', 'ring'], 'once for each time the pointer comes');
+    store.jobs = [hubJob({ id: 'j_1', stage: 'omnitexture', status: 'running', prop_ids: ['p_2'], progress: {}, errors: {} })];
+    stage.update();
+    hover();
+    store.jobs = [];
+    OMNI.chooseTile('p_1', 'include');
+    await settle();
+    hover();
+    assert.equal(asked.length, 2, 'a job at work, or a prop included: no ring');
+  } finally {
+    off();
+    OMNI.unmount();
+    await flushSettings();             // (the pick goes to the hub here, not into the next test's props)
+  }
+});
+
+test('arriving at Omni-Texture with nothing included: its first look\'s "Omni-Texture the chosen" pops as the tiles\' ring fades, disabled as it is', async () => {
+  const { popAfterCues } = await load('stages/common.js');
+  const stage = await mount([plain()]);
+  OMNI.update({ ...stage.ctx, selectedId: null });
+  const [go] = stage.host.byClass('ot-go');
+  assert.deepEqual([stage.host.byClass('ot-intro').length, go.disabled], [1, true]);
+  const played = [];
+  const { animate } = FakeEl.prototype;
+  FakeEl.prototype.animate = function (frames, timing) {
+    played.push([this === go, frames.map((f) => f.transform || f.boxShadow).join(' ')]);
+    return animate.call(this, frames, timing);
+  };
+  try {
+    popAfterCues([900], stage.host);
+    await new Promise((resolve) => realTimeout(resolve, 800));
+  } finally {
+    FakeEl.prototype.animate = animate;
+  }
+  assert.deepEqual(played, [[true, 'none scale(1.18) none']]);
+  OMNI.unmount();
 });
 
 test('a prop that was never OmniTextured, and is not chosen, still has "Render Masked" in the side panel while something on it is masked', async () => {

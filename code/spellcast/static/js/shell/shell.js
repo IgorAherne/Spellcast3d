@@ -9,6 +9,7 @@ import { h, isTyping } from '../dom.js';
 import { STAGES, boxesOf, draftOf, emit, on, stageTool, store, workStage } from '../store.js';
 import { updateUi, warmTool } from '../actions.js';
 import { warmAsk } from '../stages/rules.js';
+import { popAfterCues } from '../stages/common.js';
 import { spinner } from '../controls.js';
 import { ShellRefusal, dialogOpen, toast, toastError } from '../ui.js';
 import { syncThumbs } from '../stages/thumbs.js';
@@ -17,7 +18,7 @@ import { createPropList } from './proplist.js';
 import { createColumn } from './column.js';
 import { createBench } from './bench.js';
 import { createStatusLine } from './statusline.js';
-import { cueArrival, initMotion, swipe } from './anim.js';
+import { initMotion, swipe } from './anim.js';
 import { initTooltips } from './tooltips.js';
 import { hideTip, menuOpen } from './popups.js';
 
@@ -148,15 +149,16 @@ function enterProject() {
   attend();
 }
 
-/** The stage's own button on screen (`.stage-go`: in the viewport's corner, or over the call to action), when it can act now. */
-const stageButton = () => [...page.querySelectorAll('.stage-go')].find((b) => !b.disabled && b.getClientRects().length) || null;
-
 /**
  * The artist has arrived at a stage (the page swiped there, or opened on it): once, a ring out of what is set on the
  * tiles in view, where the stage has it there (proplist.beckonTiles: which props it works on is set there, not in its
- * panel), then the stage's own button pops where it can act - after the ring (anim.cueArrival).
+ * panel), and the stage's own cue where it has one (view.arrivalCue(ctx): it plays it, -> how long it lasts, ms);
+ * then the stage's own button pops, wherever it is shown (common.popAfterCues).
  */
-const attend = () => cueArrival(() => list.beckonTiles(), stageButton());
+function attend() {
+  const view = state.views[state.stage];
+  popAfterCues([list.beckonTiles(), guard(() => view.arrivalCue?.(makeCtx())) || 0], page);
+}
 
 // ---- the stage's tool, started early ----------------------------------------------------------------
 
@@ -423,6 +425,8 @@ export async function mountShell(host) {
   on('models', refresh);
   on('export', refresh);        // (the Export page's saving went on to the next prop)
   // A stage changed what a prop is (Images: its picture picked, or a picture made a prop): its tile rings.
+  // A stage's own button waits for what is set on the tiles, and the pointer came onto it: those ring (common.stageButton).
+  on('beckon-tiles', () => list.beckonTiles());
   on('pulse-prop', ({ id } = {}) => {
     list.reveal(id, true);
     list.pulse(id);

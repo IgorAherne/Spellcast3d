@@ -367,6 +367,68 @@ test('until "3D-Refine more" is pressed in the project, the panel offers no "Ref
   assert.equal(older.side('Refine it once more').hidden, false);
 });
 
+test('"3D-Refine more" pops - on arriving, as the tiles\' ring fades, also while nothing is chosen yet, and on a pick that chooses a prop - and never rings', async () => {
+  const { popAfterCues } = await load('stages/common.js');
+  const v = await mount([prop(1), prop(2)]);
+  const played = [];
+  const { animate } = FakeEl.prototype;
+  FakeEl.prototype.animate = function (frames, timing) {
+    played.push([this === v.go, frames.map((f) => f.transform || f.boxShadow).join(' ')]);
+    return animate.call(this, frames, timing);
+  };
+  try {
+    assert.equal(v.go.disabled, true, 'nothing chosen: it cannot act yet');
+    popAfterCues([900], v.host);
+    await new Promise((resolve) => realTimeout(resolve, 800));
+    assert.deepEqual(played, [[true, 'none scale(1.18) none']], 'it pops all the same: "then press here"');
+    played.length = 0;
+    REFINE.chooseTile('p_1', '1536');
+    await settle();
+    assert.deepEqual([played, v.go.disabled], [[[true, 'none scale(1.18) none']], false], 'a pick pops it, now it can act');
+    REFINE.chooseTile('p_1', 'skip');
+    await settle();
+    assert.equal(played.length, 1, 'Skip pops nothing');
+  } finally {
+    FakeEl.prototype.animate = animate;
+  }
+});
+
+test('the pointer on "3D-Refine more" while it waits for a pick on the tiles rings their choices, once each time it comes; not while it waits for anything else, nor once it can act', async () => {
+  const { on } = await load('store.js');
+  const asked = [];
+  const off = on('beckon-tiles', () => asked.push('ring'));
+  try {
+    const v = await mount([prop(1), prop(2)]);
+    const hover = () => {
+      v.go.fire('pointerenter');
+      v.go.fire('pointermove');
+      v.go.fire('pointermove');
+    };
+    hover();
+    assert.deepEqual(asked, ['ring'], 'nothing chosen: the tiles\' "Skip | 1024 | 1536" ring, once for one hover');
+    v.go.fire('pointerleave');
+    hover();
+    assert.equal(asked.length, 2, 'it came again: again');
+    // A refinement being made, the tool not here, or a pick made: no ring.
+    store.jobs = [hubJob({ id: 'j_1', stage: 'mesh', tool: 'pixal3d', status: 'running', prop_ids: ['p_2'],
+      progress: { done: 0, total: 1, fraction: 0.1 } })];
+    await v.update();
+    hover();
+    store.jobs = [];
+    store.status.tools.pixal3d = { ...store.status.tools.pixal3d, installed: false, state: 'not_installed' };
+    await v.update();
+    hover();
+    store.status.tools.pixal3d = { ...store.status.tools.pixal3d, installed: true, state: 'stopped' };
+    REFINE.chooseTile('p_1', '1536');
+    await v.update();
+    assert.equal(v.go.disabled, false);
+    hover();
+    assert.equal(asked.length, 2, 'only for the pick it waits for');
+  } finally {
+    off();
+  }
+});
+
 test('Hi3D’s AI models still on their way: the panel follows the download, and a refinement waits for it', async () => {
   const downloading = { available: false, code: true, downloading: true, done_bytes: 5_682_456_630, total_bytes: 11_364_913_260 };
   const v = await mount([prop(1, { chosen: true })], downloading);

@@ -27,18 +27,17 @@ import { h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { ACTIVE_JOB, boxesOf, getProp, jobFor, projectId, store } from '../store.js';
 import { queueSettings, replaceProp, startJob } from '../actions.js';
-import { field, segmented, spinner } from '../controls.js';
+import { field, segmented } from '../controls.js';
 import { attempt, confirmDialog, modal, toastError } from '../ui.js';
 import {
   INPUTS_KEY, afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn,
-  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, showConfigFile, stageJob, stagePressed,
-  statsBlock, thumbUrl, toolGate,
+  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, popStageButton, pressStage, showConfigFile, stageButton,
+  stageJob, stagePressed, statsBlock, thumbUrl, toolGate,
 } from './common.js';
 import {
   OMNI_BOLDNESS, TAKEN_OFF, meshTextured, omniBatch, omniBoldness, omniChosen, omniDetailAsked, omniDetailMade, omniDetailPair, omniFront, omniOwn, omniRepaints, omniStatus, omniTakeOff,
   omniTakenOff, omniTextured, omniViews, omniViewsEye, omniViewsHidden, omnitextureFresh, tileable,
 } from './rules.js';
-import { ring } from '../shell/anim.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import { livePreview } from './images.js';
 import { createFadeSlider } from './fadeslider.js';
@@ -308,11 +307,11 @@ async function showInputs(prop, shown) {
  * before(): waited for just before the job is asked for (the hand paint of the prop shown goes into its files).
  */
 function goButton({ before = null } = {}) {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ot-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary ot-go stage-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('ot-go', () => go(), {
+    // Nothing included on the tiles, and nothing else holds it (a job at work): the pointer on it rings them.
+    waitsForTiles: () => !starting && !working() && canRun() && !boxesOf().some(omniChosen) && boxesOf().some(canChoose),
+  });
 
   async function go() {
     if (starting) return;
@@ -345,16 +344,10 @@ function goButton({ before = null } = {}) {
     const busy = starting || (!todo.length && working());
     const n = todo.length || again.length;
     btn.disabled = busy || !n;
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'OmniTexturing…' : todo.length || !again.length ? 'Omni-Texture the chosen'
-      : 'Omni-Texture the chosen again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'sparkles';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('sparkles'));
-    }
+    btn.show({
+      words: busy ? 'OmniTexturing…' : todo.length || !again.length ? 'Omni-Texture the chosen' : 'Omni-Texture the chosen again',
+      icon: 'sparkles', count: n, busy,
+    });
     btn.title = busy ? 'The chosen props are being painted. Their tiles say how far each one is.'
       : n ? `Qwen-Image 2.1 paints a new colour texture for ${plural(n, 'chosen prop')}, from a few sides each.`
         : boxesOf().some((b) => omniChosen(b) && !omniFront(b))
@@ -384,7 +377,7 @@ function buildIntro() {
   const el = h('div', { class: 'sv sv-omnitexture sv-single' }, stage);
   let shown = null;
   return {
-    key: 'intro', el, go,
+    key: 'intro', el,
     update() {
       const run = canRun();
       const key = run ? 'choose' : `cant|${toolGate('omnitexture').text}`;
@@ -974,7 +967,7 @@ function buildProp(prop) {
   }
 
   return {
-    key: id, el, go,
+    key: id, el,
     update(p) {
       renderMedia(p);
       renderResult(p);
@@ -1066,7 +1059,7 @@ export default {
     queueSettings(id, 'omnitexture', { chosen });
     if (!chosen) return;
     render();           // (the first prop chosen takes the viewport: its view has the button)
-    ring(view?.go);     // what the pick is for: the button that paints the chosen props
+    popStageButton(host);     // what the pick is for: the button that paints the chosen props
   },
 
   /** Qwen-Image 2.1 starts early only while a chosen prop waits for its Omni-Texture (most props never come here). */

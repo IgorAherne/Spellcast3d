@@ -255,8 +255,17 @@
 .sv-place-gap { height: 6px; }
 .sv-place-hint { margin: 10px 0 0; }
 .sv-badges { position: absolute; top: 10px; left: 10px; z-index: 3; display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 64px); }
-/* The number on a stage's own button in the viewport's corner ("Retopo All", "Omni-Texture the chosen"): how many
-   props it works on - white on the button's violet. */
+/* A stage's own button in the viewport's lower-left corner (common.js stageButton: "Generate 3D", "3D-Refine more",
+   "Omni-Texture the chosen", "Retopo All"): its icon, its words, how many props it works on. Where it stands is its
+   stage's. */
+.btn.go-corner {
+  height: 42px; padding: 0 14px 0 12px; gap: 8px; font-size: 14px; font-weight: 650; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+.btn.go-corner.working:disabled { opacity: 0.85; cursor: progress; }
+.go-glyph { display: grid; place-items: center; }
+.go-glyph .icon { width: 18px; height: 18px; }
+.go-glyph .spinner { width: 16px; height: 16px; border-width: 2px; }
+/* The number on it: how many props it works on - white on the button's violet. */
 .go-count {
   min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; display: grid; place-items: center;
   font-size: 12.5px; font-variant-numeric: tabular-nums; background: #fff; color: var(--accent-deep);

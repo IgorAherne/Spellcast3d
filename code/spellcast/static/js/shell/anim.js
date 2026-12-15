@@ -1,6 +1,6 @@
 // The shell's motion: the whole page swiping from one stage to the next, a new prop sliding into the list,
-// the pop of a check a prop has just earned, the refusal shake, the call to action's attention pulse, and on arriving
-// at a stage a ring out of what is set on the tiles, then a pop of the stage's own button.
+// the pop of a check a prop has just earned, the refusal shake, the call to action's attention pulse, and the pop of a
+// stage's own button (stages/common.js popStageButton: on arriving at the stage, after the tiles' ring).
 //
 // Motion comes in two levels. 'full' is all of it. 'gentle' keeps what tells where things go, in short,
 // plain moves: the stages cross-fade instead of swiping, and nothing pops, bounces or pulses. Each viewer
@@ -112,6 +112,8 @@ export function ring(el, times = 1) {
   ], { duration: 700, easing: 'ease-out', iterations: times });
 }
 
+export const RIPPLE_MS = 900;     // one ring of a ripple
+
 /**
  * "Look here", for what is far from where the artist looks: a ring swells `spread` px out of `el`, `times` over, on a
  * layer of the page's own, so that no scrolling list round `el` cuts it off. No movement, as ring.
@@ -127,7 +129,7 @@ export function ripple(el, { spread = 40, times = 2 } = {}) {
   const run = wave.animate?.([
     { boxShadow: '0 0 0 0 rgba(139, 125, 255, 0.9)' },
     { boxShadow: `0 0 0 ${spread}px rgba(139, 125, 255, 0)` },
-  ], { duration: 900, easing: 'ease-out', iterations: times });
+  ], { duration: RIPPLE_MS, easing: 'ease-out', iterations: times });
   if (run) run.onfinish = run.oncancel = () => wave.remove();
   else wave.remove();
 }
@@ -141,23 +143,14 @@ export function beckon(el) {
   }
 }
 
-// After a ring out of the tiles (ripple: 900 ms), the stage's button pops this long after it began, as the ring fades:
-// the eye goes to the one, then to the other, never to both at once.
-export const POP_AFTER_RING = 700;
+/** How long the pop of a stage's own button takes (scalePop). */
+export const POP_MS = 500;
 
-/** "Here": `el` swells once and settles, 1 -> 1.12 -> 1 in a third of a second, after `delay` ms (full motion only). */
-export function scalePop(el, delay = 0) {
+/** "Press here": `el` swells and settles once, 1 -> 1.18 -> 1 in half a second (full motion only: no ring instead). */
+export function scalePop(el) {
   if (!el || !fullMotion()) return Promise.resolve();
-  return settle([el.animate([{ transform: 'none' }, { transform: 'scale(1.12)', offset: 0.45 }, { transform: 'none' }],
-    { duration: 340, delay, easing: 'ease-out' })], 900 + delay);
-}
-
-/**
- * The artist has arrived at a stage: `ringTiles()` rings what is set on the tiles, once, and says whether anything
- * rang; then `button` (the stage's own, where it can act; else null) pops once - after the ring, when there was one.
- */
-export function cueArrival(ringTiles, button) {
-  return scalePop(button, ringTiles() ? POP_AFTER_RING : 0);
+  return settle([el.animate([{ transform: 'none' }, { transform: 'scale(1.18)', offset: 0.4 }, { transform: 'none' }],
+    { duration: POP_MS, easing: 'ease-in-out' })], POP_MS + 400);
 }
 
 /** "No": 3 x 6 px sideways in 300 ms (a red flash with gentle motion). */
