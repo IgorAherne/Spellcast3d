@@ -854,29 +854,33 @@ test('Export saves the props one after another, the page there at once: the tile
     EXPORT.enter.run();                 // (pressed again meanwhile: nothing more)
     await settle();
     assert.deepEqual(held.map(([body]) => body), [{ props: ['a'] }]);
-    held[0][1]({ status: 200, text: async () => JSON.stringify({ folder: 'exports\\Props', files: ['a\\a.glb'], props: 1,
-      warnings: ['a: its roughness map is missing.'] }) });
+    held[0][1]({ status: 200, text: async () => JSON.stringify({ folder: 'exports\\Props', files: ['a\\L_a.glb', 'a\\H_a.glb'],
+      props: 1, warnings: ['a: its roughness map is missing.'] }) });
     await settle();
     EXPORT.update(ctx);
     assert.deepEqual([states(), said()], [['done', 'processing', 'unreachable', 'waiting'], ['Saving 2 of 3 props…', 'b']]);
     assert.deepEqual(held.map(([body]) => body), [{ props: ['a'] }, { props: ['b'] }], 'one prop at a time, those with a model');
     // A prop that cannot be saved says why; the next one is saved all the same.
-    held[1][1]({ status: 409, text: async () => JSON.stringify({ detail: 'b_high.fbx is open in another program.' }) });
+    held[1][1]({ status: 409, text: async () => JSON.stringify({ detail: 'H_b.fbx is open in another program.' }) });
     await settle();
     EXPORT.update(ctx);
     assert.deepEqual([states(), said()[0]], [['done', 'error', 'unreachable', 'processing'], 'Saving 3 of 3 props…']);
-    held[2][1]({ status: 200, text: async () => JSON.stringify({ folder: 'exports\\Props', files: ['d\\d_high.glb'], props: 1, warnings: [] }) });
+    held[2][1]({ status: 200, text: async () => JSON.stringify({ folder: 'exports\\Props', files: ['d\\H_d.glb'], props: 1, warnings: [] }) });
     await settle();
     EXPORT.update(ctx);
     assert.deepEqual(states(), ['done', 'error', 'unreachable', 'done']);
-    assert.equal(EXPORT.status(store.project.props[1]).message, 'b_high.fbx is open in another program.');
-    assert.equal(said()[0], 'Saved 2 props into exports\\Props');
+    assert.equal(EXPORT.status(store.project.props[1]).message, 'H_b.fbx is open in another program.');
+    // Each tile says which versions of its prop were saved; the panel and the toast the versions saved in all.
+    assert.equal(EXPORT.status(store.project.props[0]).message, 'Saved into the exports folder: high and low poly');
+    assert.equal(EXPORT.status(store.project.props[3]).message, 'Saved into the exports folder: high poly');
+    assert.equal(said()[0], 'Saved 2 props (high and low poly) into exports\\Props');
+    assert.match(panel().byClass('hint').at(-1).textContent, /L_ files are the low poly .*, H_ files the high poly/);
     assert.deepEqual(panel().byClass('ex-problems')[0].children.map((li) => li.textContent),
-      ['a: its roughness map is missing.', 'b: b_high.fbx is open in another program.']);
+      ['a: its roughness map is missing.', 'b: H_b.fbx is open in another program.']);
     const again = panel().all((e) => e.tagName === 'BUTTON' && e.textContent === 'Export all again')[0];
     assert.equal(again.disabled, false);
-    assert.match(toasts.textContent, /Saved 2 props to exports\\Props\. a: its roughness map is missing\./);
-    assert.match(toasts.textContent, /b: b_high\.fbx is open in another program\./);
+    assert.match(toasts.textContent, /Saved 2 props \(high and low poly\) to exports\\Props\. a: its roughness map is missing\./);
+    assert.match(toasts.textContent, /b: H_b\.fbx is open in another program\./);
     // Another project: its own page, nothing of this saving.
     store.project = { ...store.project, id: 'Other' };
     assert.deepEqual(states(), [null, null, 'unreachable', null]);

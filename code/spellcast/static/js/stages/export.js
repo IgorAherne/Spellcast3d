@@ -1,6 +1,7 @@
-// "Export All", the last stage: every prop's finished model - the bake, else the clean mesh, else its Omni-Texture or
-// 3D model (rules.finishedStage, the hub's exports.Exporter.save_all) - saved into its own folder of the project's
-// exports folder, ready to drag into a game engine. The call to action that leads here ("Export all") moves the page
+// "Export All", the last stage: both versions of every prop that has a 3D model (rules.finishedStage) - its low poly
+// (the bake, else the clean mesh) as L_ files and its high poly (its 3D model, or its Omni-Texture where used) as H_
+// files, the hub's exports.Exporter.save_all - saved into its own folder of the project's exports folder, ready to drag
+// into a game engine. The call to action that leads here ("Export all") moves the page
 // at once and starts the saving (exportAll): the props are saved one after another (POST .../export-all
 // {props: [one]}), each tile saying where its prop is and the panel how many are done; a toast says what came of it.
 // The workbench shows the prop's finished model where it stands in its saved files (placed in All Pivots).
@@ -19,16 +20,28 @@ import {
 import { DEFAULT_VIEW, modelPane, toastSaved } from './preview.js';
 import { finishedStage } from './rules.js';
 
-const SAVES = 'Every prop’s finished model is saved into its own folder of the project’s exports folder, ready to drag '
-  + 'into your game engine: the baked clean mesh, else the clean mesh, else the 3D model. Rigging (skeletons for '
-  + 'characters) is coming later.';
+// What Export all saves, under its buttons.
+export const SAVES = 'Each prop is saved in both versions, into its own folder of the project’s exports folder: L_ '
+  + 'files are the low poly (the clean mesh with its baked textures), H_ files the high poly (the detailed 3D model). '
+  + 'Sorted by name, each version’s files stay together. Rigging (skeletons for characters) is coming later.';
 const NOTHING = 'Nothing to save yet: it has no 3D model';
+
+/**
+ * Which versions of a prop the saved `files` hold (the hub's answer: "Barrel\\H_Barrel.glb", ...), in words: 'high and
+ * low poly', 'high poly' (a prop with no clean mesh, or whose retopology is skipped), 'low poly' or ''.
+ */
+export function savedVersions(files) {
+  const has = (start) => (files || []).some((f) => String(f).split(/[\\/]/).pop().startsWith(start));
+  const versions = [has('H_') && 'high', has('L_') && 'low'].filter(Boolean);
+  return versions.length ? `${versions.join(' and ')} poly` : '';
+}
 
 /** Opens the project's exports folder in File Explorer (the saving never opens it). */
 const openExports = () => attempt(() => api('POST', '/api/open-folder', { which: 'exports', project: projectId() }));
 
 // The saving under way, or the one done last: {project, ids (the props, in order), at (the one being saved; null once
-// all are through), results (prop id -> {saved, words}), warnings, answer (the hub's last: the folder)}.
+// all are through), results (prop id -> {saved, words: the versions saved, or why not}), files (every file saved),
+// warnings, answer (the hub's last: the folder)}.
 let run = null;
 const runHere = () => (run?.project === projectId() ? run : null);
 const saving = () => !!runHere() && runHere().at !== null;
@@ -45,7 +58,7 @@ export async function exportAll() {
   const project = projectId();
   const ids = boxesOf().filter(finishedStage).map((b) => b.id);
   if (!ids.length) return;
-  const mine = { project, ids, at: ids[0], results: new Map(), warnings: [], answer: null };
+  const mine = { project, ids, at: ids[0], results: new Map(), files: [], warnings: [], answer: null };
   run = mine;
   changed();
   await placementsSaved();
@@ -57,7 +70,8 @@ export async function exportAll() {
       const answer = await api('POST', `${projectApi(project)}/export-all`, { props: [id] });
       mine.answer = answer;
       mine.warnings.push(...(answer?.warnings || []));
-      mine.results.set(id, { saved: true });
+      mine.files.push(...(answer?.files || []));
+      mine.results.set(id, { saved: true, words: savedVersions(answer?.files) });
     } catch (e) {
       mine.results.set(id, { saved: false, words: e?.message || String(e) });
     }
@@ -67,11 +81,17 @@ export async function exportAll() {
   if (projectId() === project) tell(mine);
 }
 
+/** "3 props (high and low poly)": what a saving saved, for its result line and its toast. */
+function savedWhat(done, saved) {
+  const versions = savedVersions(done.files);
+  return versions ? `${plural(saved, 'prop')} (${versions})` : plural(saved, 'prop');
+}
+
 /** The toast once a saving is through: where the props went, what was warned of, which ones failed and why. */
 function tell(done) {
   const failed = done.ids.filter((id) => done.results.get(id)?.saved === false);
   const saved = done.ids.filter((id) => done.results.get(id)?.saved);
-  if (saved.length) toastSaved(plural(saved.length, 'prop'), { ...done.answer, warnings: done.warnings });
+  if (saved.length) toastSaved(savedWhat(done, saved.length), { ...done.answer, warnings: done.warnings });
   if (failed.length) {
     toast(failed.map((id) => `${getProp(id)?.name || id}: ${done.results.get(id).words}`).join(' '), 'error', 12000);
   }
@@ -101,7 +121,7 @@ function savingBox() {
     const saved = through - failed.length;
     title.textContent = working ? `Saving ${Math.min(through + 1, mine.ids.length)} of ${mine.ids.length} props…`
       : !mine ? 'Not saved yet'
-        : saved ? `Saved ${plural(saved, 'prop')} into ${String(mine.answer?.folder || 'the exports folder').replace(/\//g, '\\')}`
+        : saved ? `Saved ${savedWhat(mine, saved)} into ${String(mine.answer?.folder || 'the exports folder').replace(/\//g, '\\')}`
           : 'Nothing was saved';
     now.textContent = working ? getProp(mine.at)?.name || '' : '';
     now.hidden = !working;
@@ -171,7 +191,7 @@ export default {
   // The call to action that leads here starts the saving and moves on at once: the page shows how far it is.
   enter: {
     label: 'Export all',
-    hover: 'Saves every prop’s finished model, each prop in its own folder of the project’s exports folder, ready to drag into your game engine.',
+    hover: 'Saves every prop’s high poly (H_ files) and low poly (L_ files), each prop in its own folder of the project’s exports folder, ready to drag into your game engine.',
     gate: () => (boxesOf().some(finishedStage) ? { enabled: true }
       : { enabled: false, hint: 'Nothing to export yet: make a 3D model first.' }),
     run() {
@@ -201,7 +221,7 @@ export default {
   status(prop) {
     const mine = runHere();
     const result = mine?.results.get(prop.id);
-    if (result) return result.saved ? { state: 'done', message: 'Saved into the exports folder' } : { state: 'error', message: result.words };
+    if (result) return result.saved ? { state: 'done', message: `Saved into the exports folder: ${result.words}` } : { state: 'error', message: result.words };
     if (mine && mine.at !== null && mine.ids.includes(prop.id)) {
       return mine.at === prop.id ? { state: 'processing', message: 'Being saved…' } : { state: 'waiting', message: 'Waits to be saved' };
     }

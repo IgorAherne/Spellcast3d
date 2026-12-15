@@ -4266,7 +4266,7 @@ def test_the_page_sees_a_prop_fail_while_the_one_before_finishes_behind(api: Any
 
 # ---- Export all ----------------------------------------------------------------------------------------------------
 
-def test_export_all_saves_a_used_omnitexture_in_place_of_the_3d_model(tmp_path: Path) -> None:
+def test_export_all_saves_a_used_omnitexture_as_the_high_poly(tmp_path: Path) -> None:
     store = ProjectStore(tmp_path / "projects")
     store.create_project("Demo")
     ids = {}
@@ -4284,15 +4284,19 @@ def test_export_all_saves_a_used_omnitexture_in_place_of_the_3d_model(tmp_path: 
     saved = exporter.save_all("Demo")
     folder = tmp_path / "exports" / "Demo"
     assert saved.props == 3 and saved.warnings == []
-    assert (folder / "Used" / "Used_high.glb").read_bytes() == b"glTF-omnitexture 1"
-    assert (folder / "Left_out" / "Left_out_high.glb").read_bytes() == b"glTF of Left out"
-    assert (folder / "Stale" / "Stale_high.glb").read_bytes() == b"glTF of Stale"
+    assert (folder / "Used" / "H_Used.glb").read_bytes() == b"glTF-omnitexture 1"
+    assert (folder / "Left_out" / "H_Left_out.glb").read_bytes() == b"glTF of Left out"
+    assert (folder / "Stale" / "H_Stale.glb").read_bytes() == b"glTF of Stale"
     used_dir = store.prop_dir("Demo", ids["Used"])
     assert (used_dir / ST).resolve() in {src.resolve() for src, _formats, _name in converter.calls}
     assert (used_dir / "export_cache" / "omnitexture" / "fbx").is_dir(), "its conversions are cached apart"
-    # The 3D stage's own buttons save the 3D model itself.
+    # Projection's buttons with its High view on save the same high poly; the 3D stage's save the 3D model itself.
+    high = exporter.save_prop("Demo", ids["Used"], "high", "glb")
+    assert high.shown == "H_Used.glb" and (folder / "Used" / "H_Used.glb").read_bytes() == b"glTF-omnitexture 1"
+    assert exporter.save_prop("Demo", ids["Left out"], "high", "glb").shown == "H_Left_out.glb"
+    assert (folder / "Left_out" / "H_Left_out.glb").read_bytes() == b"glTF of Left out"     # not used: the 3D model
     one = exporter.save_prop("Demo", ids["Used"], "mesh", "glb")
-    assert one.shown == "Used_high.glb" and (folder / "Used" / "Used_high.glb").read_bytes() == b"glTF of Used"
+    assert one.shown == "H_Used.glb" and (folder / "Used" / "H_Used.glb").read_bytes() == b"glTF of Used"
 
 
 def test_the_whole_omnitexture_taken_off_is_a_step_that_is_no_model_and_ctrl_z_brings_it_back(api: Any) -> None:

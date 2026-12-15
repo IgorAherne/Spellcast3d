@@ -9,6 +9,8 @@ and instant_meshes_brush, never the hub. The request is one of
 
     {"cmd": "convert", "src": <model file (.glb)>, "name": <file name without extension>,
      "outputs": {"fbx": <folder>, "obj": <folder>}}          (either or both formats)
+     ... or "src": a bake's FBX with "outputs": {"fbx": <folder>} alone and "files": {<a map file it names>: <its
+     new name>}: the same file under that name, naming its maps so (spellbake.fbx.renamed)
      ... and optionally "placement": {"move": [x, y, z], "turn": [x, y, z, w]}, where the artist put the
      prop (spellbake.convert.placement_of): every file holds the model moved and turned so, and "outputs"
      may then ask for "glb" too - the model's own GLB with the placement in it
@@ -117,12 +119,16 @@ def run_convert(request: dict[str, Any], out: Output) -> dict[str, Any]:
     if not isinstance(outputs, dict) or not outputs or set(outputs) - set(formats) \
             or not all(isinstance(v, str) and v for v in outputs.values()):
         raise RequestError(f"'outputs' must map some of {', '.join(formats)} to folders")
+    files = request.get("files", {})
+    if not isinstance(files, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v and Path(v).name == v for k, v in files.items()):
+        raise RequestError("'files' must map the file names an FBX holds to file names")
     finals = {fmt: Path(folder) for fmt, folder in outputs.items()}
     temporary = {fmt: folder.with_name(folder.name + ".tmp") for fmt, folder in finals.items()}
     try:
         for folder in temporary.values():
             shutil.rmtree(folder, ignore_errors=True)
-        result = convert(Path(src), temporary, name=name, progress=out.progress, placement=placement)
+        result = convert(Path(src), temporary, name=name, progress=out.progress, placement=placement, files=files)
         for fmt, folder in temporary.items():
             _replace_folder(folder, finals[fmt])
     finally:

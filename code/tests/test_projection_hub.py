@@ -78,16 +78,18 @@ def ready_to_bake(store: ProjectStore, project: str, prop_id: str, low_poly: str
 class FakeConverter:
     """Stands in for exports.run_export_worker (the hub venv cannot run export_worker.py): writes the files
     the worker would, and remembers each call as (source GLB, formats, name) - and the placements it was given, one
-    per call (None: the model as it is)."""
+    per call (None: the model as it is), and the renamed map files (a bake's FBX)."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[Path, list[str], str]] = []
         self.placements: list[dict[str, Any] | None] = []
+        self.files: list[dict[str, str]] = []
 
     def __call__(self, src: Path, outputs: dict[str, Path], name: str,
-                 placement: dict[str, Any] | None = None) -> dict[str, Any]:
+                 placement: dict[str, Any] | None = None, files: dict[str, str] | None = None) -> dict[str, Any]:
         self.calls.append((Path(src), sorted(outputs), name))
         self.placements.append(placement)
+        self.files.append(files or {})
         result: dict[str, Any] = {"warnings": []}
         for fmt, folder in outputs.items():
             folder.mkdir(parents=True, exist_ok=True)
@@ -565,22 +567,28 @@ def test_api_projection_job_saved_files_and_tool_stop(hub: Any, tmp_path: Path) 
     assert baked["glb"] == "projection/bake_001/projection.glb" and baked["stale"] is False
     assert client.get(f"/files/Demo/props/{pid}/{baked['fbx']}").content == b"Kaydara FBX Binary"
 
-    # The bake's files, flat in the prop's folder exports/Demo/Wooden_barrel: the MTL and the OBJ's mtllib name
-    # the flat map files.
+    # The bake's files, flat in the prop's folder exports/Demo/Wooden_barrel, each starting with L_ (the low poly):
+    # the MTL and the OBJ's mtllib name the flat map files.
     folder = tmp_path / "exports" / "Demo" / "Wooden_barrel"
     obj = client.post(url, json={"stage": "projection", "format": "obj"}).json()
-    assert obj == {"folder": "exports\\Demo\\Wooden_barrel", "folder_path": str(folder), "shown": "Wooden_barrel.obj",
-                   "files": ["Wooden_barrel.obj", "Wooden_barrel.mtl", "Wooden_barrel_basecolor.png",
-                             "Wooden_barrel_normal.png", "Wooden_barrel_orm.png"], "opened": False, "warnings": []}
+    assert obj == {"folder": "exports\\Demo\\Wooden_barrel", "folder_path": str(folder), "shown": "L_Wooden_barrel.obj",
+                   "files": ["L_Wooden_barrel.obj", "L_Wooden_barrel.mtl", "L_Wooden_barrel_basecolor.png",
+                             "L_Wooden_barrel_normal.png", "L_Wooden_barrel_orm.png"], "opened": False, "warnings": []}
     assert sorted(p.name for p in folder.iterdir()) == sorted(obj["files"])
-    assert (folder / "Wooden_barrel.mtl").read_text(encoding="utf-8") == \
-        "newmtl projection\nmap_Kd Wooden_barrel_basecolor.png\n"
-    assert (folder / "Wooden_barrel.obj").read_text(encoding="utf-8") == "mtllib Wooden_barrel.mtl\nv 0 0 0\n"
-    assert (folder / "Wooden_barrel_normal.png").read_bytes().endswith(b"normal")
+    assert (folder / "L_Wooden_barrel.mtl").read_text(encoding="utf-8") == \
+        "newmtl projection\nmap_Kd L_Wooden_barrel_basecolor.png\n"
+    assert (folder / "L_Wooden_barrel.obj").read_text(encoding="utf-8") == "mtllib L_Wooden_barrel.mtl\nv 0 0 0\n"
+    assert (folder / "L_Wooden_barrel_normal.png").read_bytes().endswith(b"normal")
+    # Its own FBX is saved again by the worker under the new name, the map files it names renamed the same way.
+    converter = app.state.hub.exporter.convert
     fbx = client.post(url, json={"stage": "projection", "format": "fbx"}).json()
-    assert fbx["files"] == ["Wooden_barrel.fbx"] and (folder / "Wooden_barrel.fbx").read_bytes() == b"Kaydara FBX Binary"
-    assert client.post(url, json={"stage": "projection", "format": "glb"}).json()["shown"] == "Wooden_barrel.glb"
-    assert (folder / "Wooden_barrel.glb").read_bytes() == b"glTF-baked"
+    assert fbx["files"] == ["L_Wooden_barrel.fbx"]
+    assert (folder / "L_Wooden_barrel.fbx").read_bytes() == b"Kaydara FBX Binary Kaydara FBX Binary"
+    prop_dir = store.prop_dir("Demo", pid)
+    assert converter.calls[-1] == (prop_dir / baked["fbx"], ["fbx"], "L_Wooden_barrel")
+    assert converter.files[-1] == {f"maps/{key}.png": f"L_Wooden_barrel_{key}.png" for key in ("basecolor", "normal", "orm")}
+    assert client.post(url, json={"stage": "projection", "format": "glb"}).json()["shown"] == "L_Wooden_barrel.glb"
+    assert (folder / "L_Wooden_barrel.glb").read_bytes() == b"glTF-baked"
     for body in ({"stage": "retopo", "format": "obj"}, {"stage": "projection", "format": "zip"}, {}):
         assert client.post(url, json=body).status_code == 400
     assert client.get(f"/api/projects/Demo/props/{pid}/projection/obj.zip").status_code == 404     # no zips any more

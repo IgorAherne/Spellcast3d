@@ -179,6 +179,9 @@ const FORMATS = [
   { format: 'obj', title: 'With its .mtl and the texture maps as PNG next to it, for any other program.' },
 ];
 
+/** Which version of the prop a save of `stage` writes, as the hub names its files: H_ the high poly, L_ the low. */
+export const savedVersion = (stage) => (stage === 'projection' ? 'low' : 'high');
+
 /**
  * The toast after a save into the export folder: "Saved <what> to exports\Tavern props" when File
  * Explorer opened there, else with the folder's whole path (folder_path) so the artist can find it,
@@ -196,12 +199,15 @@ export function toastSaved(what, answer) {
 /**
  * The [.glb] [.fbx] [.obj] buttons of a prop's model under a small caption: a press asks the hub to
  * write that file into the prop's folder in the project's export folder (POST .../export {stage, format};
- * stage 'mesh': the 3D model, 'projection': the baked clean mesh), which then shows it in File Explorer,
- * ready to drag into a game engine. The browser downloads nothing. sync(prop, enabled) shows them for `prop` (null hides
- * them); enabled: false while its result is being made again. before(): awaited first (Projection: the painting
- * still on its way to the bake's files gets there).
+ * stage 'mesh': the 3D model, 'high': the high poly the bake reads, both as H_ files; 'projection': the baked clean
+ * mesh, as L_ files), which then shows it in File Explorer, ready to drag into a game engine. The browser downloads
+ * nothing. `stage` may be a function asked at each press (Projection: what its High | Low switch shows). The caption
+ * names the version saved. sync(prop, enabled) shows them for `prop` (null hides them); enabled: false while its
+ * result is being made again. before(): awaited first (Projection: the painting still on its way to the bake's
+ * files gets there).
  */
 export function exportButtons(stage, { before = null } = {}) {
+  const stageNow = typeof stage === 'function' ? stage : () => stage;
   let prop = null;
   let enabled = true;
   let saving = null;   // the format the hub is writing now
@@ -211,12 +217,15 @@ export function exportButtons(stage, { before = null } = {}) {
     b.dataset.format = format;
     return b;
   });
-  const el = h('div', { class: 'sv-export', hidden: true },
-    h('div', { class: 'sv-export-caption', title: 'Every prop gets its own folder in the project folder, and File Explorer '
-      + 'opens there with the file selected: drag it into your game engine from there.' }, 'Save to the project folder'),
-    h('div', { class: 'sv-export-btns' }, buttons));
+  const caption = h('div', { class: 'sv-export-caption' });
+  const el = h('div', { class: 'sv-export', hidden: true }, caption, h('div', { class: 'sv-export-btns' }, buttons));
 
   const paint = () => {
+    const version = savedVersion(stageNow());
+    caption.textContent = `Save the ${version} poly to the project folder`;
+    caption.title = `Its files start with ${version === 'high' ? 'H_' : 'L_'} (H_ the high poly, L_ the low poly), so `
+      + 'each version stays together when sorted by name. Every prop gets its own folder in the project folder, and '
+      + 'File Explorer opens there with the file selected: drag it into your game engine from there.';
     for (const b of buttons) {
       b.disabled = !!saving || !enabled;
       b.classList.toggle('working', b.dataset.format === saving);
@@ -231,7 +240,7 @@ export function exportButtons(stage, { before = null } = {}) {
     paint();
     try {
       await before?.();
-      const answer = await api('POST', `${propApi(pid, id)}/export`, { stage, format });
+      const answer = await api('POST', `${propApi(pid, id)}/export`, { stage: stageNow(), format });
       toastSaved(answer?.shown || answer?.files?.[0] || `${name}.${format}`, answer);
     } catch (e) {
       toast(e.message || String(e), 'error');
