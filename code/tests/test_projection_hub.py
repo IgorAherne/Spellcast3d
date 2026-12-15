@@ -271,6 +271,18 @@ def test_props_get_a_projection_block_that_goes_stale_with_its_inputs(tmp_path: 
     assert store.get_prop("P", pid)["mesh"]["settings"]["texture_size"] == 2048
     assert store.add_prop("P", "The next one")["mesh"]["settings"]["texture_size"] == 2048      # copied, as any setting
 
+    # The 3D stage's old High-poly detail, 300,000, likewise: today's in a project from before it, once.
+    today = projects_mod.DEFAULT_DETAIL
+    assert DEFAULT_STAGE_SETTINGS["mesh"]["decimation_target"] == today != 300_000
+    data = json.loads(file.read_text(encoding="utf-8"))
+    for marked, kept, expected in (({}, 300_000, today), ({}, 200_000, 200_000), ({"detail_default": today}, 300_000, 300_000)):
+        data["props"][0]["mesh"]["settings"]["decimation_target"] = kept
+        file.write_text(json.dumps({**{k: v for k, v in data.items() if k != "detail_default"}, **marked}), encoding="utf-8")
+        assert store.get_prop("P", pid)["mesh"]["settings"]["decimation_target"] == expected
+    store.patch_prop("P", pid, {"mesh": {"settings": {"decimation_target": 300_000}}})
+    assert json.loads(file.read_text(encoding="utf-8"))["detail_default"] == today
+    assert store.get_prop("P", pid)["mesh"]["settings"]["decimation_target"] == 300_000
+
 
 def test_model_files_are_saved_inside_their_folder(tmp_path: Path) -> None:
     folder = tmp_path / "import_001"

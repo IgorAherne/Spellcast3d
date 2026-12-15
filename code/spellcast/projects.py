@@ -91,13 +91,15 @@ _UV_DEFAULT_KEY = "uv_leniency_default"
 TEXTURE_SIZE = 4096
 _OLD_TEXTURE_SIZE = 2048
 _TEXTURE_DEFAULT_KEY = "texture_size_default"
+# The 3D stage's High-poly detail of a new prop: the triangles its model is reduced to (mesh.settings.decimation_target).
+# The one value the others follow: the adapter imports it, the launcher's request and the page's slider
+# (stages/rules.js DEFAULT_DETAIL) mirror it, compared by tests. 300,000 was the default before, and stays in a
+# project as the texture's old side would: a prop holding it takes this one, once (_DETAIL_DEFAULT_KEY).
+DEFAULT_DETAIL = 500_000
+_OLD_DETAIL = 300_000
+_DETAIL_DEFAULT_KEY = "detail_default"
 # Per editable stage (a stage with a tool): the settings a new prop starts with, and its result keys.
 # A new stage needs one entry here (and a tool in paths.STAGES); the stages without a tool get {}.
-# The 3D stage's High-poly detail of a new prop: the triangles its model is reduced to (mesh.settings.decimation_target).
-# The one value the others follow: the adapter's and the membench's defaults import it, the launcher's and the page's
-# (stages/rules.js DEFAULT_DETAIL) mirror it, compared by tests.
-DEFAULT_DETAIL = 500_000
-
 STAGE_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
     "images": {
         # Shared by the image generators: prompt (sent as typed), width, height (the Shape, at 1K), seed,
@@ -1686,6 +1688,8 @@ def _normalize(data: dict[str, Any], folder_name: str) -> dict[str, Any]:
     data[_UV_DEFAULT_KEY] = UV_LENIENCY                 # kept by the project's next write
     old_texture_default = data.get(_TEXTURE_DEFAULT_KEY) != TEXTURE_SIZE
     data[_TEXTURE_DEFAULT_KEY] = TEXTURE_SIZE           # likewise
+    old_detail_default = data.get(_DETAIL_DEFAULT_KEY) != DEFAULT_DETAIL
+    data[_DETAIL_DEFAULT_KEY] = DEFAULT_DETAIL          # likewise
     has_draft = False
     for prop in data["props"]:
         prop.setdefault("name", prop["id"])
@@ -1715,6 +1719,8 @@ def _normalize(data: dict[str, Any], folder_name: str) -> dict[str, Any]:
             if (old_texture_default and stage in ("mesh", "projection")
                     and block["settings"].get("texture_size") == _OLD_TEXTURE_SIZE):
                 block["settings"]["texture_size"] = TEXTURE_SIZE
+            if old_detail_default and stage == "mesh" and block["settings"].get("decimation_target") == _OLD_DETAIL:
+                block["settings"]["decimation_target"] = DEFAULT_DETAIL
             if stage == "mesh":
                 _normalize_mesh(block, saved, says_geometry)
             if stage == "omnitexture":
