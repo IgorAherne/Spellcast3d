@@ -337,7 +337,8 @@ export const tileable = (box) => box?.images?.settings?.tileable === true && box
 /**
  * The prop's 3D model was made from its front view alone although its views are several: Pixal3D's
  * multi-view models were not downloaded then (adapters/pixal3d.py makes it so, and says it in
- * mesh.stats.warning).
+ * mesh.stats.warning). Its other views stay the prop's pictures of their sides: the slots Omni-Texture and
+ * 3D-Refine share show them (the hub's adapters/omnitexture.py made_from).
  */
 export const frontOnly = (box) => !!box.mesh?.glb && !box.mesh.imported && box.mesh.stats?.mode === 'single'
   && effectiveViews(box.images).length >= 2 && box.mesh.source === meshSource(box.images);

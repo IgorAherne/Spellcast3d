@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from spellcast import paths, projects
-from spellcast.adapters import pixal3d
+from spellcast.adapters import omnitexture, pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
 from spellcast.projects import (DEFAULT_DETAIL, DEFAULT_REFINE, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
@@ -519,6 +519,124 @@ def test_without_a_picture_of_its_back_a_model_is_refined_by_its_front_every_tim
     second = adapter._request(own.get_prop("P", opid), {"refine": True, "refiner": "hi3d"}, ofolder).body
     assert second["shape_back"] is True and Path(second["shape_picture"]).read_bytes() == PNG + b"its back"
     assert second["refine_imported"] is True
+
+
+def front_only_prop(tmp_path: Path, sliced: bool = False) -> tuple[ProjectStore, str, Path]:
+    """A prop with a Front and a Back view whose 3D model was made from the front view alone (the multi-view models
+    missing): the framed front it saw lies in mesh/views. sliced: both views are parts of one sheet, else each is a
+    picture of its own."""
+    store, pid, folder = a_prop(tmp_path)
+    front = store.get_prop("P", pid)["images"]["chosen"]
+    other = store.add_images("P", pid, [(PNG + b"other", "other.png")])["images"]["candidates"][-1]
+    if sliced:
+        store.select_image("P", pid, other)
+        views = [{"view": "front", "src": other, "rect": [0, 0, 32, 32]},
+                 {"view": "back", "src": other, "rect": [32, 0, 32, 32]}]
+    else:
+        store.select_image("P", pid, front)
+        views = [{"view": "front", "src": front, "rect": None}, {"view": "back", "src": other, "rect": None}]
+    store.set_views("P", pid, views)
+    (folder / "mesh" / "views").mkdir()
+    (folder / "mesh" / "views" / "0_front.png").write_bytes(PNG)
+    store.apply_stage_patch("P", pid, "mesh", {"source": mesh_source(store.get_prop("P", pid)["images"]),
+                                               "stats": {"seconds": 200.0, "seed": 77, "views": 1, "mode": "single"}})
+    assert projects.front_only(store.get_prop("P", pid))
+    return store, pid, folder
+
+
+def test_a_model_made_from_the_front_view_alone_is_refined_by_the_props_back_view_in_turn(tmp_path: Path) -> None:
+    """A model made from the front view alone (projects.front_only) still has the prop's other views as the pictures
+    of their sides: the Back slot shows the prop's back view, Hi3D reads the second refinement by it, and Omni-Texture
+    is shown it as well."""
+    store, pid, folder = front_only_prop(tmp_path)
+    adapter = Pixal3DAdapter()
+    back = next(v["src"] for v in store.get_prop("P", pid)["images"]["views"] if v["view"] == "back")
+    shown = lambda: [(e["side"], e["path"], e["given"], e.get("rect"))     # noqa: E731
+                     for e in omnitexture.examples_shown(folder, store.get_prop("P", pid))]
+    assert shown() == [("front", "mesh/views/0_front.png", False, None), ("back", back, False, None)]
+    assert omnitexture.pictures_of(folder, store.get_prop("P", pid)) == [("front", folder / "mesh" / "views" / "0_front.png"),
+                                                                        ("back", folder / back)]
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) == (folder / back, None)
+    shape = lambda: {key: value for key, value in adapter._request(      # noqa: E731
+        store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body.items() if key.startswith("shape_")}
+    assert shape() == {}, "the first refinement: by the prop's own front"
+    mesh = refined_once(store, pid, folder)["mesh"]
+    assert mesh["refined"]["sides"] == ["front"] and projects.refine_side(mesh, True) == "back"
+    assert shape() == {"shape_picture": str((folder / back).resolve()), "shape_rect": None, "shape_back": True}
+    assert refined_once(store, pid, folder)["mesh"]["refined"]["sides"] == ["front", "back"]
+    # a Back picture the artist gave wins over the prop's own
+    store.give_omnitexture_example("P", pid, "back", PNG + b"given")
+    given = store.get_prop("P", pid)["omnitexture"]["settings"]["examples"]["back"]
+    assert shown()[1] == ("back", given, True, None)
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) == (folder / given, None)
+
+
+def test_the_back_view_of_a_sheet_reaches_the_refiner_and_omnitexture_as_its_slice(tmp_path: Path) -> None:
+    """Views sliced out of one sheet: the Back slot shows the back's part of the sheet (its rect), Hi3D is sent the
+    sheet and that part, and Omni-Texture is shown a cut-out copy of it, which its job has the worker make once."""
+    store, pid, folder = front_only_prop(tmp_path, sliced=True)
+    prop = store.get_prop("P", pid)
+    sheet = prop["images"]["chosen"]
+    assert omnitexture.examples_shown(folder, prop) == [
+        {"side": "front", "path": "mesh/views/0_front.png", "given": False},
+        {"side": "back", "path": sheet, "given": False, "rect": [32, 0, 32, 32]}]
+    assert pixal3d.back_picture(prop, folder) == (folder / sheet, [32, 0, 32, 32])
+    cut_out = folder / omnitexture.SLICES / f"{Path(sheet).stem}-32_0_32_32.png"
+    assert omnitexture.pictures_of(folder, prop)[1] == ("back", cut_out)
+    refined_once(store, pid, folder)
+    body = Pixal3DAdapter()._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
+    assert (body["shape_picture"], body["shape_rect"], body["shape_back"]) == (str((folder / sheet).resolve()),
+                                                                               [32, 0, 32, 32], True)
+
+    class Line:
+        def __init__(self) -> None:
+            self.asked: list[dict[str, Any]] = []
+
+        async def call(self, request: dict[str, Any]) -> dict[str, Any]:
+            self.asked.append(request)
+            Path(request["out"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(request["out"]).write_bytes(PNG)
+            return {"picture": request["out"]}
+
+    line = Line()
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert line.asked == [{"cmd": "cut", "picture": str((folder / sheet).resolve()), "rect": [32, 0, 32, 32],
+                           "out": str(cut_out)}]
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert len(line.asked) == 1, "made once: kept while the sheet is not written again"
+    os.utime(folder / sheet, ns=(cut_out.stat().st_mtime_ns + 10 ** 9,) * 2)
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert len(line.asked) == 2, "the sheet written since: cut again"
+
+
+def test_views_that_are_not_the_models_are_never_shown_for_it(tmp_path: Path) -> None:
+    """Only the views a model made from the front alone was made from count: views changed since, a picture chosen
+    that is none of theirs, the views an earlier model left in mesh/views, and the views of the artist's own model
+    are never the pictures of its sides."""
+    sides = lambda store, pid, folder: [(e["side"], e["path"])       # noqa: E731
+                                        for e in omnitexture.examples_shown(folder, store.get_prop("P", pid))]
+    front = ("front", "mesh/views/0_front.png")
+    # an earlier model's back in mesh/views: the prop's own back view is shown, never that one
+    store, pid, folder = front_only_prop(tmp_path / "earlier")
+    (folder / "mesh" / "views" / "1_back.png").write_bytes(PNG + b"earlier")
+    back = next(v["src"] for v in store.get_prop("P", pid)["images"]["views"] if v["view"] == "back")
+    assert sides(store, pid, folder) == [front, ("back", back)]
+    # views changed since the model was made: none of them
+    store, pid, folder = front_only_prop(tmp_path / "changed")
+    views = store.get_prop("P", pid)["images"]["views"]
+    newer = store.add_images("P", pid, [(PNG + b"newer", "newer.png")])["images"]["candidates"][-1]
+    store.select_image("P", pid, views[0]["src"])
+    store.set_views("P", pid, [views[0], {"view": "back", "src": newer, "rect": None}])
+    assert not projects.front_only(store.get_prop("P", pid)) and sides(store, pid, folder) == [front]
+    # a picture chosen that is none of the views
+    store, pid, folder = front_only_prop(tmp_path / "chosen")
+    store.select_image("P", pid, store.add_images("P", pid, [(PNG + b"else", "else.png")])["images"]["candidates"][-1])
+    assert not projects.front_only(store.get_prop("P", pid)) and sides(store, pid, folder) == [front]
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) is None
+    # the artist's own model: its Front picture given alone, the views of its picture never
+    own, opid, ofolder = own_prop(tmp_path / "own")
+    assert [side for side, _path in sides(own, opid, ofolder)] == ["front"]
+    assert pixal3d.back_picture(own.get_prop("P", opid), ofolder) is None
 
 
 def test_api_the_front_and_back_pictures_stay_while_a_3d_job_of_the_prop_waits_or_runs(

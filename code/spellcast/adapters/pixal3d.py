@@ -131,7 +131,8 @@ def back_picture(prop: dict[str, Any], prop_dir: Path) -> tuple[Path, list[int] 
     """The picture of the prop's back that Hi3D reads a refinement's shape by, and the part of it that shows the back
     ([x, y, w, h]; None: all of it); None for a prop without one. It is what the page's Back slot shows
     (omnitexture.examples_shown): the picture the artist gave, else the prop's own back view - as Images has it, the
-    slice the 3D generator takes (its framed copy in mesh/views is written anew by the job that would read it)."""
+    slice the 3D generator takes (the framed copy in mesh/views a model made from the views shows is written anew by
+    the job that would read it), also for a model made from the front view alone (projects.front_only)."""
     from . import omnitexture       # not at the top: omnitexture imports procman, which imports the adapters
 
     shown = next((e for e in omnitexture.examples_shown(prop_dir, prop) if e["side"] == "back"), None)

@@ -150,7 +150,7 @@ const load = (path) => import(new URL(`../../spellcast/static/js/${path}`, impor
 const { store } = await load('store.js');
 const { flushSettings } = await load('actions.js');
 const { default: REFINE, cannotRefine, refineBatch } = await load('stages/refine.js');
-const { refinedBy } = await load('stages/rules.js');
+const { frontOnly, meshSource, refinedBy } = await load('stages/rules.js');
 const { hubJob } = await import('./hub_job.mjs');
 
 const ORIGINAL = 'mesh/unrefined.glb';
@@ -638,6 +638,32 @@ test('a model refined once more is read by its Back picture where the prop has o
   await settle();
   assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d' } });
   store.jobs = [];
+});
+
+test('a model made from the front view alone is refined by the prop\'s Back view in turn: its slot, the mark and the button say so', async () => {
+  const views = (back) => [{ view: 'front', src: 'images/0001.png', rect: null }, { view: 'back', ...back }];
+  /** The prop with Front and Back views, its model made from the front alone and refined once by it. */
+  const made = (back) => {
+    const images = { chosen: 'images/0001.png', candidates: ['images/0001.png', 'images/0002.png'], views: views(back) };
+    return prop(1, { images, mesh: { source: meshSource(images), stats: { seconds: 190, seed: 7, views: 1, mode: 'single' },
+      refined: { passes: [1536], sides: ['front'] }, unrefined: ORIGINAL } });
+  };
+  const said = async (p, back) => {
+    const v = await mount([p], undefined, [{ side: 'front', path: 'mesh/views/0_front.png', given: false }, back]);
+    const slot = v.host.byClass('ot-slot').find((e) => e.getAttribute('data-view') === 'back');
+    const img = slot.all((n) => n.tagName === 'IMG')[0];
+    return [slot.classList.contains('next'), v.side('Refine it once more').title.match(/by its (\w+) picture/)?.[1],
+      img.attrs.src.split('/props/p_1/')[1].split('?')[0], slot.byClass('ip-crop')[0]?.style.cssText ?? null];
+  };
+  const whole = made({ src: 'images/0002.png', rect: null });
+  assert.equal(frontOnly(whole), true);
+  assert.deepEqual(await said(whole, { side: 'back', path: 'images/0002.png', given: false }),
+    [true, 'Back', 'images/0002.png', null], 'the prop\'s own back view, read next');
+  // a back view sliced out of a sheet: the slot shows its part of the sheet
+  const sliced = made({ src: 'images/0001.png', rect: [32, 0, 32, 64] });
+  assert.equal(frontOnly(sliced), true);
+  assert.deepEqual(await said(sliced, { side: 'back', path: 'images/0001.png', given: false, rect: [32, 0, 32, 64] }),
+    [true, 'Back', 'images/0001.png', 'aspect-ratio: 32 / 64; height: 100%']);
 });
 
 test('"Texture from: Front | All sides" for the artist\'s own textured model where the multi-view models are here: the front at first', async () => {

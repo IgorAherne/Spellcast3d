@@ -1,6 +1,7 @@
 // The pictures Omni-Texture goes by for one prop, at the top of the stage's right panel: four slots - Front, Back,
 // "← Left", "Right →", as Images' Multi-view has them (importpanel.js), smaller. A slot shows what the next painting
-// is shown of that side: the prop's own picture (one its 3D model was made from), or one the artist gave here in
+// is shown of that side: the prop's own picture (one its 3D model was made from, or for a model made from the front
+// view alone the prop's view of that side; a slice as that part of its sheet), or one the artist gave here in
 // its place - for a model of their own, which has no pictures, or because another says more. A picture given here
 // leaves the prop's pictures, its 3D model and what was made from them as they are. 3D-Refine's panel shows the Front
 // and Back slots (its own words): the same pictures, which Hi3D reads a refined shape by in turn (rules.js refineSide),
@@ -13,8 +14,7 @@ import { dropTarget, h } from '../dom.js';
 import { icon } from '../icons.js';
 import { getProp, jobFor, projectId } from '../store.js';
 import { attempt, toast } from '../ui.js';
-import { boxFile } from './common.js';
-import { SLOTS, choosePicture, facingIcon, notAnImage, pastePicture } from './importpanel.js';
+import { SLOTS, choosePicture, facingIcon, notAnImage, pastePicture, thumb } from './importpanel.js';
 import { REFINE_SIDES, viewsSignature } from './rules.js';
 
 const TITLE = 'Will use these for inspiration when omni-texturing:';
@@ -116,7 +116,7 @@ export function createExamplesBox(propId, {
           : `${slot.label}: the prop’s own picture. Click to give ${usedBy(slot.view)} another in its place.`,
       'aria-label': have ? `${slot.label}: use another picture` : `${slot.label}: choose a picture`,
     }, have
-      ? h('span', { class: 'ip-thumb' }, h('img', { src: boxFile(p, have.path, have.path.split('/')[0]), alt: '', draggable: 'false' }))
+      ? thumb(p, have.path, Array.isArray(have.rect) ? have.rect : null, have.path.split('/')[0])
       : slot.view === 'left' || slot.view === 'right' ? facingIcon(slot.view) : icon('upload'));
     const out = `Take your ${slot.label} picture out (the prop’s own comes back, when it has one)`;
     const el = h('div', { class: `ot-slot${have ? ' filled' : ''}${marked ? ' next' : ''}`, 'data-view': slot.view },

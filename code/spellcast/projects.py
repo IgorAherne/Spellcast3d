@@ -1521,7 +1521,9 @@ def tileable_prop(prop: dict[str, Any]) -> bool:
 
 def front_only(prop: dict[str, Any]) -> bool:
     """The prop's 3D model was made from its front view alone although its views are several: Pixal3D's
-    multi-view models were not downloaded then (adapters/pixal3d.py). rules.js frontOnly gives the same."""
+    multi-view models were not downloaded then (adapters/pixal3d.py). Its other views stay the prop's pictures of
+    their sides, the views of this very model: the slots Omni-Texture and 3D-Refine share show them
+    (adapters/omnitexture.py made_from). rules.js frontOnly gives the same."""
     mesh, images = prop.get("mesh") or {}, prop.get("images") or {}
     return bool(mesh.get("glb")) and mesh.get("imported") in (None, False) \
         and (mesh.get("stats") or {}).get("mode") == "single" \

@@ -2759,6 +2759,30 @@ def test_a_picture_is_mirrored_without_a_model(tmp_path: Path) -> None:
     assert (tmp_path / "front.png").read_bytes() == before
 
 
+def test_a_slice_of_a_sheet_is_cut_out_without_a_model(tmp_path: Path) -> None:
+    """A view Images slices out of a sheet is cut out into a picture of its own, its part clamped to the sheet; a part
+    outside the sheet is an error, and nothing is written for it."""
+    pixels = np.zeros((40, 60, 4), np.uint8)
+    pixels[..., 3] = 255
+    pixels[:, 30:] = (0, 0, 255, 255)           # the back, blue, in the right half
+    Image.fromarray(pixels, "RGBA").save(tmp_path / "sheet.png")
+    out = tmp_path / "slices" / "sheet-30_0_40_40.png"
+
+    def asked(rect: list[int], to: Path) -> dict[str, Any]:
+        stdout = io.StringIO()
+        w.main(io.StringIO(json.dumps({"cmd": "cut", "picture": str(tmp_path / "sheet.png"), "rect": rect,
+                                       "out": str(to)}) + "\n"), stdout)
+        return json.loads(stdout.getvalue())
+
+    answer = asked([30, 0, 40, 40], out)
+    assert answer["ok"] and answer["picture"] == str(out)
+    with Image.open(out) as made:
+        assert (made.mode, made.size) == ("RGBA", (30, 40))
+        assert np.array_equal(np.asarray(made), pixels[:, 30:])
+    assert "error" in asked([70, 0, 10, 10], tmp_path / "slices" / "outside.png")
+    assert sorted(p.name for p in out.parent.iterdir()) == [out.name]
+
+
 def test_the_props_other_pictures_stand_together_in_one_without_a_model(tmp_path: Path) -> None:
     """The examples after the front share one picture: each cut to what it shows, all at one scale, on white - tall
     figures side by side in a row, wide ones one above the other -, none over another, and as large as the picture
