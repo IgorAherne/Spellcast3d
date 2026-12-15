@@ -2,8 +2,8 @@
 // run by Instant Meshes' process). The high poly is the 3D model, or its Omni-Texture while the prop is chosen for
 // one and has a fresh one (rules.highPoly). The workbench shows the baked low poly - or the high poly, to compare
 // up close - with the map bar, the bake settings, the bake's numbers and the [.glb] [.fbx] [.obj] buttons
-// that save it into the project folder. Once a prop's bake is fresh, those lead and its settings fold
-// away. The Export stage saves every prop's best result into that folder.
+// that save the model shown into the project folder (the bake as L_ files, the high poly as H_ files). Once a
+// prop's bake is fresh, those lead and its settings fold away. The Export stage saves both of every prop there.
 // The baked low poly can be painted in the viewport (paintbar.js): a marker and a clone stamp, saved into the
 // bake's map the view shows; baking again starts from new textures, so it asks first when the prop was painted.
 
@@ -74,6 +74,11 @@ export function bakeFacts(p) {
   };
 }
 
+/** What the save buttons ask the hub for while `shown` ('high' | 'low') is on screen: the high poly or the bake. */
+export const savedStage = (shown) => (shown === 'high' ? 'high' : 'projection');
+/** Whether the save buttons show for `p` while `shown` is on screen: it has that model. */
+export const savable = (p, shown) => !!(shown === 'high' ? p.mesh?.glb : p.projection?.glb);
+
 const STALE = 'Retopo, 3D model or Omni-Texture changed: bake again';
 /** A chosen prop whose Omni-Texture is not made: the row action and the call to action bake it once it is. */
 const awaitsOmniTexture = (p) => omniChosen(p) && !omniTextured(p);
@@ -107,6 +112,7 @@ function buildProp(prop) {
   ], side, (v) => {
     side = v;
     renderMedia(cur());
+    sync(cur());          // the save buttons save what is shown
   });
   const pane = modelPane({ tools: [sides], onView: (mode) => { lastView = mode; }, discord: true });
   const busy = busyLayer('projection');
@@ -255,7 +261,8 @@ function buildProp(prop) {
     'An OBJ with its MTL and the maps, for programs that read neither GLB nor FBX.');
 
   const stats = h('div', { class: 'sv-group tight' });
-  const exports = exportButtons('projection', { before: () => paint.flush() });
+  // High on: the high poly the bake reads (H_ files); Low: the bake (L_ files).
+  const exports = exportButtons(() => savedStage(side), { before: () => paint.flush() });
 
   let starting = false;   // until the job is queued: a double click must not queue it twice
   const bakeLabel = h('span');
@@ -322,7 +329,7 @@ function buildProp(prop) {
       : p.projection?.glb ? 'Bake again' : 'Bake textures';
     // A fresh bake: its export buttons lead, baking again is there quietly, the settings fold away.
     const fresh = !j && bakeFresh(p);
-    exports.sync(p.projection?.glb ? p : null, !j);
+    exports.sync(savable(p, side) ? p : null, !j);
     bakeBtn.classList.toggle('primary', !fresh);
     bakeBtn.classList.toggle('big', !fresh);
     bakeBtn.classList.toggle('ghost', fresh);

@@ -932,7 +932,7 @@ def test_saved_triflow_results_carry_no_warning(tmp_path: Path) -> None:
     exporter = Exporter(store, FakeConverter(), lambda fmt: None)
 
     saved = exporter.save_all("Demo")
-    assert saved.props == 3 and "Lamp\\Lamp_retopo.obj" in saved.files and "Crate\\Crate.glb" in saved.files
+    assert saved.props == 3 and "Lamp\\L_Lamp_retopo.obj" in saved.files and "Crate\\L_Crate.glb" in saved.files
     assert saved.warnings == []
     assert exporter.save_prop("Demo", ids["Crate"], "projection", "glb").warnings == []
 
@@ -950,13 +950,13 @@ def test_a_prop_whose_boxes_are_all_empty_skips_retopology_and_is_saved_as_its_d
     store.apply_stage_patch("Demo", ids["Lamp"], "retopo", {"obj": "retopo/triflow.obj", "method": TRIFLOW,
                                                             "source": "mesh/mesh.glb"})
     exporter = Exporter(store, FakeConverter(), lambda fmt: None)
-    assert "Lamp\\Lamp_retopo.obj" in exporter.save_all("Demo").files
+    assert "Lamp\\L_Lamp_retopo.obj" in exporter.save_all("Demo").files
     store.patch_prop("Demo", ids["Lamp"], {"retopo": {"settings": check_retopo_settings(
         {"sizes": [], "size_boxes": [None, None, None]})}})
     prop = store.get_prop("Demo", ids["Lamp"])
     assert retopo_skipped(prop) and prop["retopo"]["settings"]["size_boxes"] == [None, None, None]
     files = exporter.save_all("Demo").files
-    assert not any(name.endswith("_retopo.obj") for name in files) and any("Lamp_high" in name for name in files)
+    assert files and all(name.startswith("Lamp\\H_Lamp") for name in files)      # the high poly alone
     assert check_retopo_settings({"sizes": [1], "size_boxes": [None, 1, None]})["size_boxes"] == [None, 1, None]
     for wrong in ([None, "x"], [1, 2, 3, 4], "1", [None, 500]):
         with pytest.raises(ProjectError):

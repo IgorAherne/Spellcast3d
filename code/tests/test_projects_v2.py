@@ -740,13 +740,16 @@ def test_file_names_are_the_prop_names_and_stay_put() -> None:
     props = [{"id": f"p_{i:06d}", "name": name, "draft": draft} for i, (name, draft) in enumerate((
         ("Wooden barrel", False), ("wooden  BARREL", False), ("Barrel high", False), ("", True),
         ("Wooden barrel high", False), ("???", False), ("Épée d'or (v2)", False), ("Wooden barrel", False)))]
+    # Each prop's files are in its folder and start with L_ or H_: a name ending as the files once did ("high") or
+    # starting as they do now ("L ...") meets no other prop's.
     assert exports.file_stems(props) == {
         "p_000000": "Wooden_barrel", "p_000001": "wooden_BARREL_2", "p_000002": "Barrel_high",
-        "p_000004": "Wooden_barrel_high_2",        # not the first barrel's 3D model's name
-        "p_000005": "p_000005", "p_000006": "Épée_d'or_(v2)", "p_000007": "Wooden_barrel_3"}
+        "p_000004": "Wooden_barrel_high", "p_000005": "p_000005", "p_000006": "Épée_d'or_(v2)",
+        "p_000007": "Wooden_barrel_3"}
     # A prop added at the end changes no earlier name.
-    more = exports.file_stems([*props, {"id": "p_000099", "name": "Wooden barrel"}])
+    more = exports.file_stems([*props, {"id": "p_000099", "name": "Wooden barrel"}, {"id": "p_000100", "name": "L Wooden barrel"}])
     assert more["p_000099"] == "Wooden_barrel_4" and all(more[k] == v for k, v in exports.file_stems(props).items())
+    assert more["p_000100"] == "L_Wooden_barrel"         # its low poly: L_L_Wooden_barrel.glb, in its own folder
 
 
 def _local(app: FastAPI) -> TestClient:
@@ -773,13 +776,17 @@ def test_api_save_one_file_and_show_it(hub: Any, tmp_path: Path, monkeypatch: py
     project.mkdir(parents=True, exist_ok=True)
     (project / "Wooden_barrel_high.glb").write_bytes(b"saved before props had their own folders")
     (project / "notes.txt").write_bytes(b"the artist's own")
+    folder.mkdir()
+    (folder / "Wooden_barrel_high.glb").write_bytes(b"saved under the older name")
     answer = _local(app).post(url, json={"stage": "mesh", "format": "glb"}).json()
     assert answer == {"folder": "exports\\Demo\\Wooden_barrel", "folder_path": str(folder),
-                      "files": ["Wooden_barrel_high.glb"], "shown": "Wooden_barrel_high.glb", "opened": True,
+                      "files": ["H_Wooden_barrel.glb"], "shown": "H_Wooden_barrel.glb", "opened": True,
                       "warnings": []}
-    assert shown == [(folder / "Wooden_barrel_high.glb", True)] and converter.calls == []
-    assert (folder / "Wooden_barrel_high.glb").read_bytes() == b"glTF-high"
-    assert sorted(p.name for p in project.iterdir()) == ["Wooden_barrel", "notes.txt"]    # the old copy is gone
+    assert shown == [(folder / "H_Wooden_barrel.glb", True)] and converter.calls == []
+    assert (folder / "H_Wooden_barrel.glb").read_bytes() == b"glTF-high"
+    # Files saved under older names stay as they were, wherever they are.
+    assert sorted(p.name for p in project.iterdir()) == ["Wooden_barrel", "Wooden_barrel_high.glb", "notes.txt"]
+    assert (folder / "Wooden_barrel_high.glb").read_bytes() == b"saved under the older name"
     assert client.post(url, json={"stage": "mesh", "format": "glb"}).json()["opened"] is False   # not this PC
     monkeypatch.setenv("SPELLCAST_NO_EXPLORER", "1")
     assert _local(app).post(url, json={"stage": "mesh", "format": "glb"}).json()["opened"] is False
@@ -787,24 +794,24 @@ def test_api_save_one_file_and_show_it(hub: Any, tmp_path: Path, monkeypatch: py
 
     # FBX and OBJ are converted from the GLB (once: the conversion is kept until the GLB changes).
     fbx = client.post(url, json={"stage": "mesh", "format": "fbx"}).json()
-    assert fbx["files"] == ["Wooden_barrel_high.fbx"] and fbx["shown"] == "Wooden_barrel_high.fbx"
-    assert (folder / "Wooden_barrel_high.fbx").read_bytes() == b"Kaydara FBX Binary glTF-high"
+    assert fbx["files"] == ["H_Wooden_barrel.fbx"] and fbx["shown"] == "H_Wooden_barrel.fbx"
+    assert (folder / "H_Wooden_barrel.fbx").read_bytes() == b"Kaydara FBX Binary glTF-high"
     obj = client.post(url, json={"stage": "mesh", "format": "obj"}).json()
-    assert obj["files"] == ["Wooden_barrel_high.obj", "Wooden_barrel_high.mtl", "Wooden_barrel_high_basecolor.png"]
-    assert converter.calls == [(glb, ["fbx"], "Wooden_barrel_high"), (glb, ["obj"], "Wooden_barrel_high")]
-    (folder / "Wooden_barrel_high.fbx").write_bytes(b"edited by hand")
+    assert obj["files"] == ["H_Wooden_barrel.obj", "H_Wooden_barrel.mtl", "H_Wooden_barrel_basecolor.png"]
+    assert converter.calls == [(glb, ["fbx"], "H_Wooden_barrel"), (glb, ["obj"], "H_Wooden_barrel")]
+    (folder / "H_Wooden_barrel.fbx").write_bytes(b"edited by hand")
     client.post(url, json={"stage": "mesh", "format": "fbx"})
     assert len(converter.calls) == 2                            # from the cache...
-    assert (folder / "Wooden_barrel_high.fbx").read_bytes() == b"Kaydara FBX Binary glTF-high"   # ...overwritten
+    assert (folder / "H_Wooden_barrel.fbx").read_bytes() == b"Kaydara FBX Binary glTF-high"   # ...overwritten
     glb.write_bytes(b"glTF-high, made again")
     client.post(url, json={"stage": "mesh", "format": "fbx"})
-    assert len(converter.calls) == 3 and (folder / "Wooden_barrel_high.fbx").read_bytes().endswith(b"made again")
+    assert len(converter.calls) == 3 and (folder / "H_Wooden_barrel.fbx").read_bytes().endswith(b"made again")
     client.patch(f"/api/projects/Demo/props/{pid}", json={"name": "Oak barrel"})
-    assert client.post(url, json={"stage": "mesh", "format": "fbx"}).json()["shown"] == "Oak_barrel_high.fbx"
-    assert converter.calls[-1][2] == "Oak_barrel_high"          # the name is inside the FBX too
+    assert client.post(url, json={"stage": "mesh", "format": "fbx"}).json()["shown"] == "H_Oak_barrel.fbx"
+    assert converter.calls[-1][2] == "H_Oak_barrel"             # the name is inside the FBX too
 
     oak = project / "Oak_barrel"                                # a renamed prop: a new folder, the old one stays
-    with open(oak / "Oak_barrel_high.fbx", "rb"):               # open in a game engine, say
+    with open(oak / "H_Oak_barrel.fbx", "rb"):                  # open in a game engine, say
         locked = client.post(url, json={"stage": "mesh", "format": "fbx"})
     assert locked.status_code == 409 and "is open in another program" in locked.json()["detail"]
     assert not [p for p in oak.iterdir() if p.name.endswith(".tmp")]
@@ -827,7 +834,7 @@ def test_api_save_one_file_and_show_it(hub: Any, tmp_path: Path, monkeypatch: py
     renamed = client.post("/api/projects/Demo/rename", json={"name": "Tavern props"})
     assert renamed.status_code == 200
     assert not project.exists()
-    assert (tmp_path / "exports" / "Tavern props" / "Oak_barrel" / "Oak_barrel_high.glb").is_file()
+    assert (tmp_path / "exports" / "Tavern props" / "Oak_barrel" / "H_Oak_barrel.glb").is_file()
 
 
 def test_api_save_every_prop(hub: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -857,30 +864,40 @@ def test_api_save_every_prop(hub: Any, tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.delenv("SPELLCAST_NO_EXPLORER")
     folder = tmp_path / "exports" / "Demo"
     answer = _local(app).post("/api/projects/Demo/export-all").json()
-    # Each prop in its own folder (the two barrels: Barrel and Barrel_2), its files flat in it.
-    baked = [f"Barrel\\{name}" for name in ("Barrel.glb", "Barrel.fbx", "Barrel.obj", "Barrel.mtl",
-                                            "Barrel_basecolor.png", "Barrel_normal.png", "Barrel_orm.png")]
-    converted = [f"Barrel_2\\{name}" for name in ("Barrel_2.glb", "Barrel_2.fbx", "Barrel_2.obj", "Barrel_2.mtl",
-                                                  "Barrel_2_basecolor.png")]
-    high = [f"Lamp\\{name}" for name in ("Lamp_high.glb", "Lamp_high.fbx", "Lamp_high.obj", "Lamp_high.mtl",
-                                         "Lamp_high_basecolor.png")]
+    # Each prop in its own folder (the two barrels: Barrel and Barrel_2), its files flat in it: its low poly (L_), then
+    # its high poly (H_) - the lamp, with no clean mesh, its high poly alone.
+    def high(stem: str) -> list[str]:
+        return [f"{stem}\\H_{stem}{end}" for end in (".glb", ".fbx", ".obj", ".mtl", "_basecolor.png")]
+
+    baked = [f"Barrel\\{name}" for name in ("L_Barrel.glb", "L_Barrel.fbx", "L_Barrel.obj", "L_Barrel.mtl",
+                                            "L_Barrel_basecolor.png", "L_Barrel_normal.png", "L_Barrel_orm.png")]
+    converted = [f"Barrel_2\\{name}" for name in ("L_Barrel_2.glb", "L_Barrel_2.fbx", "L_Barrel_2.obj",
+                                                  "L_Barrel_2.mtl", "L_Barrel_2_basecolor.png")]
     assert answer == {"folder": "exports\\Demo", "folder_path": str(folder), "props": 4, "opened": False,
-                      "files": [*baked, *converted, "Crate\\Crate_retopo.obj", *high], "warnings": []}
+                      "files": [*baked, *high("Barrel"), *converted, *high("Barrel_2"), "Crate\\L_Crate_retopo.obj",
+                                *high("Crate"), *high("Lamp")], "warnings": []}
     assert sorted(p.name for p in folder.iterdir()) == ["Barrel", "Barrel_2", "Crate", "Lamp"]
     assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()) == sorted(answer["files"])
     assert shown == [], "the folder is not opened: the Export stage's button opens it"
-    assert (folder / "Barrel" / "Barrel.mtl").read_text(encoding="utf-8") == \
-        "newmtl projection\nmap_Kd Barrel_basecolor.png\n"
-    assert (folder / "Lamp" / "Lamp_high.glb").read_bytes() == b"glTF-lamp"
-    assert (folder / "Crate" / "Crate_retopo.obj").read_text(encoding="utf-8") == "v 0 0 0\n"
+    # The names inside follow: the bake's MTL names its flat maps, its own FBX is saved again under the new name.
+    assert (folder / "Barrel" / "L_Barrel.mtl").read_text(encoding="utf-8") == \
+        "newmtl projection\nmap_Kd L_Barrel_basecolor.png\n"
+    assert (folder / "Barrel" / "H_Barrel.mtl").read_text(encoding="utf-8") == \
+        "newmtl m\nmap_Kd H_Barrel_basecolor.png\n"
+    assert (folder / "Lamp" / "H_Lamp.glb").read_bytes() == b"glTF-lamp"
+    assert (folder / "Crate" / "L_Crate_retopo.obj").read_text(encoding="utf-8") == "v 0 0 0\n"
+    barrel = store.get_prop("Demo", ids[0])["projection"]
     baked_glb = store.prop_dir("Demo", ids[1]) / store.get_prop("Demo", ids[1])["projection"]["glb"]
-    assert converter.calls == [(baked_glb, ["fbx", "obj"], "Barrel_2"), (lamp / "mesh" / "imported_002.glb",
-                                                                       ["fbx", "obj"], "Lamp_high")]
+    meshes = [store.prop_dir("Demo", pid) / "mesh" / "mesh.glb" for pid in ids[:3]]
+    assert converter.calls == [
+        (store.prop_dir("Demo", ids[0]) / barrel["fbx"], ["fbx"], "L_Barrel"), (meshes[0], ["fbx", "obj"], "H_Barrel"),
+        (baked_glb, ["fbx", "obj"], "L_Barrel_2"), (meshes[1], ["fbx", "obj"], "H_Barrel_2"),
+        (meshes[2], ["fbx", "obj"], "H_Crate"), (lamp / "mesh" / "imported_002.glb", ["fbx", "obj"], "H_Lamp")]
     client.post("/api/projects/Demo/export-all")
-    assert len(converter.calls) == 2                            # the conversions are kept
+    assert len(converter.calls) == 6                            # the conversions are kept
     # The Export page saves them one by one: the props named alone; a prop with nothing to save says so.
     one = client.post("/api/projects/Demo/export-all", json={"props": [ids[2]]}).json()
-    assert (one["files"], one["props"]) == (["Crate\\Crate_retopo.obj"], 1)
+    assert (one["files"], one["props"]) == (["Crate\\L_Crate_retopo.obj", *high("Crate")], 1)
     alone = client.post("/api/projects/Demo/export-all", json={"props": [ids[4]]})
     assert alone.status_code == 404 and "nothing to save yet" in alone.json()["detail"]
     assert client.post("/api/projects/Demo/export-all", json={"props": "all"}).status_code == 400
@@ -894,17 +911,21 @@ def test_api_save_every_prop(hub: Any, tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(app.state.hub.exporter, "convert", broken)
     (lamp / "mesh" / "imported_002.glb").write_bytes(b"glTF-lamp, damaged")
     partly = client.post("/api/projects/Demo/export-all").json()
-    assert "Barrel_2\\Barrel_2_retopo.obj" in partly["files"] and "Lamp\\Lamp_high.glb" in partly["files"]
+    assert "Barrel_2\\L_Barrel_2_retopo.obj" in partly["files"] and "Lamp\\H_Lamp.glb" in partly["files"]
     assert partly["props"] == 4 and partly["warnings"] == ["Lamp: The 3D model imported_002.glb could not be read: no mesh."]
 
     # A prop that cannot be saved at all: asked for alone (the Export page's way), the refusal is its reason - the
     # page puts the prop's name before it -; of several, each reason after its prop's name.
     def held(*_: Any, **__: Any) -> None:
-        raise ProjectError("Lamp_high.glb is open in another program.", 409)
+        raise ProjectError("H_Lamp.glb is open in another program.", 409)
 
     monkeypatch.setattr(app.state.hub.exporter, "_save_model", held)
     alone = client.post("/api/projects/Demo/export-all", json={"props": [ids[3]]})
-    assert (alone.status_code, alone.json()["detail"]) == (409, "Lamp_high.glb is open in another program.")
+    assert (alone.status_code, alone.json()["detail"]) == (409, "H_Lamp.glb is open in another program.")
+    # A version that cannot be saved leaves the other saved: the crate's low poly is copied, its high poly is held.
+    crate = client.post("/api/projects/Demo/export-all", json={"props": [ids[2]]}).json()
+    assert crate["files"] == ["Crate\\L_Crate_retopo.obj"] and crate["warnings"] == [
+        "Crate: H_Lamp.glb is open in another program."]
 
 
 def test_a_picture_leaves_the_prop_and_comes_back(hub: Any) -> None:
