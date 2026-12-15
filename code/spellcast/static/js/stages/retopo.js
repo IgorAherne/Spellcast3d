@@ -878,8 +878,8 @@ export function settingsChanged(prop) {
 export default {
   id: 'retopo',
   title: 'Retopo',
-  // The call to action that leads here: it makes the missing 3D models, then retopologizes every prop. Never an
-  // Omni-Texture: that is its own button's.
+  // The call to action that leads here makes the missing 3D models and no more: the clean meshes are "Retopo All"'s,
+  // an Omni-Texture its own button's.
   enter: {
     label: 'Retopo',
     hover: 'Goes on to Retopo, where every 3D model gets clean polygons and UVs in the sizes you ask for. Nothing '
