@@ -460,6 +460,17 @@ def test_the_passes_a_refinement_runs_are_the_hubs() -> None:
                     for mesh in meshes]
 
 
+def test_the_high_poly_detail_of_a_new_prop_is_the_hubs() -> None:
+    """The 3D stage's High-poly detail of a prop that has none saved is half a million triangles: the hub's one value
+    (projects.DEFAULT_DETAIL, a new prop's setting), which the page's slider starts from (rules.js DEFAULT_DETAIL)."""
+    from spellcast.projects import DEFAULT_DETAIL, STAGE_DEFAULTS
+
+    run = _node("--input-type=module", "-e",
+                f"import {{ DEFAULT_DETAIL }} from {json.dumps(RULES.as_uri())};\nconsole.log(DEFAULT_DETAIL);")
+    assert run.returncode == 0, run.stderr
+    assert int(run.stdout) == DEFAULT_DETAIL == STAGE_DEFAULTS["mesh"]["settings"]["decimation_target"] == 500_000
+
+
 def test_the_refiner_and_its_stages_are_the_hubs() -> None:
     """rules.js REFINERS / DEFAULT_REFINER / DIRECT3D_WAYS / direct3dStages / refinedBy == projects.REFINERS /
     DEFAULT_REFINER / DIRECT3D_WAYS / direct3d_stages / refined_by, for each way and grid and for records with and

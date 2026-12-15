@@ -28,7 +28,7 @@ import {
   gateLine, gateOpen, jobState, liveDeps, modelHeld, stageJob, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
-  STEPS, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
+  DEFAULT_DETAIL, STEPS, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
   planCount, planSummary, smallViewsHint, stepsOf, tileable,
 } from './rules.js';
 import { fasterSwitch } from './faster.js';
@@ -329,7 +329,7 @@ function buildProp(prop) {
     quality.set(settings().resolution ?? DEFAULT_QUALITY);
   }
   const detail = sliderField('High-poly detail', {
-    value: s.decimation_target ?? 300_000,
+    value: s.decimation_target ?? DEFAULT_DETAIL,
     toPos: (v) => Math.round((Math.log(v / DETAIL_MIN) / Math.log(DETAIL_MAX / DETAIL_MIN)) * 1000),
     fromPos: (pos) => Math.round((DETAIL_MIN * (DETAIL_MAX / DETAIL_MIN) ** (pos / 1000)) / 10_000) * 10_000,
     format: (v) => `${formatCount(v)} tris`,

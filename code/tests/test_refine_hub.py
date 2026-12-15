@@ -20,7 +20,7 @@ from spellcast import paths, projects
 from spellcast.adapters import pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
+from spellcast.projects import (DEFAULT_DETAIL, DEFAULT_REFINE, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
                                 DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN, REFINE_FACES_MAX, REFINE_FACES_MIN,
                                 REFINE_PASSES,REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
                                 UNSCULPTED,
@@ -1273,7 +1273,7 @@ def test_a_refined_models_triangles_are_the_projects_and_not_the_3d_stages(tmp_p
 
     adapter = Pixal3DAdapter()
     prop = store.get_prop("P", pid)
-    assert prop["mesh"]["settings"]["decimation_target"] == 300_000
+    assert prop["mesh"]["settings"]["decimation_target"] == DEFAULT_DETAIL
 
     def asked(params: dict[str, Any]) -> int:
         return adapter._request(prop, params, folder).body["decimation_target"]

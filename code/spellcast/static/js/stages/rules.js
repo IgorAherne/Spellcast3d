@@ -169,6 +169,8 @@ export const DIRECT3D_WAYS = ['faithful', 'bold'];
 export const REFINE_FACES_MIN = 50_000;
 export const REFINE_FACES_MAX = 4_000_000;
 export const DEFAULT_REFINE_FACES = 1_000_000;
+/** The 3D stage's High-poly detail of a prop that has none saved (projects.DEFAULT_DETAIL). */
+export const DEFAULT_DETAIL = 500_000;
 /**
  * The stages Direct3D-V3 runs for a refinement at the tile's grid (1024 or 1536) in `way`: Faithful that grid's stage
  * alone (1024 where 1536 does not fit the card), Bold the stages from 512 up to that grid (projects.direct3d_stages).

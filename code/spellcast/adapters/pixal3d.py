@@ -45,11 +45,11 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
-                        DIRECT3D_WAYS, GEOMETRIES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_UNSEEN, REFINERS,
-                        UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, detail_of, direct3d_stages, effective_views,
-                        front_given, mesh_fresh, mesh_geometry, mesh_source, model_detail, parked, refine_faces,
-                        refine_passes, refine_side, refine_textured, refined_after, refinements, tileable_prop)
+from ..projects import (DEFAULT_DETAIL, DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN,
+                        DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_UNSEEN,
+                        REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, detail_of, direct3d_stages,
+                        effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, model_detail, parked,
+                        refine_faces, refine_passes, refine_side, refine_textured, refined_after, refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -322,7 +322,7 @@ class Pixal3DAdapter(ToolAdapter):
                 "image_path": image,
                 "seed": seed,
                 "resolution": int(params.get("resolution", 1536)),
-                "decimation_target": int(params.get("decimation_target", 300_000)),
+                "decimation_target": int(params.get("decimation_target", DEFAULT_DETAIL)),
                 "texture_size": int(params.get("texture_size", 4096)),
                 # the views Pixal3D takes, the front first; views_dir: where it keeps the framed pictures it
                 # made of them (what the model saw)

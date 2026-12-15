@@ -72,6 +72,15 @@ def test_views_ride_along_in_the_generate_request() -> None:
     assert server.GenerateRequest(image_path="a.png", out_path="b.glb").views is None   # the old body still works
 
 
+def test_a_request_without_its_detail_is_reduced_to_the_hubs_default() -> None:
+    """A request that names no High-poly detail is reduced to the hub's default for a new prop (projects.DEFAULT_DETAIL):
+    the launcher's venv has no hub to import it from, so it mirrors it."""
+    from spellcast.projects import DEFAULT_DETAIL
+
+    assert server.GenerateRequest(image_path="a.png", out_path="b.glb").decimation_target == DEFAULT_DETAIL
+    assert server.BatchItem(id="p_a", image_path="a.png", out_path="b.glb").decimation_target == DEFAULT_DETAIL
+
+
 def test_multi_view_requests_are_checked_in_artist_words(project: Path) -> None:
     root = project.resolve()
     img = [root / "images" / f"000{n}.png" for n in range(1, 5)]

@@ -498,10 +498,14 @@ test('every setting of the 3D panel is on one line, its control beside its name;
     ['Steps', ['count']],         // under More
   ]);
   for (const row of host.byClass('field-row')) assert.equal(row.children[0].classList.contains('field-label'), true);
-  assert.equal(host.byClass('field-value')[0].textContent, '300k tris');
+  assert.equal(host.byClass('field-value')[0].textContent, '500k tris', 'a prop with none saved: the default');
   // Hi3D's credit keeps a line of its own under the Shape, inside its field.
   const [shape] = host.byClass('sv-shape');
   assert.deepEqual(shape.children.map((c) => c.className.split(' ')[0]), ['field-row', 'chip']);
+  MESH.unmount();
+  const saved = prop('pixal3d');
+  saved.mesh.settings.decimation_target = 300_000;
+  assert.equal(mount(saved).host.byClass('field-value')[0].textContent, '300k tris', 'a prop keeps the figure it has');
   MESH.unmount();
 });
 

@@ -93,6 +93,11 @@ _OLD_TEXTURE_SIZE = 2048
 _TEXTURE_DEFAULT_KEY = "texture_size_default"
 # Per editable stage (a stage with a tool): the settings a new prop starts with, and its result keys.
 # A new stage needs one entry here (and a tool in paths.STAGES); the stages without a tool get {}.
+# The 3D stage's High-poly detail of a new prop: the triangles its model is reduced to (mesh.settings.decimation_target).
+# The one value the others follow: the adapter's and the membench's defaults import it, the launcher's and the page's
+# (stages/rules.js DEFAULT_DETAIL) mirror it, compared by tests.
+DEFAULT_DETAIL = 500_000
+
 STAGE_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
     "images": {
         # Shared by the image generators: prompt (sent as typed), width, height (the Shape, at 1K), seed,
@@ -146,7 +151,7 @@ STAGE_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
         # refine_all_round: the artist's own model, refined with its texture, is drawn from the four sides for the
         # multi-view models (its own texture guides every side; they paint light colours paler) - else from the
         # front alone. The prop's alone: never inherited.
-        "settings": {"seed": 0, "resolution": 1536, "decimation_target": 300000, "texture_size": TEXTURE_SIZE,
+        "settings": {"seed": 0, "resolution": 1536, "decimation_target": DEFAULT_DETAIL, "texture_size": TEXTURE_SIZE,
                      "geometry": "pixal3d", "refine_chosen": False, "refine_passes": None, "refine_all_round": False},
         # imported: {"materials", "warnings", "skipped", "overrides"} when the mesh is the artist's own model.
         # geometry: the one that made the mesh (None: imported, or none yet). textured: False for a model made

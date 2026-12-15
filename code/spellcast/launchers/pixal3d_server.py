@@ -205,7 +205,7 @@ class GenerateRequest(BaseModel):
     out_path: str
     seed: int = 0                     # < 0 = random (/spellcast/generate; a batch refuses it: BatchItem)
     resolution: int = 1024            # 1024 | 1536
-    decimation_target: int = 300_000
+    decimation_target: int = 500_000  # the hub's projects.DEFAULT_DETAIL (this venv has no hub to import it from)
     texture_size: int = 4096
     views: list[ViewSpec] | None = None   # 1: that slice alone; 2+: multi-view (a front one required)
     views_dir: str | None = None          # where to save the views the model saw (<n>_<view>.png)
