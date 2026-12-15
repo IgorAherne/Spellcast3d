@@ -495,7 +495,7 @@ test('every setting of the 3D panel is on one line, its control beside its name;
     ['High-poly detail', ['range', 'value']],
     ['Texture size', ['1K|2K|4K']],
     ['Seed', ['seed']],
-    ['Steps', ['count']],         // under More
+    ['Think Steps', ['count']],   // under More
   ]);
   for (const row of host.byClass('field-row')) assert.equal(row.children[0].classList.contains('field-label'), true);
   assert.equal(host.byClass('field-value')[0].textContent, '500k tris', 'a prop with none saved: the default');
@@ -509,7 +509,7 @@ test('every setting of the 3D panel is on one line, its control beside its name;
   MESH.unmount();
 });
 
-test('Steps under More: the project\'s count for the prop\'s Shape, its own count shown as the default, saved for every model the project makes from then on, and named among a model\'s facts only when it is not the default', async () => {
+test('Think Steps under More: the project\'s count for the prop\'s Shape, its own count shown as the default, saved for every model the project makes from then on, and named among a model\'s facts only when it is not the default', async () => {
   const sent = [];
   globalThis.fetch = async (path, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : null;
@@ -527,7 +527,8 @@ test('Steps under More: the project\'s count for the prop\'s Shape, its own coun
   assert.equal(fold.children[0].textContent, 'More');
   assert.equal(box.showing, true, 'on every card');
   assert.deepEqual([input.value, note(), input.min, input.max], ['12', '(default)', 6, 32]);
-  assert.equal(input.getAttribute('aria-label'), 'Steps');
+  assert.equal(input.getAttribute('aria-label'), 'Think Steps');
+  assert.equal(box.parentNode.children[0].textContent, 'Think Steps');
   const hint = () => box.parentNode.parentNode.lastChild.textContent;
   assert.equal(hint(), 'More steps take proportionally longer and change small details, but come out no finer; '
     + 'fewer are quicker and a little softer.');
@@ -556,6 +557,6 @@ test('Steps under More: the project\'s count for the prop\'s Shape, its own coun
   assert.match(hint(), /^More steps take proportionally longer for slightly crisper detail; half as many look nearly/);
   store.project.props[0].mesh.stats = { seconds: 90, seed: 3, steps: 42 };
   update();
-  assert.match(heading(), /42 steps/);
+  assert.match(heading(), /42 think steps/);
   MESH.unmount();
 });

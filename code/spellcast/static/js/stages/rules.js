@@ -221,9 +221,11 @@ export const STEPS = {
   },
   direct3d: {
     default: 15, min: 8, max: 40,
-    hint: 'More steps take proportionally longer and give a cleaner, crisper surface; fewer are quicker but rougher.',
+    hint: 'More steps take proportionally longer and imagine a cleaner, crisper surface.',
   },
 };
+/** What the setting is called wherever it shows: its field, the field's name for screen readers, a model's facts. */
+export const STEPS_TITLE = 'Think Steps';
 /**
  * The steps `model` samples with in the project's `stage` ('mesh' or 'refine'): the project's count (project.steps;
  * projects.steps_settings), else the model's own.

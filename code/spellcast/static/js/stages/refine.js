@@ -1,7 +1,7 @@
 // "3D-Refine All": a second pass over the 3D models the artist chooses. Direct3D-V3 - or Hi3D, the project's pick
 // under "Global Refine Settings" at the panel's foot (project.refine: the refiner, Direct3D-V3's way, Faithful or
 // Bold, whether what the picture does not show is kept as the model has it or redrawn, and the refined part's
-// triangles; sent with every refine job; and the refiner's Steps, project.steps.refine, which the hub adds to every
+// triangles; sent with every refine job; and the refiner's Think Steps, project.steps.refine, which the hub adds to every
 // refine job) - takes a model that exists and carves it finer by the prop's picture - cleaner surfaces, crisper
 // edges -, then the model's texture is made again on the new shape. It is the 3D stage's work with one parameter
 // more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their errors are the 3D
@@ -39,8 +39,8 @@ import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
 import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
-  DEFAULT_REFINER, DEFAULT_REFINE_FACES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_SIDES, STEPS, frontGiven,
-  meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy, refinedCurrent,
+  DEFAULT_REFINER, DEFAULT_REFINE_FACES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_SIDES, STEPS, STEPS_TITLE,
+  frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy, refinedCurrent,
   refinedModels, refinedSides, refinedUnseen, stepsOf, tileable,
 } from './rules.js';
 import { createExamplesBox } from './omniexamples.js';
@@ -118,8 +118,7 @@ const UNSEEN_DONE = { keep: 'Kept', redraw: 'Redrawn' };
 // How finely the refined part is reduced (project.refine.faces: a whole model's triangles at that density; the hub
 // gives the refined part its share of them by area), on a log scale as the 3D stage's High-poly detail.
 const FACES = 'Refined detail';
-const FACES_HINT = 'As fine as a model of this many triangles, where it is refined; what was kept stays as it was. '
-  + 'More keeps finer detail and takes longer: up to two minutes more a model at 4M.';
+const FACES_HINT = 'Higher values accept finer detail and take longer: a few minutes more per model at 4M.';
 const FACES_SAVE_MS = 400;      // (a drag saves once, when it rests)
 /**
  * The open project's refiner, Direct3D-V3's way and what is done with the unseen side (project.refine, the hub's:
@@ -436,14 +435,14 @@ function buildProp(prop) {
     row: true,
   });
   const steps = countInput((n) => attempt(() => setSteps('refine', refinerOf(), n)));
-  steps.input.setAttribute('aria-label', 'Steps');
+  steps.input.setAttribute('aria-label', STEPS_TITLE);
   const stepsHint = h('span');
   const hi3dCredit = poweredByHi3d();
   const download = hi3dDownloadNote(() => render(),
     () => (refinerOf() === 'direct3d' ? downloadMissing(boldOf()) : downloadHi3d()));
   const general = h('div', { class: 'ot-general' }, h('div', { class: 'ot-general-title' }, GENERAL),
     h('div', { class: 'hint' }, GENERAL_HINT), rowField('Refiner', refiner), wayField, rowField('Unseen side', unseen),
-    faces, rowField('Steps', steps, stepsHint), hi3dCredit, download);
+    rowField(STEPS_TITLE, steps, stepsHint), faces, hi3dCredit, download);
   const el = h('div', { class: 'sv sv-refine' }, h('div', { class: 'sv-media' }, pane.el),
     h('div', { class: 'sv-side' },
       h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, bare, facts, general),
@@ -493,16 +492,17 @@ function buildProp(prop) {
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';
       one.title = cannot || working ? '' : refinesWords(refinePasses(p)[0], SIDE_NAME[nextSide(p)]);
-      // (of the prop's own model, where that is a refinement's)
+      // (of the prop's own model, where that is a refinement's) How it was refined on the left, the rest on the right.
       const current = refinedCurrent(p);
       facts.replaceChildren(current ? statsBlock([
         ['Refined by', REFINER_NAME[refinedBy(p)[current - 1]] ?? null],
         ['Refined at', String(refinedGrid(p, current))],
         ['Read by', SIDE_NAME[refinedSides(p)[current - 1]] ?? null],
+      ], [made.stats?.warning], [
         ['Unseen side', UNSEEN_DONE[refinedUnseen(p)[current - 1]] ?? null],
-        ['Steps', made.stats?.steps ? String(made.stats.steps) : null],
+        [STEPS_TITLE, made.stats?.steps ? String(made.stats.steps) : null],
         ['Made in', made.stats?.seconds ? `${Math.round(made.stats.seconds / 60)} min` : null],
-      ], [made.stats?.warning]) : '');
+      ]) : '');
     },
     destroy() {
       pictures.destroy();

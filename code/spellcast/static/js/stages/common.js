@@ -458,13 +458,21 @@ export const figure = (src, caption) => h('figure', { class: 'ot-input' },
     h('img', { src, alt: caption, loading: 'lazy', draggable: 'false' })),
   h('figcaption', null, caption));
 
-/** A list of a result's numbers ([label, value] pairs, empty values left out) and its warnings. */
-export function statsBlock(rows, warnings = []) {
-  const shown = rows.filter(([, v]) => v != null && v !== '');
+/**
+ * A list of a result's numbers ([label, value] pairs, empty values left out) and its warnings. `beside`: more pairs, in
+ * a second column at the right of `rows` in the same box - under them, as one list, where the panel is too narrow for
+ * two (stages.css .sv-stats-pair).
+ */
+export function statsBlock(rows, warnings = [], beside = []) {
+  const filled = ([, v]) => v != null && v !== '';
+  const left = rows.filter(filled);
+  const right = beside.filter(filled);
   const notes = warnings.filter((w) => typeof w === 'string' && w);
-  if (!shown.length && !notes.length) return '';
-  return h('div', { class: 'sv-stats-wrap' },
-    shown.length ? h('dl', { class: 'sv-stats' }, shown.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])) : null,
+  const list = (pairs) => h('dl', { class: 'sv-stats' }, pairs.map(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
+  const lists = left.length && right.length ? h('div', { class: 'sv-stats-pair' }, list(left), list(right))
+    : left.length || right.length ? list([...left, ...right]) : null;
+  if (!lists && !notes.length) return '';
+  return h('div', { class: 'sv-stats-wrap' }, lists,
     notes.map((w) => h('div', { class: 'sv-warning' }, icon('alert'), h('span', null, w))));
 }
 

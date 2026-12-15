@@ -200,6 +200,15 @@
 .sv-stats { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; margin: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); font-size: 13px; }
 .sv-stats dt { color: var(--text-3); }
 .sv-stats dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Two lists in one box (statsBlock's `beside`): side by side where both fit, else one list, their labels in one column. */
+.sv-stats-pair { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); font-size: 13px; }
+.sv-stats-wrap:has(> .sv-stats-pair) { container-type: inline-size; }
+.sv-stats-pair > .sv-stats { display: contents; }
+.sv-stats-pair dd { overflow-wrap: anywhere; }     /* (a long value wraps in its own column) */
+@container (min-width: 330px) {
+  .sv-stats-pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 18px; }
+  .sv-stats-pair > .sv-stats { display: grid; align-content: start; padding: 0; border: 0; border-radius: 0; }
+}
 
 /* While a prop's job is queued or running: over its picture / model. */
 .sv-busy {

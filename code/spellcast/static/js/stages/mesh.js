@@ -14,7 +14,7 @@
 // "Powered by Hi3D 1.0" (a link to its site: Hi3D's licence asks for it) while Hi3D is picked (3D-Refine, Hi3D's
 // own stage, shows it always). Hi3D's AI models come with the installation (hi3d.js): picking Hi3D while they are not on this PC
 // asks first (agreeToHi3d), and the note under Shape follows their download for a prop set to Hi3D.
-// Under More: the project's Steps for the prop's Shape (project.steps.mesh; every model it makes from then on), and
+// Under More: the project's Think Steps for the prop's Shape (project.steps.mesh; every model it makes from then on), and
 // "Faster 3D generation" (faster.js), the hub's, on RTX 30xx and newer only.
 
 import { formatBytes, formatCount, h, plural } from '../dom.js';
@@ -28,7 +28,7 @@ import {
   gateLine, gateOpen, jobState, liveDeps, modelHeld, stageJob, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
-  DEFAULT_DETAIL, STEPS, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
+  DEFAULT_DETAIL, STEPS, STEPS_TITLE, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
   planCount, planSummary, smallViewsHint, stepsOf, tileable,
 } from './rules.js';
 import { fasterSwitch } from './faster.js';
@@ -344,10 +344,10 @@ function buildProp(prop) {
   const faster = fasterSwitch('mesh');     // the hub's, for every prop (faster.js)
   // The project's steps for the prop's Shape: every 3D model the project makes from now on (rules.stepsOf).
   const steps = countInput((n) => attempt(() => setSteps('mesh', meshGeometry(cur()), n)));
-  steps.input.setAttribute('aria-label', 'Steps');
+  steps.input.setAttribute('aria-label', STEPS_TITLE);
   const stepsHint = h('span');
   const more = h('details', { class: 'fold' }, h('summary', null, 'More'),
-    h('div', { class: 'sv-group' }, rowField('Steps', steps, stepsHint), faster));
+    h('div', { class: 'sv-group' }, rowField(STEPS_TITLE, steps, stepsHint), faster));
   const settingsGroup = h('div', { class: 'sv-group' },
     shapeField,
     hi3dBox,
@@ -412,7 +412,7 @@ function buildProp(prop) {
       typeof st.seconds === 'number' ? `Made in ${duration(st.seconds)}` : '',
       !p.mesh?.imported && st.seed != null ? `Seed ${st.seed}` : '',
       !p.mesh?.imported && st.views >= 2 ? `${st.views} views` : '',
-      st.steps ? `${st.steps} steps` : '',
+      st.steps ? `${st.steps} ${STEPS_TITLE.toLowerCase()}` : '',
       p.mesh?.glb && !meshTextured(p) ? NO_TEXTURE : '',
     ].filter(Boolean).join(' · ');
   }

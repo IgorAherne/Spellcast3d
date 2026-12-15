@@ -851,8 +851,8 @@ test('the refined detail: the project’s triangles for the refined part, 1M by 
   const row = range.parentNode.parentNode;
   const readout = () => row.byClass('field-value')[0].textContent;
   assert.equal(readout(), '1M tris');
-  assert.equal(row.byClass('hint')[0].textContent, 'As fine as a model of this many triangles, where it is refined; '
-    + 'what was kept stays as it was. More keeps finer detail and takes longer: up to two minutes more a model at 4M.');
+  assert.equal(row.byClass('hint')[0].textContent,
+    'Higher values accept finer detail and take longer: a few minutes more per model at 4M.');
   const go = async () => {
     v.go.click();
     await settle();
@@ -887,7 +887,7 @@ test('the refined detail: the project’s triangles for the refined part, 1M by 
   assert.deepEqual(await go(), { refine: true, refiner: 'hi3d', refine_unseen: 'keep' });
 });
 
-test('Steps among the Global Refine Settings: the project\'s count for its refiner, the refiner\'s own shown as the default, saved at once; a refined model names its count only when it was not the default', async () => {
+test('Think Steps among the Global Refine Settings, over the refined detail: the project\'s count for its refiner, the refiner\'s own shown as the default, saved at once; a refined model names its count only when it was not the default', async () => {
   const p = prop(1, { refined: 1, mesh: { refined: { passes: [1536], refiners: ['direct3d'], unseen: ['keep'],
     kept: [null], current: 1 } } });
   const v = await mount([p]);
@@ -898,10 +898,14 @@ test('Steps among the Global Refine Settings: the project\'s count for its refin
   const [box] = general.byClass('count-input');
   const [input] = box.all((e) => e.tagName === 'INPUT');
   const note = () => box.byClass('count-note')[0].textContent;
-  assert.equal(box.parentNode.children[0].textContent, 'Steps');
+  assert.equal(box.parentNode.children[0].textContent, 'Think Steps');
+  assert.equal(input.getAttribute('aria-label'), 'Think Steps');
+  // the settings' order: the refiner, its way, the unseen side, the steps, then the refined detail
+  assert.deepEqual(general.all((e) => e.classList.contains('field-label')).map((e) => e.textContent),
+    ['Refiner', 'Way', 'Unseen side', 'Think Steps', 'Refined detail']);
   assert.deepEqual([input.value, note(), input.min, input.max], ['15', '(default)', 8, 40]);
-  assert.equal(box.parentNode.parentNode.children.at(-1).textContent, 'More steps take proportionally longer and give a '
-    + 'cleaner, crisper surface; fewer are quicker but rougher.');
+  assert.equal(box.parentNode.parentNode.children.at(-1).textContent,
+    'More steps take proportionally longer and imagine a cleaner, crisper surface.');
   assert.doesNotMatch(v.host.textContent, /Steps\d/, 'a refinement of the default count says nothing of it');
   input.value = '25';
   input.fire('change');
@@ -918,5 +922,19 @@ test('Steps among the Global Refine Settings: the project\'s count for its refin
   assert.deepEqual(hub.bodies.at(-1), { steps: { refine: { hi3d: 12 } } });
   store.project.props[0].mesh.stats = { seconds: 600, seed: 7, steps: 25 };
   await v.update();
-  assert.match(v.host.textContent, /Unseen sideKeptSteps25Made in10 min/);
+  assert.match(v.host.textContent, /Unseen sideKeptThink Steps25Made in10 min/);
+});
+
+test('a refined model\'s facts stand in two lists side by side, three rows each at most: how it was refined, and what was kept, its steps and its time', async () => {
+  const p = prop(1, { refined: 1, mesh: { refined: { passes: [1536], refiners: ['direct3d'], sides: ['front'],
+    unseen: ['keep'], kept: [null], current: 1 } } });
+  const v = await mount([p]);
+  const lists = () => v.host.byClass('sv-stats-pair')[0].children.map((dl) => dl.children.map((e) => e.textContent));
+  store.project.props[0].mesh.stats = { seconds: 600 };
+  await v.update();
+  assert.deepEqual(lists(), [['Refined by', 'Direct3D-V3', 'Refined at', '1536', 'Read by', 'Front'],
+    ['Unseen side', 'Kept', 'Made in', '10 min']]);
+  store.project.props[0].mesh.stats = { seconds: 600, steps: 30 };
+  await v.update();
+  assert.deepEqual(lists()[1], ['Unseen side', 'Kept', 'Think Steps', '30', 'Made in', '10 min']);
 });
