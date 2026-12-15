@@ -22,9 +22,12 @@ had. It is cut where the work changes sides:
                    mesh's triangles are that model's own (own_triangles)
     gpu  geometry  the remesh guided by that BVH (uploaded for the step, the card copy let go when it returns),
                    simplify (around the given model's own triangles), the clean-up, the degenerate faces, and the
-                   GPU half of CuMesh.uv_unwrap (the fast clustering into charts) with the vertex normals
+                   GPU half of CuMesh.uv_unwrap (the fast clustering into charts) with the vertex normals - for a
+                   mesh much finer than an ordinary model, on a copy of it reduced to one (charted_copy), with the
+                   copy's triangles nearest to the mesh's vertices and faces
     cpu  unwrap    the rest of CuMesh.uv_unwrap: xatlas on the charts (always CPU code); then, Spellcast3D's own,
-                   the atlas's small islands joined onto their neighbours (uv_islands) and the atlas packed again
+                   the atlas's small islands joined onto their neighbours (uv_islands), a copy's atlas carried over
+                   to the mesh and its small islands joined again (uv_carry), and the atlas packed again
     gpu  bake      the texels' places on the mesh (nvdiffrast in UV space), moved onto the decoded mesh (its BVH
                    again: the same tree uploaded once more, or built again with an older cumesh), the texture
                    volume sampled there
@@ -141,6 +144,8 @@ GIVEN = ("given",)                                      # finish_steps, for a re
 KEPT = ("kept",)                                        # bvh: that model's own triangles in the decoded mesh (Kept)
 CHARTS = ("num_charts", "chart_vertices", "chart_faces", "chart_vertex_offset", "chart_face_offset", "chart_vmap",
           "unwrap_vertices", "normals")                 # geometry
+CARRIED = ("charted_vertices", "charted_faces", "unwrap_faces", "near_vertex", "near_face")   # geometry, for a mesh
+#                                                         charted as a coarser copy (charted_copy)
 SOURCE = ("source_vertices", "source_faces")            # geometry: the decoded mesh as CuMesh reads it (DECODED's
 #                                                         tensors themselves), for the bake
 HELD = ("bvh", "card_mib")                              # bvh or geometry, when the engine gave it room: the BVH kept
@@ -201,52 +206,176 @@ def fill_after_remesh(cumesh: Any, mesh: Any) -> Any:
         return mesh
 
 
-def join_islands(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any]:
-    """xatlas's atlas (CPU tensors: vmap into positions, faces over the split vertices, uvs) with its small islands
-    joined onto their neighbours (uv_islands) and packed again by xatlas from those UVs: far fewer crumbs, the
-    same triangles in the same order. As it was when nothing joins, or PIXAL3D_JOIN_ISLANDS is off; the join never
-    costs the mesh: if it fails, xatlas's atlas stays."""
-    if os.environ.get("PIXAL3D_JOIN_ISLANDS", "").strip().lower() in ("off", "0", "false", "no"):
+def finished_atlas(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any, copy: dict | None = None
+                   ) -> tuple[Any, Any, Any]:
+    """xatlas's atlas of the charts (CPU tensors: vmap into the charted vertices, faces over the split vertices, uvs)
+    -> the mesh's, in the same dtypes: the small islands joined onto their neighbours (join_islands); for a mesh
+    charted as a copy (`copy`: CARRIED's tensors, whose "charted_vertices" vmap indexes), the copy's atlas carried
+    over to the mesh (`positions`, uv_carry) and the small islands joined again; and the atlas packed again by xatlas
+    from those UVs where anything changed. The mesh's own atlas when the pack fails (a copy's is its only one)."""
+    import uv_carry
+
+    charted = (copy["charted_vertices"] if copy else positions).numpy()
+    atlas_vmap, atlas_faces, atlas_uvs, joined = join_islands(charted, vmap.numpy(), faces.numpy(), uvs.numpy())
+    if copy:
+        started = time.perf_counter()
+        atlas_vmap, atlas_faces, atlas_uvs, alone = uv_carry.carried_atlas(
+            positions.numpy(), copy["unwrap_faces"].numpy(), charted, copy["charted_faces"].numpy(), atlas_vmap,
+            atlas_faces, atlas_uvs, copy["near_vertex"].numpy(), copy["near_face"].numpy())
+        print(f"[spellcast] The atlas of a copy of {len(copy['charted_faces']):,} faces carried over to the model's "
+              f"{len(atlas_faces):,} ({alone:,} faces laid on their own; {time.perf_counter() - started:.1f} s).",
+              flush=True)
+        atlas_vmap, atlas_faces, atlas_uvs, _ = join_islands(positions.numpy(), atlas_vmap, atlas_faces, atlas_uvs)
+    elif not joined:
         return vmap, faces, uvs
-    import numpy as np
-    import torch
+    try:
+        packed_vmap, packed_faces, packed_uvs = packed_atlas(cumesh, positions.numpy(), atlas_vmap, atlas_faces,
+                                                             atlas_uvs)
+    except Exception as exc:
+        if copy:
+            raise
+        print(f"[spellcast] Note: the small UV islands were left as xatlas made them ({type(exc).__name__}: {exc}).",
+              flush=True)
+        return vmap, faces, uvs
+    return packed_vmap.type(vmap.dtype), packed_faces, packed_uvs
+
+
+def join_islands(positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any, int]:
+    """An atlas (numpy: vmap into positions, faces over the split vertices, uvs) with its small islands joined onto
+    their neighbours (uv_islands): far fewer crumbs, the same triangles in the same order, the joined islands where
+    they lay (packed_atlas packs it again). Also how many joined: none when PIXAL3D_JOIN_ISLANDS is off; the join
+    never costs the mesh: if it fails, the atlas stays as it was."""
+    if os.environ.get("PIXAL3D_JOIN_ISLANDS", "").strip().lower() in ("off", "0", "false", "no"):
+        return vmap, faces, uvs, 0
     import uv_islands
 
     started = time.perf_counter()
     try:
-        joined_vmap, joined_faces, joined_uvs, joined = uv_islands.join_small_charts(
-            positions.numpy(), vmap.numpy(), faces.numpy(), uvs.numpy())
-        if joined == 0:
-            return vmap, faces, uvs
-        # xatlas packs it again as a few meshes of whole islands (uv_islands.chart_groups): it reads the charts of
-        # several meshes side by side, and those of one mesh of 300k triangles in ten times the time.
-        points = np.ascontiguousarray(positions.numpy()[joined_vmap], dtype=np.float32)
-        units = np.ascontiguousarray(uv_islands.packing_units(joined_uvs), dtype=np.float32)
-        atlas = cumesh.Atlas()
-        parts = []
-        for triangles in uv_islands.chart_groups(joined_faces, len(joined_vmap)):
-            corners, local = np.unique(joined_faces[triangles], return_inverse=True)
-            parts.append((triangles, corners))
-            atlas.add_mesh(torch.from_numpy(points[corners]),
-                           torch.from_numpy(np.ascontiguousarray(local.reshape(-1, 3), dtype=np.int32)),
-                           uvs=torch.from_numpy(units[corners]))
-        atlas.compute_charts(use_input_mesh_uvs=True)
-        atlas.pack_charts()
-        packed_vmap, packed_uvs = [], []
-        packed_faces = torch.empty((len(joined_faces), 3), dtype=torch.int32)
-        for index, (triangles, corners) in enumerate(parts):
-            xref, part_faces, part_uvs = atlas.get_mesh(index)
-            packed_faces[torch.from_numpy(triangles)] = part_faces + sum(len(part) for part in packed_vmap)
-            packed_vmap.append(torch.from_numpy(joined_vmap[corners])[xref.long()])
-            packed_uvs.append(part_uvs)
-        packed_vmap, packed_uvs = torch.cat(packed_vmap).to(vmap.dtype), torch.cat(packed_uvs)
+        joined_vmap, joined_faces, joined_uvs, joined = uv_islands.join_small_charts(positions, vmap, faces, uvs)
     except Exception as exc:
         print(f"[spellcast] Note: the small UV islands were left as xatlas made them ({type(exc).__name__}: {exc}).",
               flush=True)
-        return vmap, faces, uvs
-    print(f"[spellcast] Joined {joined:,} small UV islands onto their neighbours "
-          f"({time.perf_counter() - started:.1f} s).", flush=True)
-    return packed_vmap, packed_faces, packed_uvs
+        return vmap, faces, uvs, 0
+    if joined:
+        print(f"[spellcast] Joined {joined:,} small UV islands onto their neighbours "
+              f"({time.perf_counter() - started:.1f} s).", flush=True)
+    return joined_vmap, joined_faces, joined_uvs, joined
+
+
+def packed_atlas(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any]:
+    """An atlas (numpy: vmap into positions, faces over the split vertices, uvs) packed by xatlas from its own UVs,
+    its islands as they are -> CPU tensors (vmap int64, faces int32, uvs float32), the faces in their order."""
+    import numpy as np
+    import torch
+    import uv_islands
+
+    # xatlas packs it as a few meshes of whole islands (uv_islands.chart_groups): it reads the charts of several
+    # meshes side by side, and those of one mesh of 300k triangles in ten times the time. It is handed the mesh
+    # XATLAS_SPAN across: it leaves out of every chart a face whose area is under FLT_EPSILON in the units it is
+    # given, which in the unit box is one of a few thousand faces of a model of 2M (each a crumb of its own).
+    points = positions[vmap]
+    span = float((points.max(axis=0) - points.min(axis=0)).max()) if len(points) else 0.0
+    points = np.ascontiguousarray(points * (XATLAS_SPAN / span if span > 0 else 1.0), dtype=np.float32)
+    units = np.ascontiguousarray(uv_islands.packing_units(uvs), dtype=np.float32)
+    atlas = cumesh.Atlas()
+    parts = []
+    for triangles in uv_islands.chart_groups(faces, len(vmap)):
+        corners, local = np.unique(faces[triangles], return_inverse=True)
+        parts.append((triangles, corners))
+        atlas.add_mesh(torch.from_numpy(points[corners]),
+                       torch.from_numpy(np.ascontiguousarray(local.reshape(-1, 3), dtype=np.int32)),
+                       uvs=torch.from_numpy(units[corners]))
+    atlas.compute_charts(use_input_mesh_uvs=True)
+    atlas.pack_charts()
+    packed_vmap, packed_uvs = [], []
+    packed_faces = torch.empty((len(faces), 3), dtype=torch.int32)
+    for index, (triangles, corners) in enumerate(parts):
+        xref, part_faces, part_uvs = atlas.get_mesh(index)
+        packed_faces[torch.from_numpy(triangles)] = part_faces + sum(len(part) for part in packed_vmap)
+        packed_vmap.append(torch.from_numpy(np.asarray(vmap)[corners])[xref.long()])
+        packed_uvs.append(part_uvs)
+    packed_uvs = torch.cat(packed_uvs)
+    square(units[faces], packed_uvs, packed_faces)
+    return torch.cat(packed_vmap).long(), packed_faces, packed_uvs
+
+
+def square(given: Any, packed_uvs: Any, packed_faces: Any) -> None:
+    """Undo the stretch of a packed atlas that is not square: the binding divides xatlas's coordinates by its atlas's
+    width and its height, so an atlas twice as wide as high comes back with every face stretched twice along v.
+    xatlas only moves, turns and scales the charts it packs alike, so the faces' maps from their given UVs (`given`,
+    F x 3 x 2) to the packed ones (packed_uvs, a CPU tensor, rows packed_faces) tell its width over its height; the
+    longer side is scaled to the shorter's units, in place (the atlas then fills that much of the square)."""
+    import numpy as np
+
+    before = given[:, 1:] - given[:, :1]                                    # F x 2 x 2: edges as rows
+    corners = packed_uvs.numpy()[packed_faces.numpy()].astype(np.float64)
+    after = corners[:, 1:] - corners[:, :1]
+    det = before[:, 0, 0] * before[:, 1, 1] - before[:, 0, 1] * before[:, 1, 0]
+    usable = np.abs(det) > 1e-12 * np.maximum((before ** 2).sum((1, 2)), 1e-300)
+    if not usable.any():
+        return
+    maps = np.linalg.solve(before[usable], after[usable])                   # rows map given -> packed
+    along_u, along_v = np.median((maps[:, :, 0] ** 2).sum(1)), np.median((maps[:, :, 1] ** 2).sum(1))
+    wide = float(np.sqrt(along_v / along_u)) if along_u > 0 else 1.0     # the atlas's width over its height
+    if abs(wide - 1.0) < 1e-3:
+        return
+    if wide > 1:
+        packed_uvs[:, 1] /= wide
+    else:
+        packed_uvs[:, 0] *= wide
+
+
+# ---- the atlas of a fine mesh, made on a coarser copy of it ---------------------------------------------------------
+
+# A mesh of more than COPY_ABOVE faces is charted as a copy of itself reduced to CHART_FACES, and takes the copy's
+# atlas (uv_carry): its islands then follow the shape, not the triangles, and xatlas's charting - which grows with
+# the square of a chart's faces - works on the faces of an ordinary model. A mesh of fewer is charted itself, as
+# before: the 3D stage's models (its High-poly detail, 300k by default) and a refined model of 300k (its kept side on
+# top: 305-320k), which a copy of nearly its own faces would only cost the carrying.
+CHART_FACES = 300_000
+COPY_ABOVE = 450_000
+XATLAS_SPAN = 1000.0                # the mesh's size across as packed_atlas hands it to xatlas
+
+
+def without_degenerate(cumesh: Any, mesh: Any) -> Any:
+    """The CuMesh without its faces of (nearly) no area, which fail xatlas's normal assertions: a new CuMesh when it
+    had any, else the same."""
+    import torch
+
+    vertices, faces = mesh.read()
+    corners = vertices[faces.long()]
+    degenerate = torch.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0], dim=1).norm(dim=1) < 1e-10
+    if not degenerate.any():
+        return mesh
+    kept = cumesh.CuMesh()
+    kept.init(vertices, faces[~degenerate])
+    return kept
+
+
+def charted_copy(cumesh: Any, mesh: Any) -> Any:
+    """The copy of a mesh (a CuMesh) its atlas is charted on: a CuMesh reduced to CHART_FACES faces (skinny triangles
+    weighed SKINNY_WEIGHT, as each sliver would be a chart of its own) and cleaned as a simplified mesh is, without
+    the faces xatlas cannot take. None for a mesh of COPY_ABOVE faces or fewer: it is charted itself."""
+    if int(mesh.num_faces) <= COPY_ABOVE:
+        return None
+    copy = cumesh.CuMesh()
+    copy.init(*mesh.read())
+    copy.simplify(CHART_FACES, verbose=False, options={"lambda_skinny": SKINNY_WEIGHT})
+    copy.remove_duplicate_faces()
+    copy.repair_non_manifold_edges()
+    copy.unify_face_orientations()
+    copy.remove_degenerate_faces()
+    return without_degenerate(cumesh, copy)
+
+
+def nearest_triangles(cumesh: Any, copy_vertices: Any, copy_faces: Any, vertices: Any, faces: Any) -> tuple[Any, Any]:
+    """The copy's triangle nearest to each vertex of the mesh and to the middle of each face (CPU int64 tensors),
+    the card's BVH of the copy asked for both."""
+    bvh = cumesh.cuBVH(copy_vertices, copy_faces)
+    _, near_vertex, _ = bvh.unsigned_distance(vertices)
+    _, near_face, _ = bvh.unsigned_distance(vertices[faces.long()].mean(dim=1))
+    del bvh
+    return near_vertex.cpu(), near_face.cpu()
 
 
 # ---- a refinement's kept side: the given model's own triangles, left out of the simplification ---------------------
@@ -924,32 +1053,33 @@ class _Glb:
         self.report(BARS[2], 3, 6, always=True)
 
         # --- UV parameterization ---
-        # Remove degenerate (zero-area) faces that cause xatlas normal assertion failures
-        verts_tmp, faces_tmp = mesh.read()
-        v0 = verts_tmp[faces_tmp[:, 0]]
-        v1 = verts_tmp[faces_tmp[:, 1]]
-        v2 = verts_tmp[faces_tmp[:, 2]]
-        face_areas = torch.cross(v1 - v0, v2 - v0, dim=1).norm(dim=1)
-        degenerate = face_areas < 1e-10
-        if degenerate.any():
-            good_faces = faces_tmp[~degenerate]
-            mesh = cumesh.CuMesh()
-            mesh.init(verts_tmp, good_faces)
-        del verts_tmp, faces_tmp, v0, v1, v2, face_areas, degenerate
-
-        # CuMesh.uv_unwrap up to its xatlas part, with to_glb's compute_charts_kwargs
+        mesh = without_degenerate(cumesh, mesh)
+        # CuMesh.uv_unwrap up to its xatlas part, with to_glb's compute_charts_kwargs - on the mesh, or on a coarser
+        # copy of it when it is much finer than an ordinary model (charted_copy; unwrap carries the copy's atlas over)
         mesh.remove_degenerate_faces()
+        copy = charted_copy(cumesh, mesh)
+        charted = mesh if copy is None else copy
         # 1. Fast mesh clustering
-        mesh.compute_charts(
+        charted.compute_charts(
             threshold_cone_half_angle_rad=np.radians(90.0),
             refine_iterations=0,
             global_iterations=1,
             smooth_strength=1,
         )
-        new_vertices, new_faces = mesh.read()
+        charted_vertices, charted_faces = charted.read()
         (num_charts, charts_id, chart_vmap, chart_faces, chart_vertex_offset,
-         chart_face_offset) = mesh.read_atlas_charts()
-        chart_vertices = new_vertices[chart_vmap].cpu()
+         chart_face_offset) = charted.read_atlas_charts()
+        carried = {}
+        if copy is None:
+            new_vertices, new_faces = charted_vertices, charted_faces
+        else:
+            new_vertices, new_faces = mesh.read()
+            near_vertex, near_face = nearest_triangles(cumesh, charted_vertices, charted_faces, new_vertices,
+                                                       new_faces)
+            carried = {"charted_vertices": charted_vertices.cpu(), "charted_faces": charted_faces.cpu(),
+                       "unwrap_faces": new_faces.cpu(), "near_vertex": near_vertex, "near_face": near_face}
+        del copy, charted
+        chart_vertices = charted_vertices[chart_vmap].cpu()
         chart_faces = chart_faces.cpu()
         chart_vertex_offset = chart_vertex_offset.cpu()
         chart_face_offset = chart_face_offset.cpu()
@@ -965,7 +1095,8 @@ class _Glb:
         return {"source_vertices": source_vertices, "source_faces": source_faces, "num_charts": int(num_charts),
                 "chart_vertices": chart_vertices, "chart_faces": chart_faces,
                 "chart_vertex_offset": chart_vertex_offset, "chart_face_offset": chart_face_offset,
-                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held, **unheld}
+                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **carried, **held,
+                **unheld}
 
     @staticmethod
     def _remesh(cumesh: Any, vertices: Any, faces: Any, aabb: Any, grid_size: Any, bvh: Any) -> list:
@@ -1039,8 +1170,9 @@ class _Glb:
         return mesh
 
     def unwrap(self, state: dict) -> None:
-        """CPU: xatlas on the charts (the rest of CuMesh.uv_unwrap), on the CPU tensors geometry left. Reads
-        CHARTS; writes UNWRAPPED."""
+        """CPU: xatlas on the charts (the rest of CuMesh.uv_unwrap), on the CPU tensors geometry left; then
+        finished_atlas (the small islands joined, a charted copy's atlas carried over to the mesh, the atlas packed
+        again). Reads CHARTS (and CARRIED, for a mesh charted as a copy); writes UNWRAPPED."""
         import torch
         import cumesh
 
@@ -1074,7 +1206,8 @@ class _Glb:
         vmaps = torch.cat(vmaps, dim=0)
         faces = torch.cat(faces, dim=0)
         uvs = torch.cat(uvs, dim=0)
-        vmaps, faces, uvs = join_islands(cumesh, state["unwrap_vertices"], vmaps, faces, uvs)
+        copy = {key: state[key] for key in CARRIED} if CARRIED[0] in state else None
+        vmaps, faces, uvs = finished_atlas(cumesh, state["unwrap_vertices"], vmaps, faces, uvs, copy)
         vertices = state["unwrap_vertices"][vmaps]
         normals = state["normals"][vmaps]   # to_glb: mesh.read_vertex_normals()[out_vmaps]
         state.update(out_vertices=vertices, out_faces=faces, out_uvs=uvs, out_normals=normals)
@@ -1085,7 +1218,7 @@ class _Glb:
         on the card, HELD); writes BAKED on the CPU and leaves nothing on the card (the kept BVH is used up here)."""
         import torch
 
-        _drop(state, CHARTS)                # unwrap's input; it is done
+        _drop(state, CHARTS + CARRIED)      # unwrap's input; it is done
         self.report(BARS[3], 4, 6)          # to_glb's bar reaches this point once the unwrap is over
         if not self.textured:               # nothing to sample: the export writes flat maps
             _drop(state, HELD)

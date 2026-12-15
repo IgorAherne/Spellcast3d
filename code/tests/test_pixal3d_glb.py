@@ -1526,17 +1526,17 @@ def _atlas_with_a_crumb() -> tuple[Any, Any, Any, Any]:
 
 def test_the_unwrap_joins_small_islands_and_packs_the_atlas_again(fakes: Fakes,
                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    """join_islands: the sliver laid onto the grid's island (uv_islands), and the atlas packed again by xatlas from
+    """finished_atlas: the sliver laid onto the grid's island (uv_islands), and the atlas packed again by xatlas from
     those UVs; the same triangles, in the unwrap's dtypes. Off (PIXAL3D_JOIN_ISLANDS), xatlas's atlas as it was."""
     import uv_islands
 
     positions, vmap, faces, uvs = _atlas_with_a_crumb()
     assert int(uv_islands.chart_labels(faces.numpy(), len(vmap)).max()) + 1 == 2
-    same = glbmod.join_islands(fakes.cumesh, positions, vmap, faces, uvs)                  # off (the fixture's)
+    same = glbmod.finished_atlas(fakes.cumesh, positions, vmap, faces, uvs)                  # off (the fixture's)
     assert all(got is given for got, given in zip(same, (vmap, faces, uvs))) and LOG == []
 
     monkeypatch.setenv("PIXAL3D_JOIN_ISLANDS", "on")
-    got_vmap, got_faces, got_uvs = glbmod.join_islands(fakes.cumesh, positions, vmap, faces, uvs)
+    got_vmap, got_faces, got_uvs = glbmod.finished_atlas(fakes.cumesh, positions, vmap, faces, uvs)
     assert LOG[-2:] == [("xatlas.compute_charts", (("use_input_mesh_uvs", True),)), ("xatlas.pack_charts", ())]
     assert (got_vmap.dtype, got_faces.dtype, got_uvs.dtype) == (torch.int32, torch.int32, torch.float32)
     assert torch.equal(got_vmap[got_faces.long()], vmap[faces.long()])
@@ -1552,7 +1552,7 @@ def test_the_unwrap_joins_small_islands_and_packs_the_atlas_again(fakes: Fakes,
                             faces[5:]])
     more_uvs = torch.cat([uvs, torch.tensor([[8.0, 8.0], [9.0, 8.0], [8.0, 9.0]])])
     LOG.clear()
-    got_vmap, got_faces, got_uvs = glbmod.join_islands(fakes.cumesh, more_positions, more_vmap, more_faces, more_uvs)
+    got_vmap, got_faces, got_uvs = glbmod.finished_atlas(fakes.cumesh, more_positions, more_vmap, more_faces, more_uvs)
     added = [entry for entry in LOG if entry[0] == "xatlas.add_mesh"]
     assert [entry[2] for entry in added] == [(len(faces), 3), (1, 3)]         # the grid with its sliver; the far one
     assert (got_vmap.dtype, got_faces.dtype, got_uvs.dtype) == (torch.int32, torch.int32, torch.float32)
@@ -1565,8 +1565,49 @@ def test_the_unwrap_joins_small_islands_and_packs_the_atlas_again(fakes: Fakes,
             raise RuntimeError("xatlas: no room")
 
     monkeypatch.setattr(fakes.cumesh, "Atlas", Refuses)     # the join never costs the mesh: xatlas's atlas stays
-    kept = glbmod.join_islands(fakes.cumesh, positions, vmap, faces, uvs)
+    kept = glbmod.finished_atlas(fakes.cumesh, positions, vmap, faces, uvs)
     assert all(got is given for got, given in zip(kept, (vmap, faces, uvs)))
+
+
+def test_a_mesh_finer_than_an_ordinary_model_is_charted_as_a_copy_and_takes_its_atlas(
+        fakes: Fakes, staged_types: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Above COPY_ABOVE faces the geometry step charts a copy of the mesh reduced to CHART_FACES (the GPU clustering
+    runs on the copy alone) and asks the copy's BVH for the triangles nearest to the mesh's vertices and face
+    centres; the unwrap carries the copy's atlas over to the mesh (uv_carry) and packs it from those UVs. The model
+    keeps every face of the mesh, each on the atlas; the copy's tensors go with the unwrap's other inputs."""
+    monkeypatch.setattr(glbmod, "COPY_ABOVE", 20)                       # the fake mesh has 36 faces
+    monkeypatch.setattr(glbmod, "CHART_FACES", 12)
+    (tmp_path / "prop").mkdir()
+    steps = make_steps(staged_types, tmp_path / "prop" / "mesh" / "mesh.glb", remesh=False)
+    state = steps.state
+    for kind, fn in steps.steps[:2]:
+        run_step(kind, fn, state)
+    assert set(glbmod.CARRIED) <= set(state) and not card_things(state)
+    copy_faces = len(state["charted_faces"])
+    assert copy_faces <= 12 and len(state["unwrap_faces"]) > 20
+    assert int(state["chart_face_offset"][-1]) == copy_faces                # the charts are the copy's
+    assert len(state["near_vertex"]) == len(state["unwrap_vertices"])
+    assert len(state["near_face"]) == len(state["unwrap_faces"])
+    assert int(state["near_face"].max()) < copy_faces and int(state["near_vertex"].max()) < copy_faces
+    assert [entry[0] for entry in LOG].count("mesh.compute_charts") == 1
+    queries = [entry for entry in LOG if entry[0] == "cuBVH.unsigned_distance"]
+    assert [q[1][0] for q in queries[-2:]] == [len(state["unwrap_vertices"]), len(state["unwrap_faces"])]
+    mesh_faces = state["unwrap_faces"].clone()
+
+    LOG.clear()
+    run_step(*steps.steps[2], state)
+    added = [entry for entry in LOG if entry[0] == "xatlas.compute_charts"]
+    assert added[-1] == ("xatlas.compute_charts", (("use_input_mesh_uvs", True),))
+    out_faces, out_vertices = state["out_faces"].long(), state["out_vertices"]
+    assert len(out_faces) == len(mesh_faces)
+    # each face of the model is a face of the mesh, at the mesh's own vertices
+    corners = out_vertices[out_faces]
+    assert torch.equal(corners, state["unwrap_vertices"][mesh_faces.long()])
+    assert state["out_uvs"].shape == (len(out_vertices), 2) and bool(torch.isfinite(state["out_uvs"]).all())
+    for kind, fn in steps.steps[3:]:
+        run_step(kind, fn, state)
+    assert not set(glbmod.CARRIED) & set(state)
+    assert (tmp_path / "prop" / "mesh" / "mesh.glb").is_file()
 
 
 @needs_sources
