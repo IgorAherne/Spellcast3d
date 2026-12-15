@@ -23,8 +23,8 @@ import { field, segmented, seedInput, sliderField, spinner } from '../controls.j
 import { attempt, confirmDialog, toast } from '../ui.js';
 import { licenseChip, licenseLine } from '../licenses.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine,
-  gateOpen, jobState, liveDeps, stageJob, thumbUrl, toolGate,
+  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn,
+  focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, stageJob, stagePressed, thumbUrl, toolGate,
 } from './common.js';
 import { modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
@@ -254,6 +254,7 @@ function goButton() {
       }))) return;
     }
     starting = true;
+    pressStage('retopo');
     sync();
     await attempt(async () => {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool });
@@ -543,7 +544,7 @@ function buildProp(prop) {
     bounds.textContent = boundsLine(method, sizes);
     bounds.hidden = !bounds.textContent;
     sizesNote.hidden = sizes.length > 0;
-    makeBtn.hidden = !p.mesh?.glb;
+    makeBtn.hidden = !p.mesh?.glb || !stagePressed('retopo');
     makeBtn.disabled = starting || !!j || !sizes.length || !gateOpen(toolGate('retopo', method));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (j.phase === 'running' ? 'Making the clean meshes…' : 'Waiting…')

@@ -31,7 +31,8 @@ import { field, segmented, spinner } from '../controls.js';
 import { attempt, confirmDialog, modal, toastError } from '../ui.js';
 import {
   INPUTS_KEY, afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn,
-  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, showConfigFile, stageJob, statsBlock, thumbUrl, toolGate,
+  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, showConfigFile, stageJob, stagePressed,
+  statsBlock, thumbUrl, toolGate,
 } from './common.js';
 import {
   OMNI_BOLDNESS, TAKEN_OFF, meshTextured, omniBatch, omniBoldness, omniChosen, omniDetailAsked, omniDetailMade, omniDetailPair, omniFront, omniOwn, omniRepaints, omniStatus, omniTakeOff,
@@ -45,8 +46,9 @@ import { fasterSwitch } from './faster.js';
 import { createMaskBar, renameModels, tookOff } from './maskbar.js';
 import { createExamplesBox } from './omniexamples.js';
 
-const INTRO = 'Pick “Include” on each prop on the left that needs Omni-Texture. Click a prop to look at it: you can '
-  + 'also paint on it, or mask a part and have only that painted again, without choosing it.';
+const INTRO = 'Pick “Include” on each prop on the left that needs Omni-Texture, then press “Omni-Texture the chosen” '
+  + 'at the lower left. Click a prop to look at it: you can also paint on it, or mask a part and have only that painted '
+  + 'again, without choosing it.';
 const TICK = 'Pick “Include” on its tile on the left to choose it for Omni-Texture.';
 // The choice on a prop's tile (tileChoice).
 const SKIP = 'skip';
@@ -325,6 +327,7 @@ function goButton({ before = null } = {}) {
       }))) return;
     }
     starting = true;
+    pressStage('omnitexture');
     sync();
     await before?.();
     await attempt(() => startJob('omnitexture', ids));
@@ -755,7 +758,8 @@ function buildProp(prop) {
     againBtn.disabled = starting || (masking ? mask.working() : !omniFront(p));
     const kind = omniDetailAsked(p);
     const own = OWN[kind];
-    ownBtn.hidden = !idle || masking || !chosen || !own || !meshTextured(p);    // (no texture of its own: nothing to make finer)
+    // (no texture of its own: nothing to make finer; before "Omni-Texture the chosen" was pressed: the prop alone, no)
+    ownBtn.hidden = !idle || masking || !chosen || !own || !meshTextured(p) || !stagePressed('omnitexture');
     if (own) {
       const ready = detailReady(kind);
       ownWords.textContent = own.words;

@@ -5,7 +5,8 @@
 // Omni-Texture once every prop that can have a 3D model has one.
 // The workbench shows the prop's model in the 3D viewer with its map bar (and a Wireframe toggle
 // at its right end, for the model's triangles), the Smooth and Sharpen brushes in the viewport's lower-right corner
-// (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D again" and the [.glb]
+// (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D model" / "Make 3D again"
+// for the one prop (only once "Generate 3D" was pressed in the project: common.stagePressed), and the [.glb]
 // [.fbx] [.obj] buttons that save it into the project folder; an imported prop
 // shows the texture maps its import found instead of the settings. "Import 3D model" (or a drop on the
 // workbench) brings the artist's own 3D model in as a new prop. Several views need Pixal3D's multi-view
@@ -25,7 +26,7 @@ import { countInput, progressBar, rowField, segmented, seedInput, sliderField, s
 import { ShellRefusal, attempt, confirmDialog, toast } from '../ui.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox,
-  gateLine, gateOpen, jobState, liveDeps, modelHeld, stageJob, texturesBox, texturesOn, thumbUrl, toolGate,
+  gateLine, gateOpen, jobState, liveDeps, modelHeld, pressStage, stageJob, stagePressed, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
   DEFAULT_DETAIL, STEPS, STEPS_TITLE, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
@@ -53,6 +54,9 @@ const NO_TEXTURE_HINT = 'Made without a texture: plain grey until Omni-Texture p
   + 'right makes it with one.';
 // Why the call to action waits (ctaEnabled).
 const MAKING = 'The 3D models are being made. Wait until they are done.';
+// In the viewport of a prop that can become 3D: the button that makes every prop's model (the panel's for this one
+// shows once that was pressed: common.stagePressed).
+const GO_HINT = 'Press “Generate 3D” at the lower left: every prop with a picture becomes a textured 3D model, in one go.';
 const missingHint = (n) => `${plural(n, 'prop')} ${n === 1 ? 'has' : 'have'} no 3D model yet: press “Generate 3D” in `
   + 'the corner of the viewport first.';
 const DEFAULT_QUALITY = 1536;     // High: the voxel grid a new prop is made at (projects.STAGE_DEFAULTS)
@@ -183,6 +187,7 @@ function goButtons() {
       }))) return;
     }
     starting = true;
+    pressStage('mesh');
     sync();
     await attempt(async () => {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool, params: textured ? null : { textured: false } });
@@ -289,9 +294,8 @@ function buildProp(prop) {
         h('button', { class: 'btn ghost', onclick: () => ctx?.goto('images') }, icon('image'), 'Go to Images'))
         : unsupported() ? emptyState('alert', 'This computer can’t make 3D models from pictures', toolGate('mesh').text,
           h('p', { class: 'hint' }, 'You can still use 3D models of your own: press “Import 3D model” on the left.'))
-          : emptyState('cube', 'Ready to become 3D', viewCount(p) >= 2
-            ? `Press “Make 3D model” to turn its ${viewCount(p)} views into a textured model.`
-            : 'Press “Make 3D model” to turn this picture into a textured model.')));
+          : emptyState('cube', 'Ready to become 3D', `${viewCount(p) >= 2 ? `Its ${viewCount(p)} views become one model. `
+            : ''}${GO_HINT}`)));
   }
 
   // ---- right: the prop, its settings or its imported maps ---------------------------------------
@@ -467,7 +471,7 @@ function buildProp(prop) {
     const begun = j?.phase === 'running' || j?.phase === 'resting';
     const canMake = !!p.images?.chosen && !unsupported() && !tileable(p);
     settingsGroup.hidden = !canMake;
-    makeBtn.hidden = !canMake;
+    makeBtn.hidden = !canMake || !stagePressed('mesh');
     makeBtn.disabled = starting || !!j || !gateOpen(toolGate('mesh'));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (begun ? 'Making 3D…' : 'Waiting…')

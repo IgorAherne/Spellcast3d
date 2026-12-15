@@ -876,6 +876,7 @@ test('"OmniTex it again" and "Omni-Texture the chosen" wait until the hand paint
   OMNI.unmount();
 
   stage = await mount([prop(), waiting()]);
+  store.project.ui.pressed = { omnitexture: true };     // (pressed before: the project has nothing new to keep of it)
   paintBase(stage);
   stage.host.byClass('ot-go')[0].click();
   await waitsForThePaint(stage, ['POST /api/jobs']);
@@ -1053,6 +1054,28 @@ test('beside "OmniTex it again": the prop\'s Detail given to the texture the 3D 
   await settle();
   assert.deepEqual(hub.job.params, { from_model: true }, 'the job takes the model\'s own texture as its painting');
   OMNI.unmount();
+});
+
+test('until "Omni-Texture the chosen" is pressed in the project, a chosen prop\'s panel offers no "Upscale its original"; pressed once - or in a project with an Omni-Texture - it does', async () => {
+  const p = { ...waiting(), id: 'p_1', omnitexture: { settings: { chosen: true, detail: 'upscaled' } } };
+  const stage = await mount([p]);
+  store.status.omnitexture_details = [{ kind: 'upscaled', ready: true }];
+  stage.update();
+  const [, , own] = stage.host.byClass('ot-again')[0].children;
+  assert.deepEqual([own.textContent, own.hidden], ['Upscale its original', true], 'not before the button for the chosen props');
+  stage.host.byClass('ot-go')[0].click();
+  await settle();
+  assert.deepEqual(store.project.ui.pressed, { omnitexture: true }, 'the project keeps the press');
+  store.jobs = [];
+  stage.update();
+  assert.equal(own.hidden, false);
+  // A project kept before the press was recorded, a prop with its Omni-Texture: offered too.
+  store.project.ui = {};
+  store.project.props = [store.project.props[0], { ...prop(RESULT, [RESULT]), id: 'p_2' }];
+  stage.update();
+  assert.equal(own.hidden, false);
+  OMNI.unmount();
+  await new Promise((resolve) => realTimeout(resolve, 450));     // (the project's ui saved after its pause, in this test)
 });
 
 test('a prop that was never OmniTextured, and is not chosen, still has "Render Masked" in the side panel while something on it is masked', async () => {

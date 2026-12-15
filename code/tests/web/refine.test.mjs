@@ -211,8 +211,9 @@ async function mount(props, hi3d = { available: true, code: true }, examples = [
     tools: { pixal3d: { state: 'stopped', message: '', installed: true, supported: true, uses_gpu: true } },
     stage_tools: { mesh: ['pixal3d'] }, install: { running: false, components: {} }, hi3d,
   };
-  // (Hi3D refines in most tests here; a new project's own refiner, Direct3D-V3, has tests of its own below)
-  store.project = { id: 'Props', name: 'Props', props, ui: {}, refine: { refiner: 'hi3d' } };
+  // (Hi3D refines in most tests here; a new project's own refiner, Direct3D-V3, has tests of its own below. "3D-Refine
+  // more" was pressed in it before: the panel's "Refine this model" shows - a test of before that press says so.)
+  store.project = { id: 'Props', name: 'Props', props, ui: { pressed: { refine: true } }, refine: { refiner: 'hi3d' } };
   store.bust = {};
   store.openStamp = ++opened;          // a model of its own for each test
   hub.calls = [];
@@ -326,7 +327,7 @@ test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they a
   const plainly = await mount([prop(1, { chosen: true })]);
   const [textures] = plainly.host.byClass('ms-textures');
   assert.equal(textures.textContent, 'Textures now:YESNO');
-  store.project.ui = { textures: { mesh: false } };
+  store.project.ui.textures = { mesh: false };
   textures.byClass('seg-btn')[1].click();
   assert.deepEqual(store.project.ui.textures, { mesh: false, refine: false }, 'the 3D stage keeps its own');
   plainly.go.click();
@@ -337,13 +338,33 @@ test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they a
   await settle();
   assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d', textured: false } });
   await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's saved, after its pause)
-  assert.deepEqual(hub.bodies.at(-1), { ui: { textures: { mesh: false, refine: false } } });
+  assert.deepEqual(hub.bodies.at(-1), { ui: { pressed: { refine: true }, textures: { mesh: false, refine: false } } });
   // Nothing chosen: the button says what to do.
   const none = await mount([prop(1), prop(2)]);
   assert.deepEqual([none.go.textContent, none.go.disabled, none.go.title],
     ['3D-Refine more', true, 'Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “3D-Refine more”.']);
   assert.equal(none.host.byClass('seg-btn').find((b) => b.textContent === 'YES').classList.contains('on'), true,
     'another project: textures YES');
+});
+
+test('until "3D-Refine more" is pressed in the project, the panel offers no "Refine this model"; pressed once - or in a project with a refined model - it does', async () => {
+  const v = await mount([prop(1, { chosen: true }), prop(2)]);
+  store.project.ui = {};
+  await v.update();
+  assert.equal(v.side('Refine this model').hidden, true, 'not before the button for the chosen props');
+  v.go.click();
+  await settle();
+  assert.deepEqual(store.project.ui.pressed, { refine: true }, 'the project keeps the press');
+  store.jobs = [];
+  await v.update();
+  assert.equal(v.side('Refine this model').hidden, false);
+  await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's saved, after its pause)
+  assert.deepEqual(hub.bodies.at(-1), { ui: { pressed: { refine: true } } });
+  // A project kept before the press was recorded, one of its models refined: offered too.
+  const older = await mount([prop(1, { refined: 1 }), prop(2)]);
+  store.project.ui = {};
+  await older.update();
+  assert.equal(older.side('Refine it once more').hidden, false);
 });
 
 test('Hi3D’s AI models still on their way: the panel follows the download, and a refinement waits for it', async () => {

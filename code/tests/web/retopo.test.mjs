@@ -207,7 +207,8 @@ function reset(props, status = { tools: tools() }) {
   store.jobs = [];
   store.jobErrors = {};
   store.status = status;
-  store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  // ("Retopo All" was pressed in it before: the panel's "Make clean mesh" shows - a test of before that press says so)
+  store.project = { id: 'Props', name: 'Props', props, ui: { pressed: { retopo: true } } };
   store.bust = {};
 }
 
@@ -425,6 +426,28 @@ test('going down to Retopo starts no retopology; Retopo All queues one job per m
   assert.equal(RETOPO.warmWish(), null, 'everything is queued: nothing to load ahead');
   RETOPO.update({ selectedId: null, stageId: 'retopo', project: store.project, select() {}, goto() {}, moving: false });
   assert.deepEqual([button.textContent, button.disabled], ['Retopologizing…', true]);
+});
+
+test('until "Retopo All" is pressed in the project, the panel offers no "Make clean mesh"; pressed once - or in a project with a clean mesh - it does', async () => {
+  const { go, host, update } = await mount([prop('a', 'lato2'), prop('b', 'lato2')], 'a');
+  store.project.ui = {};
+  update();
+  const make = () => host.byClass('sv-foot')[0].all((e) => e.tagName === 'BUTTON' && /^Make /.test(e.textContent))[0];
+  assert.deepEqual([make().textContent, make().hidden], ['Make clean mesh', true], 'not before the button for every prop');
+  go().click();
+  await settle();
+  assert.deepEqual(store.project.ui.pressed, { retopo: true }, 'the project keeps the press');
+  store.jobs = [];
+  update();
+  assert.equal(make().hidden, false);
+  await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's ui is saved after its pause)
+  assert.deepEqual(hub.bodies.at(-1), { ui: { pressed: { retopo: true } } });
+  // A project kept before the press was recorded, a prop with its clean meshes: offered too.
+  const older = await mount([made(prop('a', 'lato2'), 'lato2', { 2: 2000 }, { picked: 2 }), prop('b', 'lato2')], 'b');
+  store.project.ui = {};
+  older.update();
+  assert.equal(older.host.byClass('sv-foot')[0].all((e) => e.tagName === 'BUTTON' && /^Make /.test(e.textContent))[0].hidden,
+    false);
 });
 
 test('with nothing left to make, Retopo All asks before making every clean mesh again', async () => {
@@ -921,6 +944,40 @@ test('while clean meshes are made, or textures baked, no model is drawn: the pro
   } finally {
     PROJECTION.unmount();
   }
+});
+
+test('until the props are baked together, Projection\'s panel offers no "Bake textures": the button over the call to action bakes even the prop shown alone; pressed once - or in a project with a bake - the panel offers it', async () => {
+  const ready = () => made(prop('a', 'triflow'), 'triflow', { 2: 2000 }, { picked: 2 });
+  const stage = await mountStage(PROJECTION, 'projection', [ready()]);
+  try {
+    store.project.ui = {};
+    await stage.update();
+    const ctx = { selectedId: 'a', stageId: 'projection', project: store.project };
+    const bake = () => stage.host.byClass('sv-foot')[0].all((e) => e.tagName === 'BUTTON' && /^Bake/.test(e.textContent))[0];
+    assert.deepEqual([bake().textContent, bake().hidden], ['Bake textures', true], 'not before the props are baked together');
+    const row = PROJECTION.rowAction(ctx);
+    assert.equal(row.label, 'Bake 1 prop', 'the prop on the workbench too');
+    await row.run();
+    await settle();
+    assert.deepEqual([hub.calls.at(-1), store.project.ui.pressed], ['POST /api/jobs', { projection: true }]);
+    store.jobs = [];
+    await stage.update();
+    assert.equal(bake().hidden, false);
+    assert.equal(PROJECTION.rowAction(ctx), null, 'the prop on the workbench alone: its own button does it now');
+    // The call to action into Projection bakes every prop: the panel's button shows after it as well.
+    store.project.ui = {};
+    await PROJECTION.enter.run();
+    assert.deepEqual([hub.calls.at(-1), store.project.ui.pressed], ['POST /api/jobs', { projection: true }]);
+    store.jobs = [];
+    // A project kept before the press was recorded, a prop with its bake: offered too.
+    store.project.ui = {};
+    store.project.props = [ready(), { ...ready(), id: 'b', projection: { glb: 'projection/bake_001/projection.glb' } }];
+    await stage.update();
+    assert.equal(bake().hidden, false);
+  } finally {
+    PROJECTION.unmount();
+  }
+  await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's ui saved after its pause)
 });
 
 test('the light the artist turned in the 3D stage stays from prop to prop there, and the other stages have theirs as made', async () => {

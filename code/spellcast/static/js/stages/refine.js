@@ -32,8 +32,8 @@ import { countInput, rowField, segmented, sliderField, spinner } from '../contro
 import { attempt } from '../ui.js';
 import { ring } from '../shell/anim.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine, gateOpen,
-  jobState, modelHeld, stageJob, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
+  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine,
+  gateOpen, jobState, modelHeld, pressStage, stageJob, stagePressed, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
 import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
@@ -236,6 +236,7 @@ function goButtons() {
     const ids = refineBatch(boxesOf()).map((p) => p.id);
     if (starting || !ids.length) return;
     starting = true;
+    pressStage('refine');
     sync();
     await attempt(() => refine(ids, texturesOn('refine')));
     starting = false;
@@ -487,7 +488,7 @@ function buildProp(prop) {
       hi3dCredit.hidden = by !== 'hi3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));
-      one.hidden = unsupported();
+      one.hidden = unsupported() || !stagePressed('refine');
       one.disabled = !!cannot || working || !gateOpen(toolGate('mesh'));
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';

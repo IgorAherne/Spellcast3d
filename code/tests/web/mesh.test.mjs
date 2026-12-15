@@ -175,7 +175,8 @@ function reset(props, st = status()) {
   store.jobs = [];
   store.jobErrors = {};
   store.status = st;
-  store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  // ("Generate 3D" was pressed in it before: the panel's "Make 3D model" shows - a test of before that press says so)
+  store.project = { id: 'Props', name: 'Props', props, ui: { pressed: { mesh: true } } };
   store.bust = {};
   store.openStamp = 7;
 }
@@ -480,6 +481,44 @@ test('"Generate 3D" and "Textures now: YES | NO" in the viewport\'s corner make 
   assert.deepEqual([row.hidden, MESH.ctaEnabled()], [true, { enabled: true }]);
   MESH.unmount();
   await settle();
+  globalThis.setTimeout = realTimeout;
+});
+
+test('until "Generate 3D" is pressed in the project, the viewport points at it and the panel offers no "Make 3D model"; pressed once - or in a project that has a model it made - the panel offers it', async () => {
+  const sent = [];
+  globalThis.fetch = async (path, init = {}) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    if (init.method && init.method !== 'GET') sent.push([init.method, path, body]);
+    const answer = path === '/api/jobs' && init.method === 'POST'
+      ? { id: 'j_1', stage: 'mesh', status: 'queued', prop_ids: body.prop_ids, props: {} } : path.startsWith('/api/jobs') ? [] : {};
+    return { status: 200, text: async () => JSON.stringify(answer) };
+  };
+  const realTimeout = globalThis.setTimeout;      // (the page's polls, a second and more apart, never run here)
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms >= 1000 ? 0 : realTimeout(fn, ms, ...rest));
+  const { host, update } = mount(prop('pixal3d'));
+  store.project.ui = {};
+  update();
+  const make = () => host.all((e) => e.tagName === 'BUTTON' && /^(Make 3D|Waiting)/.test(e.textContent))[0];
+  assert.equal(make().hidden, true, 'not before the button for every prop');
+  assert.equal(host.byClass('sv-pic-note')[0].textContent, 'Ready to become 3DPress “Generate 3D” at the lower left: '
+    + 'every prop with a picture becomes a textured 3D model, in one go.');
+  host.byClass('ms-go')[0].click();
+  await new Promise((resolve) => realTimeout(resolve, 450));         // (the project's ui is saved after its pause)
+  assert.deepEqual(sent.map(([method, path]) => `${method} ${path}`), ['POST /api/jobs', 'PATCH /api/projects/Props']);
+  assert.deepEqual(sent[1][2], { ui: { pressed: { mesh: true } } }, 'the project keeps the press');
+  update();
+  assert.equal(make().hidden, false);
+  // A project kept before the press was recorded, one of its props with a model "Generate 3D" made: offered too.
+  store.jobs = [];
+  store.project.ui = {};
+  store.project.props = [prop('pixal3d'), { ...prop('pixal3d', 'pixal3d'), id: 'p_2' }];
+  update();
+  assert.deepEqual([make().hidden, make().textContent], [false, 'Make 3D model']);
+  // ... but not where the model is the artist's own
+  store.project.props[1].mesh.imported = { materials: [] };
+  update();
+  assert.equal(make().hidden, true);
+  MESH.unmount();
   globalThis.setTimeout = realTimeout;
 });
 

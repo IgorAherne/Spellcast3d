@@ -17,7 +17,7 @@ import { cancelJob, startJob, updateUi } from '../actions.js';
 import { attempt } from '../ui.js';
 import { progressBar, segmented, spinner } from '../controls.js';
 import { FASTER, fasterOn } from './faster.js';
-import { carryPlan, finishedStage, planCount, planSummary, reaches, rowPlan } from './rules.js';
+import { carryPlan, finishedStage, planCount, planSummary, reaches, rowPlan, stageBegun } from './rules.js';
 
 // A view that replaced another one fades in (the shell's motion, quicker with reduced motion).
 export { fadeIn } from '../shell/anim.js';
@@ -68,21 +68,35 @@ export async function carryDown(upTo) {
 export const canCarry = (upTo) => reaches(upTo, boxesOf(), liveDeps());
 
 /**
+ * The open project has pressed `stage`'s own button, or has what it makes (rules.stageBegun): the panel's button for
+ * one prop shows.
+ */
+export const stagePressed = (stage) => stageBegun(stage, store.project);
+
+/** `stage`'s own button is pressed: the project keeps that it was (its ui), so the panel's button for one prop shows from now on. */
+export function pressStage(stage) {
+  if (store.project && store.project.ui?.pressed?.[stage] !== true) {
+    updateUi({ pressed: { ...store.project.ui?.pressed, [stage]: true } });
+  }
+}
+
+/**
  * The stage's own button over its call to action (view.rowAction), which works on the props right in
  * this stage, without going on: every prop ready for `stage` that lacks a fresh result there
  * (rules.rowPlan). null when there is none, or when it is only the prop on the workbench, whose own
- * button does it. words: the start of its label ("Bake" -> "Bake 3 props"); icon: its icon.
+ * button does it - once it shows (stagePressed). words: the start of its label ("Bake" -> "Bake 3 props"); icon: its icon.
  */
 export function rowAction(stage, shownId, words, iconName) {
   const work = () => rowPlan(stage, boxesOf(), liveDeps());
   const plan = work();
   const count = planCount(plan, stage);
-  if (!count || (count === 1 && plan[0][1][0] === shownId)) return null;
+  if (!count || (count === 1 && plan[0][1][0] === shownId && stagePressed(stage))) return null;
   return {
     label: `${words} ${plural(count, 'prop')}`,
     icon: iconName,
     hint: planSummary(plan, toolName),
     async run() {
+      pressStage(stage);
       for (const [s, now, tool] of work()) await startJob(s, now, { tool });   // what is still missing when pressed
     },
   };

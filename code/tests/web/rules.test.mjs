@@ -8,7 +8,7 @@ import {
   planCount, asideHint, planSummary, reaches, retopoFresh, retopoMethod, retopoMissing, retopoPlan, retopoReady,
   retopoUsed, retopoVariant, rowPlan, omniBatch, omniChosen, omniFront, omniRepaints,
   omniOwn, omniStatus, omniTakeOff, omniTakenOff, omniTextured, omniViews, omniViewsEye, omniViewsHidden, omnitextureFresh,
-  omnitextureUsed, toolOf, viewsAside,
+  omnitextureUsed, stageBegun, toolOf, viewsAside,
   tileable, viewsSignature,
   warmAsk,
 } from '../../spellcast/static/js/stages/rules.js';
@@ -715,4 +715,29 @@ test("the × takes a repaint off, a view but the only one, the whole of a result
   for (const now of [{ job: { status: 'running' } }, { changing: true }, { changing: {} }]) {
     assert.equal(omniTakeOff(both, now).waits, true, JSON.stringify(now));
   }
+});
+
+test('a stage\'s own button has been pressed once its project says so, or once a prop has what that button makes', () => {
+  const STAGES = ['mesh', 'refine', 'omnitexture', 'retopo', 'projection'];
+  const begun = (project) => STAGES.filter((stage) => stageBegun(stage, project));
+  const plain = { id: 'p_1', images: { chosen: 'images/a.png' }, mesh: { glb: null }, retopo: {}, projection: {} };
+  assert.deepEqual(begun({ ui: {}, props: [plain] }), [], 'a new project: none');
+  assert.deepEqual(begun(null), []);
+  assert.deepEqual(begun({ ui: { pressed: { refine: true, retopo: true } }, props: [plain] }), ['refine', 'retopo'],
+    'what the project kept of the presses');
+  // a project from before the record: what the props have
+  const made = { ...plain, mesh: { glb: 'mesh/mesh.glb', imported: null } };
+  const own = { ...plain, mesh: { glb: 'mesh/mesh.glb', imported: { materials: [] } } };
+  const refined = { ...made, mesh: { ...made.mesh, refined: { passes: [1536], kept: [null], current: 1 }, unrefined: 'mesh/unrefined.glb' } };
+  const painted = { ...made, omnitexture: { glb: 'omnitexture/ot_001/omnitexture.glb', views: [{ side: 'front' }] } };
+  const paintedByHand = { ...made, omnitexture: { glb: 'omnitexture/ot_001/omnitexture.glb', views: [] } };
+  const clean = { ...made, retopo: { obj: 'retopo/4k/mesh.obj', variants: [{ size: 4, obj: 'retopo/4k/mesh.obj' }] } };
+  const baked = { ...clean, projection: { glb: 'projection/baked.glb' } };
+  assert.deepEqual(begun({ ui: {}, props: [plain, made] }), ['mesh']);
+  assert.deepEqual(begun({ ui: {}, props: [own] }), [], 'the artist\'s own model: "Generate 3D" made nothing');
+  assert.deepEqual(begun({ ui: {}, props: [refined] }), ['mesh', 'refine']);
+  assert.deepEqual(begun({ ui: {}, props: [painted] }), ['mesh', 'omnitexture']);
+  assert.deepEqual(begun({ ui: {}, props: [paintedByHand] }), ['mesh'], 'paint of the artist\'s own is no Omni-Texture');
+  assert.deepEqual(begun({ ui: {}, props: [baked] }), ['mesh', 'retopo', 'projection']);
+  assert.deepEqual(begun({ ui: {}, props: [{ ...made, draft: true }] }), [], 'the prop being prepared is no prop yet');
 });
