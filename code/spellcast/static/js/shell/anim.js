@@ -1,5 +1,6 @@
 // The shell's motion: the whole page swiping from one stage to the next, a new prop sliding into the list,
-// the pop of a check a prop has just earned, the refusal shake and the call to action's attention pulse.
+// the pop of a check a prop has just earned, the refusal shake, the call to action's attention pulse, and on arriving
+// at a stage a ring out of what is set on the tiles, then a pop of the stage's own button.
 //
 // Motion comes in two levels. 'full' is all of it. 'gentle' keeps what tells where things go, in short,
 // plain moves: the stages cross-fade instead of swiping, and nothing pops, bounces or pulses. Each viewer
@@ -138,6 +139,25 @@ export function beckon(el) {
     el?.animate?.([{ transform: 'none' }, { transform: 'scale(1.22)', offset: 0.4 }, { transform: 'none' }],
       { duration: 340, easing: 'ease-out' });
   }
+}
+
+// After a ring out of the tiles (ripple: 900 ms), the stage's button pops this long after it began, as the ring fades:
+// the eye goes to the one, then to the other, never to both at once.
+export const POP_AFTER_RING = 700;
+
+/** "Here": `el` swells once and settles, 1 -> 1.12 -> 1 in a third of a second, after `delay` ms (full motion only). */
+export function scalePop(el, delay = 0) {
+  if (!el || !fullMotion()) return Promise.resolve();
+  return settle([el.animate([{ transform: 'none' }, { transform: 'scale(1.12)', offset: 0.45 }, { transform: 'none' }],
+    { duration: 340, delay, easing: 'ease-out' })], 900 + delay);
+}
+
+/**
+ * The artist has arrived at a stage: `ringTiles()` rings what is set on the tiles, once, and says whether anything
+ * rang; then `button` (the stage's own, where it can act; else null) pops once - after the ring, when there was one.
+ */
+export function cueArrival(ringTiles, button) {
+  return scalePop(button, ringTiles() ? POP_AFTER_RING : 0);
 }
 
 /** "No": 3 x 6 px sideways in 300 ms (a red flash with gentle motion). */

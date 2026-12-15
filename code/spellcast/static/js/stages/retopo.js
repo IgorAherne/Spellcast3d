@@ -238,7 +238,7 @@ function goButton() {
   const count = h('span', { class: 'go-count' });
   const glyph = h('span', { class: 'rt-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary rt-go', onclick: () => go() }, glyph, words, count);
+  const btn = h('button', { type: 'button', class: 'btn primary rt-go stage-go', onclick: () => go() }, glyph, words, count);
 
   async function go() {
     if (starting) return;

@@ -1211,7 +1211,7 @@ test('a stage clicked in the header: back to any, on to a later one as far as no
   assert.deepEqual(asked, [], 'the way back is always free');
 });
 
-test('arriving at a stage with number boxes on the tiles: a ring out of each box in view, none from a tile scrolled away', () => {
+test('arriving at a stage with number boxes or a choice on the tiles: a ring out of each in view, none from a tile scrolled away', () => {
   reset({ props: [prop(1), prop(2), prop(3)] });
   const list = createPropList({ select() {} });
   const offer = { values: [2], count: 3, min: 0.1, max: 99, decimals: 2, unit: 'k verts', title: 'Sizes' };
@@ -1231,8 +1231,9 @@ test('arriving at a stage with number boxes on the tiles: a ring out of each box
     played.push([this.className, timing?.iterations, timing?.duration, frames.at(-1).boxShadow]);
     return animate.call(this);
   };
+  let rang;
   try {
-    list.beckonSizes();
+    rang = list.beckonTiles();
   } finally {
     FakeEl.prototype.animate = animate;
   }
@@ -1241,6 +1242,23 @@ test('arriving at a stage with number boxes on the tiles: a ring out of each box
   assert.match(made[0].style.cssText, /left: 10px; top: 300px; width: 200px; height: 30px/);
   assert.deepEqual(played, [['ripple', 1, 900, '0 0 0 48px rgba(139, 125, 255, 0)']],
     'one ring, once, reaching 48 px out; the boxes themselves do not move');
+  assert.equal(rang, true, 'the stage\'s button pops after it');
+  // 3D-Refine's and Omni-Texture's choice on the tiles rings the same way.
+  const choosing = { ...MESH, tileChoice: () => ({ options: [{ value: 'skip', label: 'Skip' }, { value: 'go', label: 'Go' }],
+    value: 'skip', title: 'Whether', chosen: false }) };
+  list.render(ctxOf(), choosing, 'p_1');
+  const choice = (n) => list.tile(`p_${n}`).byClass('tile-choice')[0];
+  choice(1).getBoundingClientRect = box(200);
+  choice(2).getBoundingClientRect = box(350);
+  choice(3).getBoundingClientRect = box(900);
+  const ringsBefore = rings().length;
+  assert.equal(list.beckonTiles(), true);
+  assert.deepEqual(rings().slice(ringsBefore).map((r) => /top: (\d+)px/.exec(r.style.cssText)[1]), ['200', '350']);
+  // Neither on the tiles (3D, say): nothing rings, and the button pops at once.
+  list.render(ctxOf(), MESH, 'p_1');
+  const none = rings().length;
+  assert.equal(list.beckonTiles(), false);
+  assert.equal(rings().length, none);
 });
 
 test('a stage may put buttons on each tile to pick one of: a click on another goes to the stage alone, the tile is not selected', () => {

@@ -39,7 +39,8 @@ export function createColumn(parts, handlers) {
   parts.list.tail.append(plusBtn);
   const rowIcon = h('span', { class: 'row-action-icon' });
   const rowText = h('span', { class: 'row-action-text' });
-  const rowBtn = h('button', { type: 'button', class: 'btn ghost row-action', hidden: true, onclick: () => handlers.row() }, rowIcon, rowText);
+  const rowBtn = h('button', { type: 'button', class: 'btn ghost row-action stage-go', hidden: true, onclick: () => handlers.row() },
+    rowIcon, rowText);
   const ctaText = h('span', { class: 'cta-text' });
   const ctaIcon = h('span', { class: 'cta-icon' });
   const about = h('span', { class: 'sr-only', id: 'cta-about' });

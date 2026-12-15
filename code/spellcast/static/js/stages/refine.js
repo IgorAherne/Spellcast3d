@@ -228,7 +228,7 @@ function goButtons() {
   const count = h('span', { class: 'go-count' });
   const glyph = h('span', { class: 'ms-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary ms-go', onclick: () => go() }, glyph, words, count);
+  const btn = h('button', { type: 'button', class: 'btn primary ms-go stage-go', onclick: () => go() }, glyph, words, count);
   const textures = texturesBox('refine', () => sync());
   const el = h('div', { class: 'ms-go-row' }, btn, textures);
 

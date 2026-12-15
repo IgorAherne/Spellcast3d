@@ -17,7 +17,7 @@ import { createPropList } from './proplist.js';
 import { createColumn } from './column.js';
 import { createBench } from './bench.js';
 import { createStatusLine } from './statusline.js';
-import { initMotion, swipe } from './anim.js';
+import { cueArrival, initMotion, swipe } from './anim.js';
 import { initTooltips } from './tooltips.js';
 import { hideTip, menuOpen } from './popups.js';
 
@@ -145,8 +145,18 @@ function enterProject() {
   mountView(state.stage);
   renderNow();
   arrive();
-  list.beckonSizes();
+  attend();
 }
+
+/** The stage's own button on screen (`.stage-go`: in the viewport's corner, or over the call to action), when it can act now. */
+const stageButton = () => [...page.querySelectorAll('.stage-go')].find((b) => !b.disabled && b.getClientRects().length) || null;
+
+/**
+ * The artist has arrived at a stage (the page swiped there, or opened on it): once, a ring out of what is set on the
+ * tiles in view, where the stage has it there (proplist.beckonTiles: which props it works on is set there, not in its
+ * panel), then the stage's own button pops where it can act - after the ring (anim.cueArrival).
+ */
+const attend = () => cueArrival(() => list.beckonTiles(), stageButton());
 
 // ---- the stage's tool, started early ----------------------------------------------------------------
 
@@ -259,7 +269,7 @@ async function goto(target, opts = {}) {
     arrive(!!opts.onward);
     if (state.selectedId) list.reveal(state.selectedId);
     await swipe(frozen, page, down);
-    list.beckonSizes();     // (Retopo's sizes are set on the tiles, where an artist new to the stage does not look)
+    attend();
   } catch (e) {
     console.error(e);
   } finally {

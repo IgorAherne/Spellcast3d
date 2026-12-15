@@ -614,15 +614,22 @@ export function createPropList(handlers) {
       ring(tileOf(id), 2);
     },
     /**
-     * "Look here": one ring out of the number boxes of every tile in view - the artist has just come to the stage
-     * that has them, and a size is set there, on the tiles, not in the stage's panel.
+     * "Look here": one ring out of what the stage sets on the tiles in view - Retopo's number boxes, 3D-Refine's and
+     * Omni-Texture's choice - the artist has just come to the stage that has them, and which props it works on is set
+     * there, on the tiles, not in the stage's panel. Whether any rang.
      */
-    beckonSizes() {
+    beckonTiles() {
       const view = scroller.getBoundingClientRect();
+      let rang = false;
       for (const t of tiles.values()) {
-        const box = t.sizes.getBoundingClientRect();
-        if (!t.sizes.hidden && box.bottom > view.top && box.top < view.bottom) ripple(t.sizes, { spread: 48, times: 1 });
+        const set = [t.sizes, t.choice].find((el) => !el.hidden);
+        const box = set?.getBoundingClientRect();
+        if (box && box.bottom > view.top && box.top < view.bottom) {
+          ripple(set, { spread: 48, times: 1 });
+          rang = true;
+        }
       }
+      return rang;
     },
     /** Scrolls the list so the tile shows. */
     reveal(id, smooth = false) {
