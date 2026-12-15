@@ -4116,21 +4116,49 @@ def a_reduction_leaves_the_held_faces_as_they_are_and_closes_its_seam_on_them() 
     assert kept == held - 1, (kept, held)
     assert triangle_places(fewer_vertices, fewer_faces[:kept]) < triangle_places(vertices, faces[:held])
     # the seam broken: pyfqmr's rest comes back with a point of its border moved
-    quadric = refine._quadric
+    quadric = refine._Quadrics.__call__
     calls = []
 
-    def moved(vertices: Any, faces: Any, target: int) -> tuple:
+    def moved(self: Any, vertices: Any, faces: Any, target: int) -> tuple:
         calls.append(len(faces))
-        fewer_vertices, fewer_faces = quadric(vertices, faces, target)
+        fewer_vertices, fewer_faces = quadric(self, vertices, faces, target)
         return fewer_vertices + (1e-3 if len(calls) == 1 else 0.0), fewer_faces
 
-    refine._quadric = moved
+    refine._Quadrics.__call__ = moved
     try:
         fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, target, held)
     finally:
-        refine._quadric = quadric
+        refine._Quadrics.__call__ = quadric
     assert kept == 0 and calls == [len(faces) - held, len(faces)], calls
-    assert triangle_places(fewer_vertices, fewer_faces) == triangle_places(*quadric(vertices, faces, target))
+    assert triangle_places(fewer_vertices, fewer_faces) == triangle_places(*refine._quadric(vertices, faces, target))
+
+
+@test
+def the_reduction_runs_pyfqmr_in_a_process_of_its_own() -> None:
+    """refine.reduced hands pyfqmr's reductions to a process of its own (quadric_worker.py), whose tables go with it
+    - none runs in this process -, and gets the same mesh, bit for bit, as from pyfqmr here; where that process cannot
+    run, the reductions run here and the mesh is the same."""
+    import numpy as np
+    from pixal3d.staged import quadric_worker, refine
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    chunks, refine.CHUNK_FACES = refine.CHUNK_FACES, (len(faces) - held) // 4
+    here, script = refine._quadric, quadric_worker.__file__
+    try:
+        def nowhere(vertices: Any, faces: Any, target: int) -> tuple:
+            assert len(faces) <= target, "pyfqmr ran in the engine's process"
+            return here(vertices, faces, target)
+
+        refine._quadric = nowhere
+        apart = refine.reduced(vertices, faces, target, held)
+        refine._quadric = here
+        quadric_worker.__file__ = script + ".missing"           # the process ends at once: the reductions run here
+        alone = refine.reduced(vertices, faces, target, held)
+    finally:
+        refine.CHUNK_FACES, refine._quadric, quadric_worker.__file__ = chunks, here, script
+    assert apart[2] == alone[2] == held, (apart[2], alone[2])
+    assert np.array_equal(apart[0], alone[0]) and np.array_equal(apart[1], alone[1])
 
 
 @test
@@ -4751,6 +4779,42 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     world.run([request("R")], direct3d=True, paired=False)
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert retreat["by"] == "card" and "ran out of video memory" in retreat["why"] and "needed_mib" not in retreat
+
+
+@test
+def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> None:
+    """A stage whose page-locked RAM looks short gives the heap this process freed back to the system
+    (store.release_freed_ram) and looks again before it gives way: where that makes the room, the 1536 stage runs; a
+    stage that fits never asks for it; one still short after it gives way as before."""
+    from pixal3d.staged import direct3d_memory as memory
+
+    if REAL_LOADER:
+        return
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    short = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
+    kept = memory.release_freed_ram
+    try:
+        for room, freed, stages, released in ((1 << 40, 1 << 30, [1536], 0), (short, 1 << 30, [1536], 1),
+                                              (short, 0, [1024], 1)):
+            world, calls = World(), []
+            world.ram_room = room
+
+            def release(world: Any = world, freed: int = freed) -> int:
+                calls.append(world.ram_room)
+                world.ram_room += freed
+                return freed
+
+            memory.release_freed_ram = release
+            world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+            noted = world.puts["R"]["notes"]["direct3d"]
+            assert world.states() == {"R": "done"} and noted["stages"] == stages, (room, freed, noted)
+            assert len(calls) == released if freed else len(calls) >= released, (room, freed, calls)
+    finally:
+        memory.release_freed_ram = kept
 
 
 @test
