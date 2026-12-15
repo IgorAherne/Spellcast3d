@@ -244,6 +244,8 @@ EXAMPLE_MIRRORED = "3-example-mirrored.png"     # the example as given when the 
 # The example is the prop's own picture, lit as it was drawn, while the view it helps to restore is flat. So its
 # lighting is taken off first, once per picture: kept in the prop's omnitexture/EXAMPLES for the repaints to come.
 EXAMPLES = f"{FOLDER}/examples"
+# The prop's views Images slices out of a sheet, each cut out once into a picture of its own (slice_file).
+SLICES = f"{FOLDER}/slices"
 # A retouch's camera, as the page sends it and the worker takes it ("wide": a bent lens alone has it).
 CAMERA = ("eye", "forward", "up", "tan", "wide")
 # Where the camera of each of the Images stage's views looks, in the 3D model's own space: the model faces +z, and
@@ -706,25 +708,41 @@ def own_views(ctx: StageContext, prop: Mapping[str, Any]) -> list[tuple[str, Pat
 
 
 def pictures_of(prop_dir: Path, prop: Mapping[str, Any]) -> list[tuple[str, Path]]:
-    """The prop's own pictures, each with the side it shows (made_from), with a picture the artist gave Omni-Texture
-    of a side (projects.give_omnitexture_example) in the place of the prop's own of that side, or after them when
-    it has none of it: a model of the artist's own has pictures to go by this way, and a prop's own can be swapped
-    for a better one."""
+    """The pictures Omni-Texture is shown of the prop, each with the side it shows (sided_pictures): a slice as its
+    cut-out copy (slice_file, made by the job: cut_slices)."""
+    return [(side, slice_file(prop_dir, path, rect) if rect else path)
+            for side, path, rect in sided_pictures(prop_dir, prop)]
+
+
+def sided_pictures(prop_dir: Path, prop: Mapping[str, Any]) -> list[tuple[str, Path, list[int] | None]]:
+    """The prop's own pictures, each with the side it shows and the part of it that shows that side (made_from),
+    with a picture the artist gave Omni-Texture of a side (projects.give_omnitexture_example) in the place of the
+    prop's own of that side, or after them when it has none of it: a model of the artist's own has pictures to go by
+    this way, and a prop's own can be swapped for a better one."""
     given = {side: prop_dir / path for side, path in projects.omnitexture_given(prop).items()
              if (prop_dir / path).is_file()}
-    own = [(side, given.pop(side, path)) for side, path in made_from(prop_dir, prop)]
-    return [*own, *given.items()]
+    own = [(side, given.pop(side), None) if side in given else (side, path, rect)
+           for side, path, rect in made_from(prop_dir, prop)]
+    return [*own, *((side, path, None) for side, path in given.items())]
 
 
-def made_from(prop_dir: Path, prop: Mapping[str, Any]) -> list[tuple[str, Path]]:
-    """The prop's own pictures, each with the side it shows: the one picture its 3D model was made from, its
-    front; else the views it was made from (mesh/views/<n>_<side>.png - never those an earlier model left there);
+def made_from(prop_dir: Path, prop: Mapping[str, Any]) -> list[tuple[str, Path, list[int] | None]]:
+    """The prop's own pictures, each with the side it shows and the part of the picture that shows it ([x, y, w, h]
+    in its pixels; None: all of it): the one picture its 3D model was made from, its front; else the views it was
+    made from (mesh/views/<n>_<side>.png - never those an earlier model left there), and where it was made from the
+    front view alone of the views the prop has now (projects.front_only) the prop's other views, as Images has them;
     else the pictures of its views (a model of the artist's own has no mesh/views), else its chosen picture."""
     images = prop.get("images") or {}
     alone = projects.made_from_one_picture(dict(prop))
-    views = [] if alone else sorted((prop_dir / "mesh" / "views").glob("*.png"))
-    if views:
-        return [(path.stem.partition("_")[2], path) for path in views]
+    saw = [] if alone else [(path.stem.partition("_")[2], path, None)
+                            for path in sorted((prop_dir / "mesh" / "views").glob("*.png"))]
+    if projects.front_only(dict(prop)):     # (it saw the front alone)
+        front = [view for view in saw if view[0] == "front"][:1]
+        rest = [(str(v["view"]), prop_dir / v["src"], v.get("rect")) for v in projects.effective_views(images)
+                if not (front and v.get("view") == "front") and isinstance(v.get("src"), str)]
+        return [*front, *(view for view in rest if view[1].is_file())]
+    if saw:
+        return saw
     chosen = alone or images.get("chosen")
     listed = [] if alone else [(str(v.get("view") or ""), v.get("src")) for v in images.get("views") or []
                                if isinstance(v, dict)]
@@ -734,18 +752,34 @@ def made_from(prop_dir: Path, prop: Mapping[str, Any]) -> list[tuple[str, Path]]
     for side, src in listed:
         if isinstance(src, str) and src:
             first.setdefault(src, side)
-    return [(side, path) for src, side in first.items() if (path := prop_dir / src).is_file()]
+    return [(side, path, None) for src, side in first.items() if (path := prop_dir / src).is_file()]
+
+
+def slice_file(prop_dir: Path, picture: Path, rect: list[int]) -> Path:
+    """Where the part `rect` of the prop's picture is kept cut out (SLICES): one file per picture and part."""
+    return prop_dir / SLICES / f"{picture.stem}-{'_'.join(str(int(n)) for n in rect)}.png"
+
+
+async def cut_slices(line: _Line, prop_dir: Path, prop: Mapping[str, Any]) -> None:
+    """The cut-out copies pictures_of names for the prop's slices, made by the worker where there is none yet or the
+    picture was written since."""
+    for _side, path, rect in sided_pictures(prop_dir, prop):
+        out = slice_file(prop_dir, path, rect) if rect else None
+        if out is not None and not (out.is_file() and out.stat().st_mtime_ns >= path.stat().st_mtime_ns):
+            await line.call({"cmd": "cut", "picture": str(path.resolve()), "rect": list(rect), "out": str(out)})
 
 
 def examples_shown(prop_dir: Path, prop: Mapping[str, Any]) -> list[dict[str, Any]]:
     """What the page's four slots show: the pictures the next painting goes by, one a side at most, each
-    {"side", "path": in the prop's folder, "given": the artist gave it (else it is the prop's own)}."""
+    {"side", "path": in the prop's folder, "given": the artist gave it (else it is the prop's own)}, and "rect":
+    the part of it that shows the side, where that is a slice of it."""
     given = projects.omnitexture_given(prop)
     shown: dict[str, dict[str, Any]] = {}
-    for side, path in pictures_of(prop_dir, prop):
+    for side, path, rect in sided_pictures(prop_dir, prop):
         rel = path.relative_to(prop_dir).as_posix()
         if side in projects.OMNITEXTURE_SIDES:
-            shown.setdefault(side, {"side": side, "path": rel, "given": given.get(side) == rel})
+            shown.setdefault(side, {"side": side, "path": rel, "given": given.get(side) == rel,
+                                    **({"rect": list(rect)} if rect else {})})
     return [shown[side] for side in projects.OMNITEXTURE_SIDES if side in shown]
 
 
@@ -1157,6 +1191,7 @@ async def run(ctx: StageContext, prop: Mapping[str, Any], params: Mapping[str, A
         sheets = loaded.get("sheets") or [{"size": SIZE, "views": [k]} for k in range(len(loaded["views"]))]
         total = len(sheets)
         if not asked.from_model:        # (ahead: the first picture's request finds them made)
+            await cut_slices(line, ctx.prop_dir, prop)
             if asked.example is not None:
                 asked.large = line.ask({"cmd": "together", "pictures": [str(asked.example[1])],
                                         "out": str(work / EXAMPLE_LARGE)})
@@ -2428,6 +2463,7 @@ async def retouch(ctx: StageContext, prop: Mapping[str, Any], params: Mapping[st
     try:
         shutil.copyfile(mask, inputs / projects.REPAINT_MASK)
         # (a prop without pictures of its own: no example)
+        await cut_slices(line, ctx.prop_dir, prop)
         example = example_from(ctx, prop, camera["forward"]) or (None, None)
         # The example's lighting comes off on the card - once per picture - while the worker looks. A look that
         # fails is told at once: the pass ends behind it, and what it made is kept for the next try.

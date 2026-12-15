@@ -220,9 +220,9 @@ export async function pastePicture(use) {
 /** A picture dropped that is none: said. */
 export const notAnImage = () => toast(NOT_AN_IMAGE, 'warn');
 
-/** A small picture of the prop's picture `src`, cropped to `rect` when it is a slice of it. */
-function thumb(p, src, rect) {
-  const img = h('img', { src: boxFile(p, src, 'images'), alt: '', draggable: 'false' });
+/** A small picture of the prop's picture `src` (of its folder `stage`), cropped to `rect` when it is a slice of it. */
+export function thumb(p, src, rect, stage = 'images') {
+  const img = h('img', { src: boxFile(p, src, stage), alt: '', draggable: 'false' });
   if (!rect) return h('span', { class: 'ip-thumb' }, img);
   const [, , w, hh] = rect;
   const frame = h('span', { class: 'ip-crop', style: `aspect-ratio: ${w} / ${hh}; ${w >= hh ? 'width' : 'height'}: 100%` }, img);
