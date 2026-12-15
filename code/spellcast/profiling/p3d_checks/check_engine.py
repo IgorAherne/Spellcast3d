@@ -783,6 +783,9 @@ class FakeStore:
     def pinned_room(self) -> int:
         return self.world.ram_room
 
+    def pinned_limit(self) -> tuple[int, bool]:
+        return self.world.ram_room, self.world.ram_own
+
     def lend_pinned(self, nbytes: int) -> Any:
         import torch
 
@@ -883,7 +886,11 @@ class RecordedStore:
         return self.real.stats()
 
     def pinned_room(self) -> int:
-        return min(self.world.ram_room, self.real.pinned_room())
+        return self.pinned_limit()[0]
+
+    def pinned_limit(self) -> tuple[int, bool]:
+        room, own = self.real.pinned_limit()
+        return (room, own) if room < self.world.ram_room else (self.world.ram_room, self.world.ram_own)
 
     def lend_pinned(self, nbytes: int) -> Any:
         self._log("lend_pinned", nbytes)
@@ -986,6 +993,7 @@ class World:
         self.cancel = False
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
         self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
+        self.ram_own = False                        # pinned_limit: the process's own share bound ram_room
         self.surface_ooms: dict[int, int] = {}      # Direct3D-V3 surfaces (extract) of a stage that run out of memory
         self.d3d_on_disk = (512, 1024, 1536)        # the Direct3D-V3 stages whose files are there (register)
         self.headroom: int | None = None            # what the loader's headroom_mib answers (None: cannot say)
@@ -1191,6 +1199,24 @@ def oom() -> BaseException:
 # =====================================================================================================================
 # The tests (--fake)
 # =====================================================================================================================
+
+@test
+def a_batch_gives_the_ram_it_freed_back_at_its_end() -> None:
+    """The heap a batch freed is handed back to the system once, after its last part (store.release_freed_ram), so
+    that it does not count against the next batch's share of the RAM - a cancelled batch too."""
+    from pixal3d.staged import runner
+
+    kept = runner.release_freed_ram
+    try:
+        for cancel_at in (None, ("hr", "A", 2)):
+            world, calls = World(), []
+            world.cancel_at = cancel_at
+            runner.release_freed_ram = lambda: calls.append(len(world.starts())) or 0
+            world.run(requests("AB"), paired=False)
+            assert calls == [len(world.starts())], (cancel_at, calls, world.starts())
+    finally:
+        runner.release_freed_ram = kept
+
 
 @test
 def order_every_part_for_all_props_multi_view_first() -> None:
@@ -4683,7 +4709,8 @@ def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -
 def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     """A 1536 stage alone given way says why, in the prop's notes and in the words the launcher shows
     (direct3d.gave_way_words): video memory short - needed and free as the rule and the cap say -, or the page-locked
-    RAM the store cannot lend; an attempt that ran out of memory as it ran says that."""
+    RAM the store cannot lend, whose advice names who holds it (other programs, or the 3D tool's own share: a
+    restart); an attempt that ran out of memory as it ran says that."""
     from pixal3d.staged import direct3d, direct3d_memory as memory
 
     if REAL_LOADER:
@@ -4711,6 +4738,14 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
     assert "of RAM and" in retreat["why"] and retreat["free_mib"] <= retreat["needed_mib"], retreat
+    assert "close other programs" in retreat["why"] and "restart" not in retreat["why"], retreat
+    world = World()
+    world.ram_room = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
+    world.ram_own = True                # the process's own share held it back: other programs are not to blame
+    world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+    retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
+    assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
+    assert "restart Spellcast3D" in retreat["why"] and "close other programs" not in retreat["why"], retreat
     world = World()
     world.fail_step[("d3d_s1536", "R", 1)] = [oom()]
     world.run([request("R")], direct3d=True, paired=False)

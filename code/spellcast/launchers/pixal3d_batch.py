@@ -510,7 +510,7 @@ class Batch:
         self.part["position"] = position if isinstance(position, int) and position > 0 else len(self._begun)
         self.part["of"] = max(of if isinstance(of, int) else self.part["of"], self.part["position"])
         item.state, item.part, item.step, item.total = WORKING, key, 0, 0
-        item.message = part.label if part else key
+        item.message = part.label if part else self.labels.get(key, key)     # (a stage the plan gave way to)
         if part is not None:
             item.fraction = max(item.fraction, part.start)
         item.clock(True)

@@ -2087,6 +2087,17 @@ def test_a_bar_keeps_inside_its_part_and_an_unknown_one_only_counts() -> None:
     assert record.snapshot()["loading"] is None and record.snapshot()["part"]["key"] == "features"
 
 
+def test_a_stage_the_plan_gave_way_to_shows_its_words_not_its_key() -> None:
+    """A Direct3D-V3 prop planned at 1536 whose engine makes the 1024 stage instead (too little RAM): the page says
+    what the stage does, as for the stages it was planned with."""
+    record = batch.Batch("j1", [batch.Item("p_a", resolution=1536, geometry="direct3d", refine=1)],
+                         server.failure_words)
+    record.on_event(Staged.Event("part_start", "d3d_s1024", detail={"props": ["p_a"]}))
+    record.on_event(Staged.Event("prop_start", "d3d_s1024", "p_a"))
+    told = record.snapshot()
+    assert told["items"]["p_a"]["message"] == batch.D3D_LABELS["d3d_s1024"] == told["part"]["label"], told
+
+
 def test_a_record_lets_go_of_the_loading_words_and_counts_the_waves(capsys: pytest.CaptureFixture[str]) -> None:
     """A checkpoint that cannot be read fails the props of its group without ever starting one: the page must
     stop saying the model is being read. With waves on, the parts are counted over all the waves together."""
