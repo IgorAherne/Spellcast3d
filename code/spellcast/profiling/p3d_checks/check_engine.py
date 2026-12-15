@@ -4204,7 +4204,7 @@ def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_an
 
     vertices, faces, held = held_sphere()
     target = len(faces) // 3
-    real, detail, quadric = unseen.kept, refine.detail_faces, refine._quadric
+    real, detail, quadric = unseen.kept, refine.detail_faces, refine._Quadrics.__call__
     given = np.random.default_rng(9).uniform((0.05, -0.3, 0.1), (0.4, 0.3, 0.35), size=(36, 3)).astype(np.float32)
     refine.detail_faces = lambda resolution: target
 
@@ -4242,15 +4242,15 @@ def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_an
                 again = world.finished[name][0]
                 assert triangle_places(np.float32(resumed_own), faces[:held]) == \
                     triangle_places(again.vertices.numpy(), again.faces[:held].numpy()), (name, back, "resumed")
-            refine._quadric = lambda v, f, t: (quadric(v, f, t)[0] + (1e-3 if len(f) != len(faces) else 0),
-                                                quadric(v, f, t)[1])
+            refine._Quadrics.__call__ = lambda self, v, f, t: (
+                quadric(self, v, f, t)[0] + (1e-3 if len(f) != len(faces) else 0), quadric(self, v, f, t)[1])
             world = World()
             world.run([request(name, payload=payload, refine_keep_unseen=True, **extra)], **build)
-            refine._quadric = quadric
+            refine._Quadrics.__call__ = quadric
             mesh, notes = world.finished[name]
             assert notes["keep_unseen"]["own"] is False, notes
     finally:
-        unseen.kept, refine._quadric, refine.detail_faces = real, quadric, detail
+        unseen.kept, refine._Quadrics.__call__, refine.detail_faces = real, quadric, detail
 
 
 @test
