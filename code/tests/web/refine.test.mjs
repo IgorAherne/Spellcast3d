@@ -390,6 +390,7 @@ test('"3D-Refine more" pops - on arriving, as the tiles\' ring fades, also while
     assert.equal(played.length, 1, 'Skip pops nothing');
   } finally {
     FakeEl.prototype.animate = animate;
+    await flushSettings();             // (the picks go to the hub here, not into a later test)
   }
 });
 
@@ -426,6 +427,7 @@ test('the pointer on "3D-Refine more" while it waits for a pick on the tiles rin
     assert.equal(asked.length, 2, 'only for the pick it waits for');
   } finally {
     off();
+    await flushSettings();             // (the pick goes to the hub here, not into a later test)
   }
 });
 
