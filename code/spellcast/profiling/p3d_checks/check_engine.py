@@ -4818,6 +4818,49 @@ def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> 
 
 
 @test
+def the_share_of_the_ram_counts_what_is_the_process_s_own() -> None:
+    """PropStore.pinned_limit holds the process to its share of the PC's RAM by store.own_ram: memory taken from the
+    heap, or as an anonymous map (what a page-locked loan is), counts in full; the pages of a file the process has
+    mapped and read through - its libraries' code, a model's file - do not, resident as they are."""
+    import mmap
+    import tempfile
+    import zlib
+
+    import numpy as np
+    from pixal3d.staged import store
+
+    size, slack = 96 * store.MIB, 24 * store.MIB
+    before = store.own_ram()
+    heap = np.ones(size, dtype=np.uint8)
+    assert abs(store.own_ram() - before - size) <= slack, (store.own_ram() - before, "heap")
+    before = store.own_ram()
+    loan = mmap.mmap(-1, size)
+    np.frombuffer(loan, dtype=np.uint8)[:] = 1
+    assert abs(store.own_ram() - before - size) <= slack, (store.own_ram() - before, "an anonymous map")
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "model.bin"
+        path.write_bytes(bytes(size))
+        before = store.own_ram()
+        with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            zlib.crc32(mapped)
+            assert abs(store.own_ram() - before) <= slack, (store.own_ram() - before, "a mapped file")
+        kept = store.own_ram
+        try:
+            made = store.PropStore(Path(folder), "cpu", ram_mib=64, slots=0)
+            for available, own, limit in ((12, 3, (5 * store.GIB, True)),       # half of 16 GiB less the process's own
+                                          (4, 3, (4 * store.GIB - store.RAM_FLOOR, False)),     # the PC's RAM binds
+                                          (12, 9, (0, True))):
+                store.read_ram_with(lambda available=available: (16 * store.GIB, available * store.GIB))
+                store.own_ram = lambda own=own: own * store.GIB
+                assert made.pinned_limit() == limit, (available, own, made.pinned_limit())
+            made.close()
+        finally:
+            store.own_ram = kept
+            store.read_ram_with(None)
+    del heap, loan
+
+
+@test
 def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
     """PropRequest.refine_stages: the stages asked for run in rising order, the first on the given shape, each later
     one on the mesh before it voxelized again, the random generator handed on between them per prop. Rising grids
