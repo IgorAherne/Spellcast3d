@@ -4445,7 +4445,7 @@ def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() 
     import types
 
     import torch
-    from pixal3d.staged import direct3d_memory as memory
+    from pixal3d.staged import direct3d_memory as memory, settle
 
     class Store:
         room = 0
@@ -4458,7 +4458,7 @@ def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() 
                 raise torch.OutOfMemoryError("out of memory")
             return nbytes
 
-    kept = memory.release_freed_ram
+    kept = settle.release_freed_ram
     try:
         for room, freed, lent, released in ((100, 50, True, 0), (99, 1, True, 1), (99, 0, False, 1)):
             store, calls = Store(), []
@@ -4470,14 +4470,130 @@ def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() 
                 store.room += freed
                 return freed
 
-            memory.release_freed_ram = release
+            settle.release_freed_ram = release
             try:
                 granted = memory.lend(ctx, 100) == 100
             except torch.OutOfMemoryError:
                 granted = False
             assert (granted, len(calls)) == (lent, released), (room, freed, granted, calls)
     finally:
-        memory.release_freed_ram = kept
+        settle.release_freed_ram = kept
+
+
+@test
+def a_texture_quality_that_looks_short_is_weighed_again_once_the_process_has_made_room() -> None:
+    """parts.resolution_fits takes the second look of every RAM rule (settle.settled) before a texture's quality is
+    lowered: where the RAM its finish needs looks short the heap this process has freed is given back and the rule
+    weighed again; still short, the dual grids made ahead for the batch's props - resting in RAM until each prop's
+    encode, one perhaps still being made - go to rest in the store and it is weighed once more. A rule that fits
+    asks for nothing, one still short says "ram". A grid at rest is read back for its prop's encode, the same grid,
+    and its counts are known without it. A batch of three refined props in which the other props' grids alone make
+    the RAM look short keeps every texture at the quality asked for."""
+    import concurrent.futures
+    import tempfile
+    import types
+
+    import torch
+    from pixal3d.staged import parts, refine, settle
+    from pixal3d.staged.store import MIB, PropStore
+
+    kept = parts.ram_available_mib, parts.card_limits, settle.release_freed_ram
+    voxels = 1_000_000
+    need = int(parts.RAM_FLOOR_MIB + parts.hook_ram_mib(voxels))
+    parts.card_limits = lambda ctx: None
+    try:
+        # the freed heap: (available, what a release gives back, the verdict, releases asked for)
+        for available, freed, verdict, released in ((need, 50, None, 0), (need - 1, 1, None, 1),
+                                                    (need - 1, 0, "ram", 1)):
+            room, calls = [available], []
+
+            def release(room: list = room, freed: int = freed, calls: list = calls) -> int:
+                calls.append(room[0])
+                room[0] += freed
+                return freed
+
+            settle.release_freed_ram = release
+            parts.ram_available_mib = lambda room=room: room[0]
+            ctx = types.SimpleNamespace(store=types.SimpleNamespace(), check=lambda: None)
+            said = parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels)
+            assert (said, len(calls)) == (verdict, released), (available, freed, said, calls)
+
+        # the grids: two made ahead - one of them still being made - hold the RAM the rule needs until they rest
+        settle.release_freed_ram = lambda: 0
+        with tempfile.TemporaryDirectory() as folder:
+            store = PropStore(Path(folder), "cpu", ram_mib=1, slots=0)
+            store.begin({})
+            grids = {}
+            for name in ("R", "R2"):
+                store.open_prop(name)
+                generator = torch.Generator().manual_seed(len(name))
+                grids[name] = (torch.randint(0, 1536, (300_000, 3), generator=generator, dtype=torch.int32),
+                               torch.rand(300_000, 3, generator=generator),
+                               torch.rand(300_000, 3, generator=generator) > 0.5)
+            made, late = concurrent.futures.Future(), concurrent.futures.Future()
+            made.set_result(grids["R"])
+            store.mesh_grids = {"R": (1536, made), "R2": (1536, late)}
+            threading.Timer(0.3, late.set_result, [grids["R2"]]).start()
+
+            def at_hand() -> int:
+                return sum(1 for _, grid in store.mesh_grids.values() if not isinstance(grid, refine._Rested))
+
+            parts.ram_available_mib = lambda: need - (1 if at_hand() else 0)
+            ctx = types.SimpleNamespace(store=store, check=lambda: None)
+            assert parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels) is None
+            assert at_hand() == 0 and late.done(), store.mesh_grids
+            stats = store.stats()
+            assert stats["ram_bytes"] <= MIB and stats["disk_bytes"] > 8 * MIB and not stats["queued"], stats
+            prop = types.SimpleNamespace(id="R")
+            counted = refine._counted(store, prop, {}, 1536, "cpu")
+            assert counted == (300_000, refine._tokens(grids["R"][0], 1536)), counted
+            assert "R" in store.mesh_grids                          # looked at, not taken
+            back = refine._grid(store, prop, {}, 1536)
+            assert all(a.dtype == b.dtype and torch.equal(a, b) for a, b in zip(back, grids["R"]))
+            assert "R" not in store.mesh_grids
+            # a grid at rest for a resolution encode does not settle on is let go of, and the grid made anew
+            real, anew = refine.dual_grid, []
+            refine.dual_grid = lambda vertices, faces, resolution: anew.append(resolution) or grids["R"]
+            try:
+                refine._grid(store, types.SimpleNamespace(id="R2"), {"vertices": None, "faces": None}, 1408)
+            finally:
+                refine.dual_grid = real
+            store.flush()
+            assert anew == [1408] and not store.mesh_grids and not store.stats()["disk_bytes"], (anew, store.stats())
+            # a grid a cancelled batch left being made: the rule waits for its thread, whose RAM goes with it
+            left = threading.Thread(target=time.sleep, args=(0.3,), name=refine.GRID_THREAD, daemon=True)
+            left.start()
+            parts.ram_available_mib = lambda: need - (1 if left.is_alive() else 0)
+            assert parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels) is None and not left.is_alive()
+            store.close()
+
+        # the batch: each prop's finish fits the RAM only once no other prop's grid is at hand
+        names = "R,R2,R3"
+        parts.ram_available_mib = lambda: 60_000
+        plenty, _ = kept_batch(names)
+        assert plenty.states() == dict.fromkeys(names.split(","), "done"), plenty.results
+        most = max(int(plenty.puts[name]["coords_hr"]["voxels"][0]) for name in names.split(","))
+        world = World()
+
+        def available() -> int:
+            pending = getattr(world.store, "mesh_grids", None) or {}
+            others = sum(1 for prop, (_, grid) in pending.items()
+                         if type(grid).__name__ != "_Rested" and prop != world.now[1])
+            return int(parts.RAM_FLOOR_MIB + parts.hook_ram_mib(most)) + (0 if others else 8)
+
+        parts.ram_available_mib = available
+        world, _ = kept_batch(names, world)
+        assert world.states() == dict.fromkeys(names.split(","), "done"), world.results
+        for name in names.split(","):
+            stored = world.puts[name]["coords_hr"]
+            assert int(stored["res"][0]) == 1536 and "memory_cap" not in world.finished[name][1], \
+                (name, stored["res"], world.finished[name][1].get("memory_cap"))
+            assert torch.equal(stored["coords"], plenty.puts[name]["coords_hr"]["coords"]), name
+            assert torch.equal(world.puts[name]["shape_slat"]["feats"], plenty.puts[name]["shape_slat"]["feats"]), name
+        rested = [entry[2] for entry in world.log if entry[:2] == ("store", "put_device") and entry[3] == refine.GRID]
+        assert rested, "no grid went to rest although the rule looked short"
+    finally:
+        parts.ram_available_mib, parts.card_limits, settle.release_freed_ram = kept
 
 
 @test
@@ -5133,7 +5249,7 @@ def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> 
     """A stage whose page-locked RAM looks short gives the heap this process freed back to the system
     (store.release_freed_ram) and looks again before it gives way: where that makes the room, the 1536 stage runs; a
     stage that fits never asks for it; one still short after it gives way as before."""
-    from pixal3d.staged import direct3d_memory as memory
+    from pixal3d.staged import direct3d_memory as memory, settle
 
     if REAL_LOADER:
         return
@@ -5143,7 +5259,7 @@ def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> 
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.run([request("R")], direct3d=True, paired=False)
     short = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
-    kept = memory.release_freed_ram
+    kept = settle.release_freed_ram
     try:
         for room, freed, stages, released in ((1 << 40, 1 << 30, [1536], 0), (short, 1 << 30, [1536], 1),
                                               (short, 0, [1024], 1)):
@@ -5155,13 +5271,13 @@ def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> 
                 world.ram_room += freed
                 return freed
 
-            memory.release_freed_ram = release
+            settle.release_freed_ram = release
             world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
             noted = world.puts["R"]["notes"]["direct3d"]
             assert world.states() == {"R": "done"} and noted["stages"] == stages, (room, freed, noted)
             assert len(calls) == released if freed else len(calls) >= released, (room, freed, calls)
     finally:
-        memory.release_freed_ram = kept
+        settle.release_freed_ram = kept
 
 
 @test
@@ -5175,7 +5291,7 @@ def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
 
     import torch
     from pixal3d.staged import direct3d_memory as memory
-    from pixal3d.staged import store
+    from pixal3d.staged import settle, store
 
     with tempfile.TemporaryDirectory() as folder:
         slots = 2 * 32 * store.MIB
@@ -5201,7 +5317,7 @@ def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
     warm, bare = memory.STAGE_LOAD_RAM_MIB * memory.MIB, memory.BARE_HEAP_LOAD_RAM_MIB * memory.MIB
     slots = 256 * memory.MIB
     assert warm < bare, (warm, bare)
-    kept = memory.release_freed_ram
+    kept = settle.release_freed_ram
     try:
         # (the store's slots due, the room at the plan, the freed heap the second look gets back, the stage made)
         for due, room, freed, stages in ((0, needed + warm, 0, [1536]),                 # a process that has loaded
@@ -5217,12 +5333,12 @@ def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
                 world.ram_room += freed
                 return freed
 
-            memory.release_freed_ram = release
+            settle.release_freed_ram = release
             world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
             noted = world.puts["R"]["notes"]["direct3d"]
             assert world.states() == {"R": "done"} and noted["stages"] == stages, (due, room, freed, noted)
     finally:
-        memory.release_freed_ram = kept
+        settle.release_freed_ram = kept
 
 
 @test
