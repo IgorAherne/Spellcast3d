@@ -2165,7 +2165,7 @@ def test_a_held_masked_change_keeps_the_rest_of_the_picture_to_the_pixel(root: P
         return ImageChops.offset(drawn(*things).resize((1024, 768)), *tiled.moved)
 
     engine = _Redrawing()
-    engine.placement = {"budget_mb": 3_000, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 3_000, "picture_mb": 3_000, "prefix_cache": "auto"}
     assert server.copy_cap(engine.placement, _request(root, width=1024, height=768, **held), 1) is not None
     engine.made, engine.box = made(fruit, shadow), there
     client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
@@ -2261,7 +2261,7 @@ def test_a_held_change_of_a_tileable_picture_is_drawn_with_the_brush_in_its_midd
     assert _near(picture.getpixel((1000, 384)), GOLD) and _near(picture.getpixel((20, 384)), GOLD), "across the edge, and on at the other side"
     assert _same(picture, base, (160, 0, 800, 768)) and _same(picture, base, (0, 0, 1024, 180)), "the rest: the picture's own pixels"
     # Not tileable, also on a card that shows the picture smaller: drawn whole, nothing held or moved.
-    engine.placement = {"budget_mb": 3_000, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 3_000, "picture_mb": 3_000, "prefix_cache": "auto"}
     _answer(client, root, **held)
     assert engine.starts[-1] == {} and _same(engine.shown[-1][0], base, (0, 0, 1024, 768))
 
@@ -3436,7 +3436,7 @@ def test_of_a_large_pictures_whole_redraw_a_patch_is_laid_onto_the_picture(root:
 
     engine, progress = Whole(), server.Progress()
     engine.made = made
-    engine.placement = {"budget_mb": 12 * GiB, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 12 * GiB, "picture_mb": 12 * GiB, "prefix_cache": "auto"}
     client = TestClient(server.build_app(engine, server.GpuWorker(), progress, root, {}))
     record = root / "p1" / "images" / ".incoming" / "given"
     asked = {"changed_image": str(kept), "changed_mask": str(mask), "init_image": str(kept), "mask_image": str(mask),
@@ -3471,7 +3471,7 @@ def test_what_the_model_was_given_is_kept_for_the_artist_to_look_at(root: Path) 
     base, _brush, kept, where = _brushed_picture(root)
     engine = _Redrawing()
     engine.made = _redrawn(base).resize((1024, 768))
-    engine.placement = {"budget_mb": 10 * GiB, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 10 * GiB, "picture_mb": 10 * GiB, "prefix_cache": "auto"}
     client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
 
     def record_of(name: str, **changes: Any) -> dict[str, Any]:
