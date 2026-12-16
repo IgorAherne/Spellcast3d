@@ -4428,6 +4428,50 @@ def a_stage_whose_loan_would_not_fit_beside_the_reduction_waits_for_it() -> None
 
 
 @test
+def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> None:
+    """A stage's loan of page-locked RAM takes the look its plan took (direct3d_memory.settled_room): where the room
+    looks short - the network loaded again since the stage's own check, a reduction's freed heap still the process's -
+    the freed heap is given back and the loan asked for then; a loan that fits asks for nothing, and one still short
+    runs out of memory as the store says."""
+    import types
+
+    import torch
+    from pixal3d.staged import direct3d_memory as memory
+
+    class Store:
+        room = 0
+
+        def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+            return self.room - aside - beside, True
+
+        def lend_pinned(self, nbytes: int) -> int:
+            if nbytes > self.room:
+                raise torch.OutOfMemoryError("out of memory")
+            return nbytes
+
+    kept = memory.release_freed_ram
+    try:
+        for room, freed, lent, released in ((100, 50, True, 0), (99, 1, True, 1), (99, 0, False, 1)):
+            store, calls = Store(), []
+            store.room = room
+            ctx = types.SimpleNamespace(store=store, steps_ram=lambda: (0, 0), finish_steps=lambda stored=True: None)
+
+            def release(store: Any = store, freed: int = freed) -> int:
+                calls.append(store.room)
+                store.room += freed
+                return freed
+
+            memory.release_freed_ram = release
+            try:
+                granted = memory.lend(ctx, 100) == 100
+            except torch.OutOfMemoryError:
+                granted = False
+            assert (granted, len(calls)) == (lent, released), (room, freed, granted, calls)
+    finally:
+        memory.release_freed_ram = kept
+
+
+@test
 def a_failed_cancelled_or_killed_reduction_beside_the_next_prop_stays_its_own() -> None:
     """A reduction under way that fails fails its own prop alone, the next goes on; a cancel while it runs waits for
     it and leaves no helper process; a process killed while it runs resumes the batch to the same meshes."""
