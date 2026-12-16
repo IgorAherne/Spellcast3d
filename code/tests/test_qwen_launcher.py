@@ -271,7 +271,7 @@ class _Refitting(server.QwenEngine):
         return []
 
     def generate(self, req: server.GenerateRequest, seed: int, references: list[Any], init: Any = None,
-                 mask: Any = None) -> list[Any]:
+                 mask: Any = None, around: tuple[bool, bool] = (False, False)) -> list[Any]:
         return [FakePicture(False)]
 
     def albedo(self, picture: Any) -> Any:

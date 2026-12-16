@@ -120,7 +120,7 @@ def test_every_attach_point_is_on_the_current_server() -> None:
         ("_enter", server.Progress._enter), ("on_log", server.Progress.on_log), ("on_step", server.Progress.on_step))}
     assert params["build_app"][:5] == ["engine", "gpu", "progress", "projects_root", "info"]
     assert params["run"] == ["self", "fn", "args"]
-    assert params["generate"] == ["self", "req", "seed", "references", "init", "mask"]
+    assert params["generate"] == ["self", "req", "seed", "references", "init", "mask", "around"]
     assert params["_enter"][:2] == ["self", "phase"]
     assert params["on_log"] == ["self", "level", "text"] and params["on_step"] == ["self", "step", "steps", "seconds"]
     # the picture request is build_app's closure "work", run on the GPU thread; sd.cpp's line after the text encoder
