@@ -569,9 +569,6 @@ class FakeLoader:
     def headroom_mib(self) -> int | None:
         return self.world.headroom
 
-    def staging_due(self) -> int:
-        return self.world.staging_due
-
     def loaded(self) -> list[str]:
         return list(self.modules)
 
@@ -668,9 +665,6 @@ class RecordedLoader:
 
     def capped(self) -> bool:
         return self.cap is not None
-
-    def staging_due(self) -> int:
-        return self.real.staging_due()
 
     def loaded(self) -> list[str]:
         return self.real.loaded()
@@ -1014,8 +1008,7 @@ class World:
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
         self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
         self.ram_own = False                        # pinned_limit: the process's own share bound ram_room
-        self.staging_due = 0                        # the loader's page-locked buffers still to be made (bytes)
-        self.slots_due = 0                          # ... and the store's slots
+        self.slots_due = 0                          # the store's slots still to be made (bytes)
         self.load_ram: dict[str, int] = {}          # network -> bytes of ram_room its load takes (its drop gives back)
         self.surface_ooms: dict[int, int] = {}      # Direct3D-V3 surfaces (extract) of a stage that run out of memory
         self.d3d_on_disk = (512, 1024, 1536)        # the Direct3D-V3 stages whose files are there (register)
@@ -5035,15 +5028,15 @@ def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> 
 @test
 def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
     """A stage planned before its network is loaded leaves aside what the load will take and keep
-    (direct3d_memory.load_ram): the page-locked buffers the loader and the store have still to make, asked of each -
-    a first load's, nothing once they are there - and what a load leaves in the heap. The store's slots are due until
-    its first want(), and not where a closed store left its own to borrow; the loader's read buffer until a load."""
+    (direct3d_memory.load_ram): the store's slots still to make - due until its first want(), and not where a closed
+    store left its own to borrow - and what the load takes from the heap: the smaller figure in a process whose heap
+    holds freed memory, the larger in one that has not loaded yet (its slots are due) and at the second look, once the
+    freed heap has gone back to the system."""
     import tempfile
 
     import torch
     from pixal3d.staged import direct3d_memory as memory
     from pixal3d.staged import store
-    from pixal3d.staged.loader import BUFFER_BYTES, NetworkLoader, _staging
 
     with tempfile.TemporaryDirectory() as folder:
         slots = 2 * 32 * store.MIB
@@ -5058,9 +5051,6 @@ def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
         again = store.PropStore(Path(folder), "cpu", ram_mib=64, slots=2, slot_mib=32)
         assert again.slots_due() == 0, again.slots_due()         # the closed store's slots wait to be borrowed
         again.close()
-    loader = NetworkLoader("cpu")
-    assert loader.staging_due() == (0 if _staging else BUFFER_BYTES), (loader.staging_due(), list(_staging))
-    loader.close()
     if REAL_LOADER:
         return
     counted: dict[int, int] = {}
@@ -5068,15 +5058,32 @@ def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
     world.ram_room = 0
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.run([request("R")], direct3d=True, paired=False)
-    needed = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB
-    for staging, slots, room, stages in ((0, 0, needed, [1536]),                             # a warm process
-                                         (96 * memory.MIB, 256 * memory.MIB, needed + 352 * memory.MIB - 1, [1024]),
-                                         (96 * memory.MIB, 256 * memory.MIB, needed + 352 * memory.MIB, [1536])):
-        world = World()
-        world.ram_room, world.staging_due, world.slots_due = room, staging, slots
-        world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
-        noted = world.puts["R"]["notes"]["direct3d"]
-        assert world.states() == {"R": "done"} and noted["stages"] == stages, (staging, slots, room, noted)
+    needed = memory.host_bytes({}, counted[1536])
+    warm, bare = memory.STAGE_LOAD_RAM_MIB * memory.MIB, memory.BARE_HEAP_LOAD_RAM_MIB * memory.MIB
+    slots = 256 * memory.MIB
+    assert warm < bare, (warm, bare)
+    kept = memory.release_freed_ram
+    try:
+        # (the store's slots due, the room at the plan, the freed heap the second look gets back, the stage made)
+        for due, room, freed, stages in ((0, needed + warm, 0, [1536]),                 # a process that has loaded
+                                         (0, needed + warm - 1, 0, [1024]),
+                                         (slots, needed + slots + bare, 0, [1536]),     # a process's first load
+                                         (slots, needed + slots + bare - 1, 0, [1024]),
+                                         (0, needed + warm - 1, bare - warm + 1, [1536]),       # the second look
+                                         (0, needed + warm - 1, bare - warm, [1024])):
+            world = World()
+            world.ram_room, world.slots_due = room, due
+
+            def release(world: Any = world, freed: int = freed) -> int:
+                world.ram_room += freed
+                return freed
+
+            memory.release_freed_ram = release
+            world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+            noted = world.puts["R"]["notes"]["direct3d"]
+            assert world.states() == {"R": "done"} and noted["stages"] == stages, (due, room, freed, noted)
+    finally:
+        memory.release_freed_ram = kept
 
 
 @test
