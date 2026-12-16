@@ -4273,13 +4273,14 @@ OVERLAP_WAIT_S = 3.0        # how long a watched reduction waits for another pro
 
 
 def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict | None = None, let_go: bool = False,
-               takes: int = 0, **build: Any) -> tuple[Any, list[dict]]:
+               takes: int = 0, until_stopped: bool = False, **build: Any) -> tuple[Any, list[dict]]:
     """Direct3D-V3 props (R, R2, ...) whose keep step holds faces, refined in one batch, with refine.reduced watched:
     each call waits up to OVERLAP_WAIT_S for a sampling step of another prop and notes whether one came while it ran
     ("stepped": it ran beside that sampling) and how many reductions ran at once; `raising`: the first one fails;
     `ask`: more of the requests' fields; `let_go`: each keep step's first try runs out of video memory, so that the
     next lets go of the stage's network (the next prop loads it again); `takes`: bytes of the world's ram_room each
-    reduction holds while it runs. -> (the world, the calls in the order they ended)."""
+    reduction holds while it runs; `until_stopped`: each reduction then goes on until its stop is asked ("stopped"),
+    OVERLAP_WAIT_S at most. -> (the world, the calls in the order they ended)."""
     import threading
 
     import numpy as np
@@ -4300,12 +4301,12 @@ def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict |
         return bool(rested) and any(kind == "step" and part.startswith("d3d_s") and prop != name
                                     for kind, part, prop, *_ in events[rested[-1] + 1:])
 
-    def watched(v: Any, f: Any, target: int, kept: int = 0) -> tuple:
+    def watched(v: Any, f: Any, target: int, kept: int = 0, stop: Any = None) -> tuple:
         with lock:
             running[0] += 1
             name = order[len(started) % len(order)]
             started.append(name)
-            call = {"prop": name, "at_once": running[0], "stepped": False, "ended": False}
+            call = {"prop": name, "at_once": running[0], "stepped": False, "ended": False, "stopped": False}
             world.ram_room -= takes
         try:
             deadline = time.monotonic() + OVERLAP_WAIT_S
@@ -4314,6 +4315,14 @@ def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict |
                 time.sleep(0.01)
             if raising and name == order[0]:
                 raise RuntimeError("the reduction failed (injected)")
+            deadline = time.monotonic() + OVERLAP_WAIT_S
+            while until_stopped and stop is not None and time.monotonic() < deadline:
+                try:
+                    stop.check()
+                except BaseException:
+                    call["stopped"] = True
+                    raise
+                time.sleep(0.01)
             answer = real_reduced(v, f, target, kept)
             call["ended"] = True
             return answer
@@ -4473,8 +4482,8 @@ def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() 
 
 @test
 def a_failed_cancelled_or_killed_reduction_beside_the_next_prop_stays_its_own() -> None:
-    """A reduction under way that fails fails its own prop alone, the next goes on; a cancel while it runs waits for
-    it and leaves no helper process; a process killed while it runs resumes the batch to the same meshes."""
+    """A reduction under way that fails fails its own prop alone, the next goes on; a cancel while it runs leaves no
+    helper process; a process killed while it runs resumes the batch to the same meshes."""
     import psutil
 
     world, calls = kept_batch("R,R2", raising=True)
@@ -4484,7 +4493,7 @@ def a_failed_cancelled_or_killed_reduction_beside_the_next_prop_stays_its_own() 
     world.cancel_at = ("d3d_s1536", "R2", 2)
     world, calls = kept_batch("R,R2", world)
     assert world.states() == {"R": "cancelled", "R2": "cancelled"}, world.results
-    assert calls and calls[0]["ended"] and calls[0]["stepped"], calls
+    assert calls and calls[0]["stepped"], calls
     assert not [child for child in psutil.Process().children(recursive=True)
                 if "quadric_worker" in " ".join(child.cmdline())], "a helper process is left"
 
@@ -4503,6 +4512,92 @@ def a_failed_cancelled_or_killed_reduction_beside_the_next_prop_stays_its_own() 
     assert world.states() == {"R": "done", "R2": "done"}, world.results
     for name in ("R", "R2"):
         assert bool((world.finished[name][0].faces == whole.finished[name][0].faces).all()), name
+
+
+@test
+def a_cancel_ends_the_reduction_under_way_and_stores_nothing_of_it() -> None:
+    """A cancel asked while a prop's reduction runs beside the next prop's sampling ends the reduction where it
+    stands - its helper process at once - rather than wait for its end: the batch is cancelled with nothing of that
+    prop stored (no mesh, no dual grid started). The reduction itself, stopped while its helper works, raises
+    Cancelled, runs nothing in this process and leaves no helper; and the wait for a reduction under way (a stage
+    that does not fit beside it, the keep step of the next prop, the part's end) is a cancel point."""
+    import threading
+    import types as pytypes
+
+    import psutil
+    from pixal3d.staged import quadric_worker, refine
+    from pixal3d.staged.runner import _Tail
+    from pixal3d.staged.types import Cancelled, FinishSteps
+
+    def helpers() -> list:
+        return [child for child in psutil.Process().children(recursive=True)
+                if "quadric_worker" in " ".join(child.cmdline())]
+
+    # the batch: R's reduction is under way when the cancel comes at R2's second sampling step
+    world = World()
+    world.cancel_at = ("d3d_s1536", "R2", 2)
+    world, calls = kept_batch("R,R2", world, until_stopped=True)
+    assert world.states() == {"R": "cancelled", "R2": "cancelled"}, world.results
+    assert [(call["prop"], call["stepped"], call["stopped"], call["ended"]) for call in calls] == \
+        [("R", True, True, False)], calls
+    assert refine.MESH not in world.puts.get("R", {}), sorted(world.puts.get("R", {}))
+    assert not getattr(world.store, "mesh_grids", None), "a dual grid was started for a cancelled prop"
+    assert not helpers(), "a helper process is left"
+
+    # the reduction: stopped while its helper is given a piece
+    vertices, faces, held = held_sphere()
+    stop, sent = refine._Stop(), []
+    here, send = refine._quadric, quadric_worker.send
+
+    def nowhere(vertices: Any, faces: Any, target: int) -> tuple:
+        assert len(faces) <= target, "a stopped reduction went on in the engine's process"
+        return here(vertices, faces, target)
+
+    def stopping(stream: Any, array: Any) -> None:
+        sent.append(len(array))
+        if len(sent) == 2:
+            stop()
+        send(stream, array)
+
+    refine._quadric, quadric_worker.send = nowhere, stopping
+    try:
+        try:
+            refine.reduced(vertices, faces, len(faces) // 3, held, stop)
+            raise AssertionError("a stopped reduction ran to its end")
+        except Cancelled:
+            pass
+        assert len(sent) <= 3, sent                 # (the piece under way, no other)
+        assert not helpers(), "a stopped reduction left its helper process"
+        try:
+            refine.reduced(vertices, faces, len(faces) // 3, held, stop)     # stopped before it began
+            raise AssertionError("a reduction began after its stop")
+        except Cancelled:
+            pass
+        assert not helpers(), "a reduction that never began left a helper process"
+    finally:
+        refine._quadric, quadric_worker.send = here, send
+
+    # the wait: a cancel asked while the GPU thread waits for the steps a part handed back
+    for stored in (True, False):
+        runner = _bare_runner([])
+        gate, asked, results = threading.Event(), [], []
+        steps = FinishSteps(steps=[("cpu", lambda state: gate.wait(OVERLAP_WAIT_S))], state={},
+                            result=lambda state: results.append(1) or {},
+                            cancel=lambda: (asked.append(1), gate.set()))
+        prop = pytypes.SimpleNamespace(id="R", part="d3d_s1536", state="resting")
+        runner._tails.append(_Tail(prop, steps, part="d3d_s1536"))
+        runner._pump_tails(until=lambda: True)
+        runner.ctx.cancelled = lambda: True
+        began = time.monotonic()
+        try:
+            runner._finish_part_steps(stored)
+            raise AssertionError(f"the wait (stored={stored}) went on to the step's end through a cancel")
+        except Cancelled:
+            pass
+        runner._drop_part_steps()
+        assert asked == [1] and not runner._tails and not results, (stored, asked, runner._tails, results)
+        assert time.monotonic() - began < OVERLAP_WAIT_S / 2, time.monotonic() - began
+        runner._worker.shutdown(wait=True)
 
 
 @test
