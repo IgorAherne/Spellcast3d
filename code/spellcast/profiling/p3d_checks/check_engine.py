@@ -4921,6 +4921,86 @@ def the_share_of_the_ram_counts_what_is_the_process_s_own() -> None:
     del heap, loan
 
 
+FREED_TENSORS_CHILD = r"""
+import sys
+import threading
+import time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import pixal3d_server
+pixal3d_server.configure_env(Path(sys.argv[2]), True, "flash_attn")
+import psutil
+import torch
+MIB = 1 << 20
+own = lambda: psutil.Process().memory_full_info().uss
+before = own()
+for size in (96, 200, 96):
+    block = torch.empty(size * MIB, dtype=torch.uint8).fill_(1)
+    del block
+print("left", (own() - before) // MIB)
+before = own()
+made = []
+worker = threading.Thread(target=lambda: made.extend(torch.empty(96 * MIB, dtype=torch.uint8).fill_(1) for _ in "ab"))
+worker.start()
+worker.join()
+time.sleep(0.5)                 # the thread has ended for the system as well
+made.clear()
+print("left", (own() - before) // MIB)
+"""
+
+
+@test
+def the_ram_of_a_freed_tensor_is_the_system_s_again_as_the_launcher_sets_the_process_up() -> None:
+    """The 3D program's settings for PyTorch's allocator of CPU memory (pixal3d_server.configure_env), in a process
+    of its own as the 3D program is one: the RAM of CPU tensors of 64 MiB and more - the store's resting copies, a
+    network's weights on their way to the card, a surface's grids - is the system's again once they are freed, the
+    first ones of the process's life as well, and those a thread made that has ended since (the dual grid's).
+    Without the settings Windows keeps each of them, whole, for as long as the process lives, where it counts against
+    the page-locked RAM of every later stage."""
+    import subprocess
+
+    plain = {name: value for name, value in os.environ.items() if not name.startswith("MIMALLOC_")}
+    done = subprocess.run([sys.executable, "-B", "-c", FREED_TENSORS_CHILD, str(common.LIVE_LAUNCHERS), os.getcwd()],
+                          capture_output=True, text=True, timeout=300, env={**plain, "CUDA_VISIBLE_DEVICES": "-1"})
+    left = [int(line.split()[1]) for line in done.stdout.splitlines() if line.startswith("left ")]
+    assert done.returncode == 0 and len(left) == 2, done.stdout[-2000:] + done.stderr[-2000:]
+    assert left[0] <= 32, f"{left[0]} MiB of 392 MiB made and freed by one thread stayed in the process"
+    assert left[1] <= 32, f"{left[1]} MiB of 192 MiB made by a thread that ended, freed by another, stayed"
+
+
+@test
+def the_grid_made_ahead_is_made_by_a_thread_that_ends_with_it() -> None:
+    """refine._grid_ahead: each prop's dual grid is made on a thread of its own that has ended once the grid is
+    there, and `_grid` hands that grid to encode. A thread that waited for the next grid would keep this one's RAM
+    on Windows after encode, on the engine's thread, has let go of it."""
+    import torch
+    from pixal3d.staged import refine
+
+    mesh = {"vertices": torch.rand(300, 3) - 0.5, "faces": torch.arange(300, dtype=torch.int32).view(-1, 3)}
+    store = types.SimpleNamespace(get_large=lambda prop, name: mesh)
+    makers: list[threading.Thread] = []
+    real = refine.dual_grid
+
+    def dual_grid(vertices: Any, faces: Any, resolution: int) -> tuple:
+        makers.append(threading.current_thread())
+        return real(vertices, faces, resolution)
+
+    refine.dual_grid = dual_grid
+    try:
+        props = [types.SimpleNamespace(id=name) for name in ("R", "R2")]
+        for prop in props:
+            refine._grid_ahead(store, prop, 64)
+        grids = [refine._grid(store, prop, mesh, 64) for prop in props]
+    finally:
+        refine.dual_grid = real
+    for maker in makers:
+        maker.join(10.0)
+    assert len(makers) == 2 and makers[0] is not makers[1] and threading.current_thread() not in makers, makers
+    assert not any(maker.is_alive() for maker in makers), "a grid's thread lives on"
+    expected = real(mesh["vertices"], mesh["faces"], 64)
+    assert not store.mesh_grids and all(torch.equal(a, b) for grid in grids for a, b in zip(grid, expected))
+
+
 @test
 def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
     """PropRequest.refine_stages: the stages asked for run in rising order, the first on the given shape, each later

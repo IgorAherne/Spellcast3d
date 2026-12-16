@@ -329,11 +329,16 @@ def configure_env(repo: Path, low_vram: bool, attn_backend: str, sage: str = "au
     # app.py sets this only after its `import cv2`, and OpenCV 4.12 reads it when cv2 loads:
     # init_models() would then fail on the .exr environment maps ("OpenEXR codec is disabled").
     os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-    # torch's CPU allocator (mimalloc 2.2) hands freed memory back to Windows only after a delay, and
-    # only when it is next called: the fp32 copies made while each model loads then stay committed.
-    # Measured on one 1.3B model: 8.5 GB private without this, 5.1 GB with it (the model is 2.8 GB).
-    # Must be set before torch is imported.
+    # torch's allocator of CPU memory on Windows (mimalloc 2.2), told before torch is imported to give a tensor's
+    # memory back to Windows when the tensor is freed. Without the first setting what is freed stays committed
+    # (one 1.3B model: 8.5 GB private, 5.1 GB with it). Without the second a tensor of 64 MiB or more finds no
+    # place in the allocator's reserve of 1 GiB, is taken from Windows directly and is never given back: the
+    # reserve has to be a whole number of 2 GiB, and larger than any tensor. It is address space, not memory.
+    # Without the third a tensor made by a thread that has ended since is kept when another thread frees it.
+    # (One freed by another thread while its own lives waits for that thread: a worker ends with its work.)
     os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
+    os.environ.setdefault("MIMALLOC_ARENA_RESERVE", "16GiB")
+    os.environ.setdefault("MIMALLOC_ABANDONED_RECLAIM_ON_FREE", "1")
     # gradio copies every file the full UI sends or returns (uploads, 48 renders, GLBs) into its cache,
     # %TEMP%\gradio by default, and never deletes it: keep it in the repo's tmp (cleared at start).
     os.environ.setdefault("GRADIO_TEMP_DIR", str(repo / "tmp" / "gradio"))
