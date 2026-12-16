@@ -524,6 +524,7 @@ class FakeLoader:
             self.on_event({"kind": "net_load", "name": name, "bytes_read": 0, "bytes": 1})
         module = self.builders[name][0](self.device) if name in self.builders else make_net(name)
         self.modules[name] = module
+        self.world.ram_room -= self.world.load_ram.get(name, 0)
         flows = [loaded for loaded in self.modules if "_flow." in loaded]
         assert len(flows) <= 1, f"two flow networks on the card: {flows}"
         if self.on_event is not None:
@@ -540,6 +541,7 @@ class FakeLoader:
             module = self.modules.pop(name)
             gc.collect()
             assert sys.getrefcount(module) <= 2, f"{name} is dropped while something else still refers to it"
+            self.world.ram_room += self.world.load_ram.get(name, 0)
             self._log("drop", name)
             if self.on_event is not None:
                 self.on_event({"kind": "net_drop", "name": name})
@@ -625,6 +627,7 @@ class RecordedLoader:
         if pending and not (cancelled is not None and cancelled()):
             raise pending.pop(0)
         module = self.real.load(name, cancelled)
+        self.world.ram_room -= self.world.load_ram.get(name, 0)
         flows = [loaded for loaded in self.real.loaded() if "_flow." in loaded]
         assert len(flows) <= 1, f"two flow networks on the card: {flows}"
         return module
@@ -638,6 +641,7 @@ class RecordedLoader:
             assert self.real.get(name) is not None, f"{name} is dropped but not loaded"
             self._log("drop", name)
         self.real.drop(*names)
+        self.world.ram_room += sum(self.world.load_ram.get(name, 0) for name in names)
 
     def drop_all(self) -> None:
         self._log("drop_all")
@@ -783,13 +787,16 @@ class FakeStore:
     def pinned_room(self) -> int:
         return self.world.ram_room
 
-    def pinned_limit(self, aside: int = 0) -> tuple[int, bool]:
-        return self.world.ram_room - aside, self.world.ram_own
+    def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+        return self.world.ram_room - aside - beside, self.world.ram_own
 
     def lend_pinned(self, nbytes: int) -> Any:
         import torch
 
-        assert 0 < nbytes <= self.world.ram_room, nbytes
+        assert 0 < nbytes, nbytes
+        if nbytes > self.world.ram_room:            # as PropStore.lend_pinned: the part's ladder takes it
+            raise torch.OutOfMemoryError(f"out of memory: {nbytes} bytes of page-locked RAM asked for, "
+                                         f"{self.world.ram_room} to spare")
         self._log("lend_pinned", nbytes)
         return torch.empty(min(nbytes, 64), dtype=torch.uint8).as_strided((nbytes,), (0,))
 
@@ -888,9 +895,10 @@ class RecordedStore:
     def pinned_room(self) -> int:
         return self.pinned_limit()[0]
 
-    def pinned_limit(self, aside: int = 0) -> tuple[int, bool]:
-        room, own = self.real.pinned_limit(aside)
-        return (room, own) if room < self.world.ram_room - aside else (self.world.ram_room - aside, self.world.ram_own)
+    def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+        room, own = self.real.pinned_limit(aside, beside)
+        world_room = self.world.ram_room - aside - beside
+        return (room, own) if room < world_room else (world_room, self.world.ram_own)
 
     def lend_pinned(self, nbytes: int) -> Any:
         self._log("lend_pinned", nbytes)
@@ -994,6 +1002,7 @@ class World:
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
         self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
         self.ram_own = False                        # pinned_limit: the process's own share bound ram_room
+        self.load_ram: dict[str, int] = {}          # network -> bytes of ram_room its load takes (its drop gives back)
         self.surface_ooms: dict[int, int] = {}      # Direct3D-V3 surfaces (extract) of a stage that run out of memory
         self.d3d_on_disk = (512, 1024, 1536)        # the Direct3D-V3 stages whose files are there (register)
         self.headroom: int | None = None            # what the loader's headroom_mib answers (None: cannot say)
@@ -4256,20 +4265,23 @@ def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_an
 OVERLAP_WAIT_S = 3.0        # how long a watched reduction waits for another prop's sampling to step
 
 
-def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict | None = None,
-               **build: Any) -> tuple[Any, list[dict]]:
+def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict | None = None, let_go: bool = False,
+               takes: int = 0, **build: Any) -> tuple[Any, list[dict]]:
     """Direct3D-V3 props (R, R2, ...) whose keep step holds faces, refined in one batch, with refine.reduced watched:
     each call waits up to OVERLAP_WAIT_S for a sampling step of another prop and notes whether one came while it ran
     ("stepped": it ran beside that sampling) and how many reductions ran at once; `raising`: the first one fails;
-    `ask`: more of the requests' fields. -> (the world, the calls in the order they ended)."""
+    `ask`: more of the requests' fields; `let_go`: each keep step's first try runs out of video memory, so that the
+    next lets go of the stage's network (the next prop loads it again); `takes`: bytes of the world's ram_room each
+    reduction holds while it runs. -> (the world, the calls in the order they ended)."""
     import threading
 
     import numpy as np
+    import torch
     from pixal3d.staged import refine, unseen
 
     vertices, faces, held = held_sphere()
     real_kept, real_reduced, detail = unseen.kept, refine.reduced, refine.detail_faces
-    lock, running, started, calls = threading.Lock(), [0], [], []
+    lock, running, started, calls, keeps = threading.Lock(), [0], [], [], [0]
     world = world or World()
     order = names.split(",")
 
@@ -4287,6 +4299,7 @@ def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict |
             name = order[len(started) % len(order)]
             started.append(name)
             call = {"prop": name, "at_once": running[0], "stepped": False, "ended": False}
+            world.ram_room -= takes
         try:
             deadline = time.monotonic() + OVERLAP_WAIT_S
             while time.monotonic() < deadline and not call["stepped"]:
@@ -4301,9 +4314,16 @@ def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict |
             with lock:
                 running[0] -= 1
                 calls.append(call)
+                world.ram_room += takes
+
+    def kept(*args: Any, **kwargs: Any) -> tuple:
+        keeps[0] += 1
+        if let_go and keeps[0] % 2:
+            raise torch.OutOfMemoryError("out of memory (injected)")
+        return vertices, faces, held
 
     try:
-        unseen.kept = lambda *args, **kwargs: (vertices, faces, held)
+        unseen.kept = kept
         refine.reduced, refine.detail_faces = watched, (lambda resolution: len(faces) // 3)
         given = (vertices.astype(np.float32)[:36], np.arange(36).reshape(-1, 3))
         payload = {**REQUESTS["R"]["payload"], "mesh": given}
@@ -4340,9 +4360,10 @@ def a_reduction_runs_beside_the_next_props_sampling_and_makes_the_same_mesh() ->
 
 @test
 def a_reduction_runs_first_where_beside_it_the_next_stage_would_give_way() -> None:
-    """The next prop's stage leaves what the reduction under way may still take in RAM aside
-    (FinishSteps.ram_bytes, store.pinned_limit's `aside`); where its page-locked RAM is then short, the reduction
-    ends first, as in the sequential order, and the stage runs at its level: the overlap never costs a level."""
+    """The next prop's stage counts what the reduction under way may still take in RAM as taken
+    (refine.reduction_ram: FinishSteps.ram_bytes / helper_ram_bytes, store.pinned_limit's `aside` / `beside`); where
+    its page-locked RAM is then short, the reduction ends first - its mesh stored, as in the sequential order - and the
+    stage runs at its level: the overlap never costs a level."""
     from pixal3d.staged import direct3d_memory as memory, refine
 
     counted: dict[int, int] = {}
@@ -4351,7 +4372,7 @@ def a_reduction_runs_first_where_beside_it_the_next_stage_would_give_way() -> No
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
     world.run([request("R")], direct3d=True, paired=False)
     real = refine.reduction_ram
-    refine.reduction_ram = lambda faces: 2 << 30         # more than the network's load the plan counted beside
+    refine.reduction_ram = lambda faces: (2 << 30, 0)    # more than the network's load the plan counted beside
     try:
         world = World()
         world.ram_room = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB
@@ -4363,6 +4384,40 @@ def a_reduction_runs_first_where_beside_it_the_next_stage_would_give_way() -> No
     for name in ("R", "R2"):
         noted = world.puts[name]["notes"]["direct3d"]
         assert noted["stages"] == [1536] and "retreat" not in noted, (name, noted)
+    put = next(i for i, entry in enumerate(world.log) if "put_device" in entry and "R" in entry and refine.MESH in entry)
+    lent = [i for i, entry in enumerate(world.log) if entry[:2] == ("store", "lend_pinned")]
+    assert len(lent) == 2 and lent[0] < put < lent[1], (put, lent)
+
+
+@test
+def a_stage_whose_loan_would_not_fit_beside_the_reduction_waits_for_it() -> None:
+    """A stage judged before its network is loaded again (the keep step of the prop before let it go) asks for its
+    page-locked RAM once the network is in: where that loan would not fit beside what the reduction under way may
+    still take, the stage waits for the reduction there too and keeps its level - the loan never runs out of memory
+    for the overlap (the part's ladder would give the stage way)."""
+    from pixal3d.staged import direct3d_memory as memory, refine
+
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    host, load = memory.host_bytes({}, counted[1536]), 4 << 30
+    world = World()
+    world.load_ram = {"d3d_t1536": load}            # more than the reduction is foreseen to take
+    world.ram_room = host + load                    # in the sequential order the loan fits once the network is in
+    world, calls = kept_batch("R,R2", world, let_go=True, takes=64 * memory.MIB)
+    assert world.states() == {"R": "done", "R2": "done"}, world.results
+    for name in ("R", "R2"):
+        noted = world.puts[name]["notes"]["direct3d"]
+        assert noted["stages"] == [1536] and "retreat" not in noted, (name, noted)
+    loads = [entry[1] for entry in world.entries("load") if entry[1].startswith("d3d_t")]
+    assert loads == ["d3d_t1536"] * 2, loads       # (the keep step of R let the network go)
+    assert not any(call["stepped"] for call in calls), calls
+    put = next(i for i, entry in enumerate(world.log) if "put_device" in entry and "R" in entry and refine.MESH in entry)
+    loaded = [i for i, entry in enumerate(world.log) if entry[:2] == ("load", "d3d_t1536")]
+    lent = [i for i, entry in enumerate(world.log) if entry[:2] == ("store", "lend_pinned")]
+    assert len(lent) == 2 and loaded[1] < put < lent[1], (loaded, put, lent)
 
 
 @test
