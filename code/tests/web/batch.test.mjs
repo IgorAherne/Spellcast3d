@@ -1256,11 +1256,15 @@ test('arriving at a stage with number boxes or a choice on the tiles: a ring out
     played.push([this.className, timing?.iterations, timing?.duration, frames.at(-1).boxShadow]);
     return animate.call(this);
   };
+  const realNow = Date.now;
+  let clock = realNow();              // (the test's own clock from before the ring: what is left of it is exact)
+  Date.now = () => clock;
   let rang;
   try {
     rang = list.beckonTiles();
   } finally {
     FakeEl.prototype.animate = animate;
+    Date.now = realNow;
   }
   const made = rings().slice(before);
   assert.equal(made.length, 1);
@@ -1268,8 +1272,6 @@ test('arriving at a stage with number boxes or a choice on the tiles: a ring out
   assert.deepEqual(played, [['ripple', 1, 900, '0 0 0 48px rgba(139, 125, 255, 0)']],
     'one ring, once, reaching 48 px out; the boxes themselves do not move');
   assert.equal(rang, 900, 'how long it lasts: the stage\'s button pops as it fades');
-  const realNow = Date.now;
-  let clock = realNow();
   Date.now = () => clock;
   try {
     // Asked again while it goes on (the pointer onto the stage's button just then): no second ring over it.
