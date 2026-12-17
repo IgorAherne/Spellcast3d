@@ -130,9 +130,9 @@ export const store = {
   // replaced while the page was not looking (a job that finished meanwhile) is never shown from a cache.
   openStamp: Date.now(),
   jobErrors: {},  // "stage:propId" -> last error message for that prop
-  // stage -> true once its own button (the one for every prop) was pressed since the project was opened in this
-  // page (stages/common.js stagePressed). The page's alone: no file keeps it, and every opening starts without any.
-  pressed: {},
+  // stage -> true once its own button (the one for every prop) did its work to the end since the project was opened
+  // in this page (actions.js startForAll). The page's alone: no file keeps it, and every opening starts without any.
+  completed: {},
 };
 
 const subs = {};

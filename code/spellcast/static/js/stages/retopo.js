@@ -18,13 +18,13 @@ import { api, localUrl, propApi } from '../api.js';
 import { h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { ACTIVE_JOB, boxesOf, bump, getProp, jobFor, projectId, store, toolName, toolStatus } from '../store.js';
-import { pollStatusSoon, queueSettings, replaceProp, savePlacement, startJob, updateUi } from '../actions.js';
+import { pollStatusSoon, queueSettings, replaceProp, savePlacement, startForAll, startJob, updateUi } from '../actions.js';
 import { field, segmented, seedInput, sliderField, spinner } from '../controls.js';
 import { attempt, confirmDialog, toast } from '../ui.js';
 import { licenseChip, licenseLine } from '../licenses.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn,
-  focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, pressStage, stageButton, stageJob, thumbUrl,
+  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, completeStage, donateCorner, emptyState, errorLine, fadeIn,
+  focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, stageButton, stageJob, thumbUrl,
   toolGate,
 } from './common.js';
 import { modelPane, rememberWireframe, wireframeOn } from './preview.js';
@@ -234,8 +234,8 @@ function methodBar(id, ...extra) {
 
 /**
  * The button that starts the jobs for every prop that lacks a clean mesh of one of its sizes (rules.retopoPlan, one
- * job per method); "… again" once none does (asked first: every clean mesh is made anew; pressed it is, whatever the
- * answer, so the panel's button for one prop shows).
+ * job per method); "… again" once none does (asked first: every clean mesh is made anew; the stage is complete whatever
+ * the answer, so the panel's button for one prop shows).
  */
 function goButton() {
   let starting = false;
@@ -255,8 +255,8 @@ function goButton() {
     if (starting) return;
     const deps = liveDeps();
     let plan = retopoPlan(boxesOf(), deps);
-    pressStage('retopo');
     if (!plan.length) {
+      completeStage('retopo');
       plan = retopoPlan(boxesOf(), deps, { again: true });
       const n = planCount(plan, 'retopo');
       if (!n || !(await confirmDialog({
@@ -270,11 +270,9 @@ function goButton() {
     }
     starting = true;
     sync();
-    await attempt(async () => {
-      for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool });
-    });
+    await attempt(() => startForAll('retopo', plan));
     starting = false;
-    render();             // (the panel too: its button for this prop shows from the press on, started or not)
+    render();
   }
 
   function sync() {
@@ -552,7 +550,7 @@ function buildProp(prop) {
     bounds.hidden = !bounds.textContent;
     sizesNote.hidden = sizes.length > 0;
     go.sync();
-    makeBtn.hidden = !p.mesh?.glb || !forOneShows('retopo', go.offered());
+    makeBtn.hidden = !p.mesh?.glb || !forOneShows('retopo');
     makeBtn.disabled = starting || !!j || !sizes.length || !gateOpen(toolGate('retopo', method));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (j.phase === 'running' ? 'Making the clean meshes…' : 'Waiting…')

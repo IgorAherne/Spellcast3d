@@ -24,7 +24,7 @@ import { field, progressBar, rowField, segmented, seedInput, sliderField, spinne
 import { ShellRefusal, attempt, dialogOpen, modal, toast } from '../ui.js';
 import { isNewest, isUndoKey, undoList, undoStamp } from '../undo.js';
 import { licenseChip, licenseLine } from '../licenses.js';
-import { fullMotion, ring, ripple, settle } from '../shell/anim.js';
+import { fullMotion, ring, ripple, scrollOn, settle } from '../shell/anim.js';
 import {
   INPUTS_KEY, boxFile, busyLayer, discordCorner, donateCorner, emptyState, errorLine, fadeIn, findBox, gateLine,
   gateOpen, jobState, lessonsCorner,
@@ -1624,7 +1624,7 @@ function buildBench(prop) {
   /** The side list scrolls on, as far as it takes, until `shown` stands whole above the list's fading bottom edge. */
   function showInSide(shown) {
     const under = shown.getBoundingClientRect().bottom + SIDE_FADE - sideList.getBoundingClientRect().bottom;
-    if (under > 0) sideList.scrollBy?.({ top: under, behavior: fullMotion() ? 'smooth' : 'auto' });
+    if (under > 0) scrollOn(sideList, under);
   }
 
   const el = h('div', { class: 'sv sv-images' }, head, media, side);

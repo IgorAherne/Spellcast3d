@@ -26,12 +26,12 @@ import { api, propApi } from '../api.js';
 import { h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { ACTIVE_JOB, boxesOf, getProp, jobFor, projectId, store } from '../store.js';
-import { queueSettings, replaceProp, startJob } from '../actions.js';
+import { queueSettings, replaceProp, startForAll, startJob } from '../actions.js';
 import { field, segmented } from '../controls.js';
 import { attempt, confirmDialog, modal, toastError } from '../ui.js';
 import {
   INPUTS_KEY, afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn,
-  figure, focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, popStageButton, pressStage, showConfigFile,
+  completeStage, figure, focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, popStageButton, showConfigFile,
   stageButton, stageJob, statsBlock, thumbUrl, toolGate,
 } from './common.js';
 import {
@@ -305,8 +305,8 @@ async function showInputs(prop, shown) {
 
 /**
  * The button that starts the job for the chosen props (rules.omniBatch); "… again" once every chosen prop has a fresh
- * Omni-Texture (asked first: they are painted anew; pressed it is, whatever the answer, so the panel's buttons for one
- * prop show). Hidden while Omni-Texture can't run here (the viewport says why).
+ * Omni-Texture (asked first: they are painted anew; the stage is complete whatever the answer, so the panel's buttons for
+ * one prop show). Hidden while Omni-Texture can't run here (the viewport says why).
  * before(): waited for just before the job is asked for (the hand paint of the prop shown goes into its files).
  */
 function goButton({ before = null } = {}) {
@@ -322,8 +322,8 @@ function goButton({ before = null } = {}) {
     if (starting) return;
     const deps = liveDeps();
     let ids = omniBatch(boxesOf(), deps).map((b) => b.id);
-    pressStage('omnitexture');
     if (!ids.length) {
+      completeStage('omnitexture');
       ids = omniBatch(boxesOf(), deps, { again: true }).map((b) => b.id);
       if (!ids.length || !(await confirmDialog({
         title: `Omni-Texture ${plural(ids.length, 'prop')} again?`, ok: 'Paint them again',
@@ -337,9 +337,9 @@ function goButton({ before = null } = {}) {
     starting = true;
     sync();
     await before?.();
-    await attempt(() => startJob('omnitexture', ids));
+    await attempt(() => startForAll('omnitexture', [['omnitexture', ids]]));
     starting = false;
-    render();             // (the panel too: its buttons for this prop show from the press on, started or not)
+    render();
   }
 
   function sync() {
@@ -752,8 +752,8 @@ function buildProp(prop) {
       againBtn.classList.toggle('ghost', !masking);
     }
     // "Render Masked" for whatever is masked - on a prop's own 3D model too -, else the whole Omni-Texture anew
-    // for a chosen prop that has one; that and the button beside it are for this prop alone, so they wait for a
-    // press of "Omni-Texture the chosen" (common.forOneShows).
+    // for a chosen prop that has one; that and the button beside it are for this prop alone, so they wait until
+    // "Omni-Texture the chosen" did its work (common.forOneShows).
     const idle = !jobFor('omnitexture', id) && canRun();
     const forOne = omniChosen(p) && forOneShows('omnitexture', go.offered());
     againBtn.hidden = !idle || !(masking || (forOne && omniTextured(p)));
