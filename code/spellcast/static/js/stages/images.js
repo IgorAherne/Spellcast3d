@@ -1533,6 +1533,10 @@ function buildBench(prop) {
       samplers,
       rowField('Seed', seed, 'Empty: a new surprise each time. A number repeats a result.'),
       transparent, tileBox));
+  // Opened, it is the last thing in the list and mostly under its edge: the list scrolls on to show what it holds.
+  more.addEventListener('toggle', () => {
+    if (more.open) showInSide(more);
+  });
 
   const modelRow = h('div', { class: 'sv-inline-field' }, h('span', { class: 'field-label' }, 'Model'),
     h('div', { class: 'sv-with-btn' }, modelSelect, refreshBtn));
