@@ -472,12 +472,22 @@ test('every slice has a dot on each corner, in its view\'s colour, however it wa
     const pointer = (el, type, x, y, id = 7) => {
       for (const fn of el.listeners[type]) fn({ target: el, pointerId: id, button: 0, clientX: x, clientY: y, shiftKey: false, preventDefault() {} });
     };
-    /** The dot `corner` of the slice `view` pressed and carried (dx, dy) on screen; `release` false: still held. */
+    const dotOf = (view, corner) => dots()[4 * views().findIndex((x) => x.view === view) + CORNERS.findIndex(([name]) => name === corner)];
+    /** Where the page lays the dots out: each a square of 22 px with its middle on its corner; -> a dot's middle. */
+    const middle = (dot) => {
+      for (const d of dots()) {
+        const [x, y] = [(parseFloat(d.style['--x']) / 100) * 512, (parseFloat(d.style['--y']) / 100) * 256];
+        d.box = { left: x - 11, top: y - 11, width: 22, height: 22 };
+      }
+      return [dot.box.left + 11, dot.box.top + 11];
+    };
+    /** The dot `corner` of the slice `view` pressed in its middle and carried (dx, dy) on screen; `release` false: still held. */
     const dragDot = (view, corner, dx, dy, release = true) => {
-      const dot = dots()[4 * views().findIndex((x) => x.view === view) + CORNERS.findIndex(([name]) => name === corner)];
-      pointer(dot, 'pointerdown', 100, 100);
-      pointer(dot, 'pointermove', 100 + dx, 100 + dy);
-      if (release) pointer(dot, 'pointerup', 100 + dx, 100 + dy);
+      const dot = dotOf(view, corner);
+      const [x, y] = middle(dot);
+      pointer(dot, 'pointerdown', x, y);
+      pointer(dot, 'pointermove', x + dx, y + dy);
+      if (release) pointer(dot, 'pointerup', x + dx, y + dy);
       return dot;
     };
 
@@ -525,6 +535,17 @@ test('every slice has a dot on each corner, in its view\'s colour, however it wa
     const [method, path, body] = saved.at(-1);
     assert.deepEqual([method, path, body.views.find((view) => view.view === 'back').rect],
       ['PUT', '/api/projects/Props/props/p_5/images/views', [x - 12, y, w + 12, hh + 16]]);
+    // Two cells of a preset lie close: the squares that take the press of Front's top-right dot and of Back's top-left
+    // one overlap, and Back's lies on top. A press on Front's dot is Front's all the same.
+    quad.click();
+    const [front, back] = [rectOf('front'), rectOf('back')];
+    const [frontDot, backDot] = [dotOf('front', 'ne'), dotOf('back', 'nw')];
+    const [fx, fy] = middle(frontDot);
+    assert.ok(backDot.box.left < fx && fx < backDot.box.left + 22, 'the press is inside Back\'s square too');
+    pointer(backDot, 'pointerdown', fx, fy);           // (the browser hands it to the one on top)
+    pointer(frontDot, 'pointermove', fx - 10, fy + 10);
+    pointer(frontDot, 'pointerup', fx - 10, fy + 10);
+    assert.deepEqual([rectOf('front'), rectOf('back')], [[front[0], front[1] + 20, front[2] - 20, front[3] - 20], back]);
     // A view that is the whole of its picture has no rectangle to resize: no dots.
     store.project.props[0].images.views = [v('front', 'images/0001.png', null)];
     slicer.update();

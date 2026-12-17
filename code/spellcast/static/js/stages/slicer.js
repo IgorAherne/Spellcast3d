@@ -360,7 +360,8 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
   let glowTimer = null;
   let regenerated = false;  // a generation just finished: its picture counts as a new one
   let drag = null;          // {id, a, b, x, y, far, square} while a slice is drawn
-  let moving = null;        // {id, x, y, rect, btn} while a slice is moved by its move button
+  let moving = null;        // {id, x, y, rect, btn} while a slice is moved by its move button, or resized by a dot
+  let dots = [];            // the corner dots of the slices on screen
   let drawn = null;
   let copiedTimer = null;
   const past = history();
@@ -571,16 +572,18 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
   /**
    * `btn` - the move button of the slice `entry`, or one of its corner dots - pressed and dragged changes the slice
    * as carried(dx, dy) says (the picture's pixels since the press -> the slice's rect); released, the slice is saved
-   * so, one step for Ctrl+Z. Returns `btn`.
+   * so, one step for Ctrl+Z. meant(e): of the grips a press on this one may be for, the one that takes it. Returns
+   * `btn`.
    */
-  function carries(btn, entry, parts, carried) {
-    btn.addEventListener('pointerdown', (e) => {
+  function carries(btn, entry, parts, carried, meant = () => btn) {
+    btn.take = (e) => {
       if (!natural || e.button !== 0 || moving || drag) return;
       e.preventDefault();
       btn.setPointerCapture(e.pointerId);
       moving = { id: e.pointerId, x: e.clientX, y: e.clientY, rect: entry.rect, btn };
       btn.classList.add('moving');
-    });
+    };
+    btn.addEventListener('pointerdown', (e) => meant(e).take(e));
     btn.addEventListener('pointermove', (e) => {
       if (moving?.id !== e.pointerId || moving.btn !== btn) return;
       const { scale } = fitRect(svg.getBoundingClientRect(), natural);
@@ -614,7 +617,19 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
    */
   const cornerDots = (entry, parts) => CORNERS.map(([corner]) => carries(
     h('button', { type: 'button', class: `sl-corner ${corner}`, title: 'Resize this slice: press and drag' }),
-    entry, parts, (dx, dy) => resizeRect(entry.rect, corner, dx, dy, natural, least())));
+    entry, parts, (dx, dy) => resizeRect(entry.rect, corner, dx, dy, natural, least()), nearestDot));
+
+  /**
+   * Of every slice's corner dots, the one whose middle is nearest the pointer: where two slices' corners lie close (a
+   * preset's cells), a press takes the dot it is on, whichever of the two lies on top.
+   */
+  function nearestDot(e) {
+    const away = (dot) => {
+      const r = dot.getBoundingClientRect();
+      return Math.hypot(e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+    };
+    return dots.reduce((best, dot) => (away(dot) < away(best) ? dot : best));
+  }
 
   /** The move or resize in progress is given up: the slices are drawn again where they are. */
   function stopMove() {
@@ -678,6 +693,7 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
     drawn = key;
     closeMenuIn(chips);   // a chip's menu goes with its chip
     moving = null;        // and a move with its button
+    dots = [];
     shapes.replaceChildren();
     chips.replaceChildren();
     if (!natural) return;
@@ -705,6 +721,7 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
       const parts = { shape, ctl, corners: [] };
       if (v.rect) parts.corners = cornerDots(v, parts);
       for (const dot of parts.corners) dot.style.setProperty('--view', info.color);
+      dots.push(...parts.corners);
       ctl.append(...[v.rect && moveButton(v, parts), chip, del].filter(Boolean));
       place(parts, v.rect || [0, 0, natural.w, natural.h]);
       chips.append(...parts.corners, ctl);
