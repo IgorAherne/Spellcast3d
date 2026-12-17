@@ -7,7 +7,8 @@
 // camera. Shift + moving sideways over the model sizes the brush, as it does the painting brushes and the Images
 // picture's. The light goes round the model with the pointer while the Light tool is up and the left button down,
 // and with any tool while Ctrl is held and the pointer moves (raking light shows what a brush did); where the
-// artist left it, it stays from prop to prop in this stage, and the other stages have their light as ever.
+// artist left it, it stays from prop to prop in this stage, and the other stages have their light as ever. The tool
+// stays from prop to prop too, until a job makes 3D models: what it makes comes up under Orbit.
 // Ctrl+Z / Ctrl+Y take strokes back and bring them back; the shape is saved into the model's file a moment after
 // each change, and "Reset shape" gives the model back the shape it was made with.
 
@@ -16,7 +17,7 @@ import { replaceProp } from '../actions.js';
 import { h, isTextField } from '../dom.js';
 import { icon } from '../icons.js';
 import { pending } from '../pending.js';
-import { bump, projectId } from '../store.js';
+import { ACTIVE_JOB, bump, on, projectId, store } from '../store.js';
 import { confirmDialog, dialogOpen, toast } from '../ui.js';
 import { isNewest, isUndoKey, undoList } from '../undo.js';
 import { ringCursor } from './marks.js';
@@ -42,6 +43,12 @@ const LIGHT_SLACK = 3;           // px the pointer goes with Ctrl held before th
 // far they turned the light ([x, y, z, w]; none: not at all): kept from prop to prop while the page is open.
 const brush = { tool: null, size: DEFAULT_SIZE * 2, strength: 0.5 };
 const light = { turned: null };
+
+// A job that makes 3D models - the 3D stage's, a refinement - puts the tool down: no model shows while it works, and
+// the one it makes comes up under Orbit, whatever was up on the model before.
+on('jobs', () => {
+  if (store.jobs.some((job) => job.stage === 'mesh' && ACTIVE_JOB.has(job.status))) brush.tool = null;
+});
 
 // Saves under way, and (pending.js) models with changes still to save: closing the page then asks first.
 const saving = new Set();

@@ -567,6 +567,45 @@ test('"Original | Refined 1 | Refined 2 | …", over the viewport and in the pan
     && e.textContent.startsWith(reason)).length, 1);
 });
 
+test('a refinement done: the model it made comes up under Orbit, whatever brush was up when it was asked for; from prop to prop the brush stays', async () => {
+  const { emit } = await load('store.js');
+  const v = await mount([prop(1, { chosen: true }), prop(2)]);
+  const tool = (name) => v.host.byClass('pt-tool').find((b) => b.getAttribute('aria-label') === name);
+  const up = () => ['Orbit', 'Light', 'Smooth', 'Sharpen'].filter((name) => tool(name).getAttribute('aria-pressed') === 'true');
+  const show = async (selectedId) => {
+    REFINE.update({ ...v.ctx, selectedId });
+    await settle();
+  };
+  tool('Orbit').click();                     // (the brush is the page's: one may still be up from a test before)
+  tool('Sharpen').click();
+  await settle();
+  assert.deepEqual(up(), ['Sharpen']);
+  await show('p_2');
+  assert.deepEqual([v.brushes(), up()], [true, ['Sharpen']], 'another prop: the brush taken up stays up');
+  await show('p_1');
+  // The refinement is asked for and runs: no model shows, no brush.
+  store.jobs = [hubJob({ id: 'j_1', stage: 'mesh', tool: 'pixal3d', status: 'running', prop_ids: ['p_1'], progress: { done: 0, total: 1, fraction: 0.1 } })];
+  emit('jobs');
+  await show('p_1');
+  assert.equal(v.brushes(), false);
+  // Done: the refined model is on screen, and the tool is Orbit.
+  store.jobs = [];
+  store.project.props[0] = prop(1, { refined: 1 });
+  store.bust['mesh:p_1'] = 4711;            // (a finished job's: the file is another one)
+  emit('jobs');
+  await show('p_1');
+  assert.deepEqual([v.brushes(), up()], [true, ['Orbit']]);
+  // A job of another stage puts nothing down.
+  tool('Smooth').click();
+  await settle();
+  store.jobs = [hubJob({ id: 'j_2', stage: 'retopo', tool: 'triflow', status: 'running', prop_ids: ['p_2'], progress: {} })];
+  emit('jobs');
+  await show('p_1');
+  assert.deepEqual(up(), ['Smooth']);
+  store.jobs = [];
+  tool('Orbit').click();
+});
+
 test('the artist’s own model is refined by the Front picture given in the panel: either grid, 1536 at first, its shape alone without a map of its own', async () => {
   const own = (maps = [], front = 'omnitexture/given/front-0a1b2c.png') => {
     const p = prop(1, { chosen: true, mesh: { source: 'mesh/import_001/dragon.obj', stats: { seconds: 0.5 },
