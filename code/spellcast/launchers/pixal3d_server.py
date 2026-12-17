@@ -88,6 +88,8 @@ REFINE_PASSES = ((1024,), (1536,), (1024, 1536), (1536, 1536))
 # The stages Direct3D-V3 refines a model in (the engine's PropRequest.refine_stages; the hub's
 # projects.DIRECT3D_STAGES): a 1536 stage alone that does not fit the card gives way to the 1024 one.
 DIRECT3D_STAGES = ((512,), (1024,), (1536,), (512, 1024), (1024, 1536), (512, 1024, 1536))
+# The most sampling steps a request may name (BatchItem.steps); the hub offers fewer (projects.STEPS_RANGE)
+MAX_STEPS = 100
 FIRST_JOBS = {"single": "sv", "multi": "mv"}   # --first-job (adapters/pixal3d.py MODES) -> pixal3d_mv's mode
 
 # Progress session id of hub generations in app.py's file-based progress store.
@@ -203,7 +205,7 @@ class GenerateRequest(BaseModel):
     out_path: str
     seed: int = 0                     # < 0 = random (/spellcast/generate; a batch refuses it: BatchItem)
     resolution: int = 1024            # 1024 | 1536
-    decimation_target: int = 300_000
+    decimation_target: int = 500_000  # the hub's projects.DEFAULT_DETAIL (this venv has no hub to import it from)
     texture_size: int = 4096
     views: list[ViewSpec] | None = None   # 1: that slice alone; 2+: multi-view (a front one required)
     views_dir: str | None = None          # where to save the views the model saw (<n>_<view>.png)
@@ -230,6 +232,13 @@ class GenerateRequest(BaseModel):
     # A model refined: what its picture does not show stays as the model has it, the side it shows alone refined (the
     # engine's refine_keep_unseen); False: the refiner makes the whole surface anew
     refine_keep_unseen: bool = False
+    # The model's detail surface (detailfile.py): where the finish writes the full-detail triangles beside the GLB
+    # (None: none is written), and for a model refined, the detail surface of the model it starts from, read in the
+    # place of refine_from's triangles where it can be (mesh_to_refine)
+    detail_path: str | None = None
+    refine_detail: str | None = None
+    # The steps of the samplers that make the shape (a batch only: samplers_of); None: each sampler's own count
+    steps: int | None = None
 
 
 class BatchItem(GenerateRequest):
@@ -320,11 +329,16 @@ def configure_env(repo: Path, low_vram: bool, attn_backend: str, sage: str = "au
     # app.py sets this only after its `import cv2`, and OpenCV 4.12 reads it when cv2 loads:
     # init_models() would then fail on the .exr environment maps ("OpenEXR codec is disabled").
     os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-    # torch's CPU allocator (mimalloc 2.2) hands freed memory back to Windows only after a delay, and
-    # only when it is next called: the fp32 copies made while each model loads then stay committed.
-    # Measured on one 1.3B model: 8.5 GB private without this, 5.1 GB with it (the model is 2.8 GB).
-    # Must be set before torch is imported.
+    # torch's allocator of CPU memory on Windows (mimalloc 2.2), told before torch is imported to give a tensor's
+    # memory back to Windows when the tensor is freed. Without the first setting what is freed stays committed
+    # (one 1.3B model: 8.5 GB private, 5.1 GB with it). Without the second a tensor of 64 MiB or more finds no
+    # place in the allocator's reserve of 1 GiB, is taken from Windows directly and is never given back: the
+    # reserve has to be a whole number of 2 GiB, and larger than any tensor. It is address space, not memory.
+    # Without the third a tensor made by a thread that has ended since is kept when another thread frees it.
+    # (One freed by another thread while its own lives waits for that thread: a worker ends with its work.)
     os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
+    os.environ.setdefault("MIMALLOC_ARENA_RESERVE", "16GiB")
+    os.environ.setdefault("MIMALLOC_ABANDONED_RECLAIM_ON_FREE", "1")
     # gradio copies every file the full UI sends or returns (uploads, 48 renders, GLBs) into its cache,
     # %TEMP%\gradio by default, and never deletes it: keep it in the repo's tmp (cleared at start).
     os.environ.setdefault("GRADIO_TEMP_DIR", str(repo / "tmp" / "gradio"))
@@ -1103,6 +1117,22 @@ def sampler_params(defaults: dict[str, Any], prefix: str) -> dict[str, Any]:
             "rescale_t": defaults[f"{prefix}_rescale_t"]}
 
 
+def samplers_of(defaults: dict[str, Any], payload: Any) -> dict[str, Any]:
+    """The engine's sampler settings of a prop (PropRequest.sampler_params): Pixal3D's own page's for its three flows
+    (ui_defaults), and where the request names its `steps`, that count for the samplers that carve its shape -
+    Pixal3D's shape flows (at 512 and at the request's grid), Hi3D's passes or Direct3D-V3's stages, as its geometry
+    is. The sparse structure keeps its own count (another count there makes another blocked-out shape, never a finer
+    one) and so does the texture flow (more steps paint the same texture)."""
+    samplers = {"ss": sampler_params(defaults, "ss"), "shape": sampler_params(defaults, "shape_slat"),
+                "tex": sampler_params(defaults, "tex_slat")}
+    steps = getattr(payload, "steps", None)
+    if steps is None:
+        return samplers
+    if payload.geometry == "pixal3d":
+        return {**samplers, "shape": {**samplers["shape"], "steps": steps}}
+    return {**samplers, payload.geometry: {"steps": steps}}
+
+
 class GpuWorker:
     """The one thread that runs everything that loads or moves Pixal3D's models: the staged engine
     (its making, every batch, each of its hooks), init_models(), the reference generations and the
@@ -1312,10 +1342,16 @@ def validate(req: GenerateRequest, projects_root: Path | None = None, work_dir: 
         return "A refined shape is read from its back, or by a part of a picture, only with that picture named."
     if req.refine_keep_unseen and req.refine_from is None:
         return "Only a model that is refined keeps what its picture does not show."
+    if req.refine_detail is not None and (req.refine_from is None or req.refine_imported):
+        return "Only a model this launcher made is refined from its detail surface."
+    if req.detail_path is not None and not req.detail_path.lower().endswith(".npz"):
+        return f"The detail surface's file must end in .npz (got {req.detail_path})."
     if req.decimation_target < 1000:
         return f"Detail must be at least 1000 faces (got {req.decimation_target})."
     if not 256 <= req.texture_size <= 8192:
         return f"Texture size must be between 256 and 8192 pixels (got {req.texture_size})."
+    if req.steps is not None and not 1 <= req.steps <= MAX_STEPS:
+        return f"The sampling steps must be between 1 and {MAX_STEPS} (got {req.steps})."
     return pixal3d_mv.validate_views(views)
 
 
@@ -1534,7 +1570,7 @@ def streak_warning(glb: Any) -> str | None:
 
 def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req: GenerateRequest, multi: bool,
               ss_retries: int, blocked: bool, remesh: bool, inline: bool = False,
-              work_folder: Path | None = None) -> Any:
+              work_folder: Path | None = None, kept: bool = False) -> Any:
     """A decoded mesh - the reference pipeline's or the staged engine's (pixal3d.staged DecodedMesh) -> the
     steps that clean, unwrap and bake it into the GLB at the request's out_path, turned to face +Z (GLB_ROTATION) -
     and a refined model of the artist's own put back where theirs was (own_model.back_in_place) -,
@@ -1548,13 +1584,17 @@ def glb_steps(px: ModuleType, mesh: Any, attr_layout: Any, resolution: int, req:
     double-walled where thin); False for one closed surface (the engine's DecodedMesh.closed: a refiner's mesh), which
     is simplified only. A prop the artist deleted meanwhile fails (kind "input") before
     its file is written, and its folder is not made again. `work_folder`: the prop's folder in a batch's work folder,
-    where its texture volume waits for the bake (pixal3d_glb.TextureVoxels); None keeps it in RAM."""
+    where its texture volume waits for the bake (pixal3d_glb.TextureVoxels); None keeps it in RAM. `kept`: the mesh
+    is a refinement's that kept the surface of the model it was given where its picture does not show it; that
+    model's own triangles there stay as they are (given_model, pixal3d_glb.own_triangles)."""
     views = len(req.views or []) or (len(pixal3d_mv.VIEW_ORDER) if multi else 0)     # (an own model's drawn sides)
     turn = own_model.back_in_place(GLB_ROTATION, *own_model.place(req.refine_from)) \
         if getattr(req, "refine_imported", False) else GLB_ROTATION
     return pixal3d_glb.finish_steps(px, mesh, attr_layout, resolution, req.decimation_target, req.texture_size,
                                     req.out_path, multi, ss_retries, blocked, turn, streak_warning,
-                                    views=views, inline=inline, work_folder=work_folder, remesh=remesh)
+                                    views=views, inline=inline, work_folder=work_folder, remesh=remesh,
+                                    detail_path=getattr(req, "detail_path", None),
+                                    given=functools.partial(given_model, req) if kept else None)
 
 
 def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
@@ -1564,8 +1604,9 @@ def announce(req: GenerateRequest, seed: int, prop: str = "") -> None:
         f"{pixal3d_mv.VIEW_NAMES.get(v.azimuth, v.azimuth)} {v.image_path}" + (f" {v.rect}" if v.rect else "")
         for v in pixal3d_mv.ordered(views))
     texture = req.texture_size if getattr(req, "textured", True) else f"none, flat maps of {req.texture_size}"
+    steps = f", {req.steps} sampling steps" if getattr(req, "steps", None) is not None else ""
     print(f"[spellcast] Mesh for {prop + ': ' if prop else ''}{source} (quality {req.resolution}, seed {seed}, "
-          f"detail {req.decimation_target}, texture {texture})", flush=True)
+          f"detail {req.decimation_target}, texture {texture}{steps})", flush=True)
 
 
 # ---- batches on the staged engine ---------------------------------------------------------------
@@ -1661,9 +1702,12 @@ def direct3d_retreat_words(staged: dict[str, Any] | None) -> str | None:
 
 def keep_unseen_words(note: Any) -> str | None:
     """What the artist is told when a refinement asked to keep what its picture does not show could not (the
-    engine's notes "keep_unseen": kept False) and the refiner's surface was handed over everywhere, else None."""
-    if not isinstance(note, dict) or note.get("kept") is not False:
+    engine's notes "keep_unseen": kept False) and the refiner's surface was handed over everywhere, or kept it but
+    could not hold the given model's own triangles there out of its reduction (own False), else None."""
+    if not isinstance(note, dict):
         return None
+    if note.get("kept") is not False:
+        return pixal3d_glb.UNHELD_WARNING if note.get("own") is False else None
     if note.get("by") == "card":
         return ("What the picture does not show could not be kept with the video memory free on this PC, so it was "
                 "redrawn: close other programs and refine again to keep it.")
@@ -1892,7 +1936,7 @@ class BatchHooks:
         prepared = self.pictures(req, matte)
         if getattr(req.payload, "refine_from", None):
             try:
-                prepared.mesh = mesh_to_refine(req.payload.refine_from)
+                prepared.mesh = mesh_to_refine(req.payload.refine_from, getattr(req.payload, "refine_detail", None))
             except Exception as exc:
                 raise staged_module().PropFailed(f"The 3D model to refine could not be read ({exc}).", "input") from None
             if getattr(req.payload, "shape_picture", None):
@@ -2001,21 +2045,24 @@ class BatchHooks:
         notes = notes or {}
         keep_in_ram = os.environ.get("PIXAL3D_VOXELS_ON_DISK", "").lower() in ("0", "off", "false", "no")
         folder = self.work_dir / req.id if self.work_dir is not None and not keep_in_ram else None
+        unseen = notes.get("keep_unseen") if isinstance(notes.get("keep_unseen"), dict) else {}
         steps = glb_steps(self.px, mesh, mesh.attr_layout, int(mesh.resolution), payload, req.multi,
                           int(notes.get("ss_retries") or 0), bool(notes.get("ss_blocked")), not mesh.closed,
-                          work_folder=folder)
+                          work_folder=folder, kept=unseen.get("kept") is True and unseen.get("own") is not False)
         cap = notes.get("memory_cap")
         lower = lower_detail_words(cap) if isinstance(cap, dict) and cap.get("resolution") != cap.get("without") \
             else None
         staged = notes.get("direct3d") if isinstance(notes.get("direct3d"), dict) else None
-        redrawn = keep_unseen_words(notes.get("keep_unseen"))
-        if lower or staged or redrawn:
+        unkept = keep_unseen_words(unseen)
+        redrawn = unseen.get("kept") is False
+        if lower or staged or unkept:
             # The engine made the prop at less detail than the token cap allows, to fit the card or the RAM
             # (parts.resolution_fits), Direct3D-V3 gave up a stage for the card's memory, or a refinement could not
-            # keep what its picture does not show: the artist is told with the model, as for a streaked one. A
-            # Direct3D-V3 refinement says which stages made it, and one that redrew the unseen side says so.
+            # keep what its picture does not show (or not as the model's own triangles): the artist is told with the
+            # model, as for a streaked one. A Direct3D-V3 refinement says which stages made it, and one that redrew
+            # the unseen side says so.
             inner = steps.result
-            words = [lower, direct3d_retreat_words(staged), redrawn]
+            words = [lower, direct3d_retreat_words(staged), unkept]
 
             def result(state: dict[str, Any]) -> dict[str, Any]:
                 made = dict(inner(state))
@@ -2178,7 +2225,8 @@ class BatchRunner:
                                             payload.resolution, error,
                                             geometry=payload.geometry, textured=without_texture(payload) is None,
                                             refine=len(refining(payload).get("refine_passes", ())),
-                                            stages=tuple(refining(payload).get("refine_stages", ()))))
+                                            stages=tuple(refining(payload).get("refine_stages", ())),
+                                            steps=payload.steps))
             if error is None:
                 plans[payload.id] = (payload, payload.seed, multi)
         batch = pixal3d_batch.Batch(body.batch_id, items, failure_words, marker=work_dir / pixal3d_batch.ON_CARD,
@@ -2293,10 +2341,9 @@ class BatchRunner:
         if spill != self.spill or models_on_disk(self.models_root) != self.on_disk:
             self._rebuild(spill)
         tokens = self.px.CASCADE_MAX_NUM_TOKENS
-        samplers = {"ss": sampler_params(self.defaults, "ss"), "shape": sampler_params(self.defaults, "shape_slat"),
-                    "tex": sampler_params(self.defaults, "tex_slat")}
         props = []
         for prop_id, (payload, seed, multi) in plans.items():
+            samplers = samplers_of(self.defaults, payload)
             geometry = {"geometry": payload.geometry} if payload.geometry != "pixal3d" else {}
             props.append(types.PropRequest(
                 id=prop_id, seed=seed, resolution=payload.resolution, multi=multi,
@@ -2396,24 +2443,59 @@ def refining(payload: Any) -> dict[str, Any]:
     return {"refine_passes": tuple(payload.refine_passes), **told}
 
 
-def mesh_to_refine(path: str) -> tuple[Any, Any]:
-    """The mesh of a GLB this launcher wrote, for the engine to refine: (points [V, 3] float32, faces [F, 3] int32).
-    The file's points are the engine's own: the turn the GLB step gives a mesh (y and z swapped, y turned over) and
-    GLB_ROTATION undo each other, and nothing scales or moves it - so the refined shape lies where the pictures'
-    conditioning expects it. A point past the engine's cube says the file is not one of ours. Its textures are not
-    read: the shape alone is refined, and they are made again."""
+def mesh_to_refine(path: str, detail: str | None = None) -> tuple[Any, Any]:
+    """The mesh of a GLB this launcher wrote, for the engine to refine: (points [V, 3] float32, faces [F, 3] int32) -
+    the model's detail surface at `detail` where the hub names one (detailfile.py: written in the GLB's frame by the
+    finish, the full-detail triangles the GLB is a reduction of), else the GLB's own triangles; a detail surface that
+    cannot be read leaves the GLB's, and the log says why. The file's points are the engine's own: the turn the GLB
+    step gives a mesh (y and z swapped, y turned over) and GLB_ROTATION undo each other, and nothing scales or moves
+    it - so the refined shape lies where the pictures' conditioning expects it. A point past the engine's cube says
+    the file is not one of ours. Its textures are not read: the shape alone is refined, and they are made again."""
     import numpy as np
-    import trimesh
 
-    mesh = trimesh.load(path, force="mesh", process=False, skip_materials=True)
-    points = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
-    faces = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    points = faces = None
+    if detail:
+        import detailfile
+
+        try:
+            points, faces = detailfile.read(detail)
+            print(f"[spellcast] Refining the model's detail surface: {len(faces):,} faces "
+                  f"({Path(detail).name}).", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"[spellcast] The model's detail surface could not be read ({exc}); its GLB's triangles are "
+                  f"refined instead.", flush=True)
+            points = faces = None
+    if faces is None:
+        import trimesh
+
+        mesh = trimesh.load(path, force="mesh", process=False, skip_materials=True)
+        points = np.ascontiguousarray(mesh.vertices, dtype=np.float32)
+        faces = np.ascontiguousarray(mesh.faces, dtype=np.int32)
+    points = np.ascontiguousarray(points, dtype=np.float32)
+    faces = np.ascontiguousarray(faces, dtype=np.int32)
     if len(faces) == 0:
         raise ValueError("it has no faces")
     furthest = float(np.abs(points).max())
     if furthest > 0.55:
         raise ValueError(f"it is not a model made here: it reaches {furthest:.2f} from its middle, past the 0.5 of one")
     return points, faces
+
+
+def given_model(payload: Any) -> tuple[Any, Any, Any]:
+    """The model a refinement was given, as the engine had it - (points [V, 3] float32, faces [F, 3], vertex normals
+    [V, 3]), numpy, in the engine's frame -, for the side of it the refinement kept (pixal3d_glb.own_triangles): a GLB
+    of ours as mesh_to_refine reads it, with the normals it holds (its scene's one mesh: trimesh computes them again
+    for a mesh it forces or dumps out of a scene); the artist's own fitted into the cube as own_model.read has it."""
+    import numpy as np
+    import trimesh
+
+    if getattr(payload, "refine_imported", False):
+        model = own_model.read(payload.refine_from)
+        return model.points, model.faces, model.normals
+    scene = trimesh.load(payload.refine_from, force="scene", process=False, skip_materials=True)
+    (mesh,) = scene.geometry.values()           # (a GLB of ours: one mesh, its node unmoved)
+    return (np.asarray(mesh.vertices, dtype=np.float32), np.asarray(mesh.faces, dtype=np.int64),
+            np.asarray(mesh.vertex_normals, dtype=np.float32))
 
 
 def drawn_all_round(payload: Any, several: bool) -> bool:

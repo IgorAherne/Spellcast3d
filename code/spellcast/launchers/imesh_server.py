@@ -585,8 +585,8 @@ def add_spellcast_routes(app: FastAPI, registry: SessionRegistry) -> None:
 # ---- bakes and model imports: bake_worker.py child processes -----------------------------------------
 #
 # The worker is started as  python bake_worker.py <request.json>  with, for a bake,
-#   {"cmd": "bake", "high": <mesh file>, "low": <low-poly OBJ/GLB>, "out_dir": <.../bake_NNN.tmp>,
-#    "final_dir": <.../bake_NNN>, "settings": {...}, "threads": N}
+#   {"cmd": "bake", "high": <mesh file>, "low": <low-poly OBJ/GLB>, "detail": <its detail surface> | null,
+#    "out_dir": <.../bake_NNN.tmp>, "final_dir": <.../bake_NNN>, "settings": {...}, "threads": N}
 # (it writes into out_dir and renames it to final_dir when everything is written), and for an import
 #   {"cmd": "import", "src": <model file>, "dst": <.glb to write>, "overrides": {...}}.
 # It prints JSON lines on stdout: {"progress": 0..1, "message": str} while it works, then
@@ -610,6 +610,7 @@ RUNNING, DONE, ERROR, CANCELLED = "running", "done", "error", "cancelled"
 class BakeRequest(BaseModel):
     high: str                   # the prop's high-poly mesh
     low: str                    # its low poly (retopo OBJ)
+    detail: str | None = None   # its model's detail surface, the bake's shape (one that is gone: the worker says so)
     out_root: str               # the prop's projection folder; each bake gets its own bake_NNN/ in it
     settings: dict[str, Any]    # checked by the hub's adapter and again by the worker
     threads: int = Field(-1, ge=-1)     # -1 = every core
@@ -757,7 +758,8 @@ class BakeWorkers:
         self.lock = threading.Lock()
         self.import_lock = asyncio.Lock()   # imports one at a time too (RAM)
 
-    def start(self, high: Path, low: Path, out_root: Path, settings: dict[str, Any], threads: int) -> BakeTask:
+    def start(self, high: Path, low: Path, out_root: Path, settings: dict[str, Any], threads: int,
+              detail: Path | None = None) -> BakeTask:
         with self.lock:
             if any(task.state == RUNNING for task in self.tasks.values()):
                 raise HTTPException(409, "Instant Meshes is already baking. Wait for that bake to finish (or "
@@ -769,7 +771,8 @@ class BakeWorkers:
             number = max((n for n, _ in numbers), default=0) + 1
             tmp_dir, final_dir = out_root / f"bake_{number:03d}.tmp", out_root / f"bake_{number:03d}"
             tmp_dir.mkdir(parents=True)
-            request = {"cmd": "bake", "high": str(high), "low": str(low), "out_dir": str(tmp_dir),
+            request = {"cmd": "bake", "high": str(high), "low": str(low),
+                       "detail": str(detail) if detail is not None else None, "out_dir": str(tmp_dir),
                        "final_dir": str(final_dir), "settings": settings,
                        "threads": threads if threads > 0 else (os.cpu_count() or 4)}
             request_file = tmp_dir / "request.json"
@@ -912,7 +915,10 @@ def add_bake_routes(app: FastAPI, workers: BakeWorkers) -> None:
         low = _inside_file(req.low, LOW_POLY_SUFFIXES, "The low-poly model")
         out_root = Path(req.out_root).resolve()
         _inside_projects(out_root)
-        task = await asyncio.to_thread(workers.start, high, low, out_root, req.settings, req.threads)
+        detail = Path(req.detail).resolve() if req.detail else None
+        if detail is not None:
+            _inside_projects(detail)
+        task = await asyncio.to_thread(workers.start, high, low, out_root, req.settings, req.threads, detail)
         return {"task_id": task.id}
 
     @app.get("/spellcast/bake/{task_id}")

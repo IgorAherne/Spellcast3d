@@ -6,6 +6,7 @@ its batches compared with the golden cases.
     python check_launcher.py --repo <any Pixal3D checkout> --dry                           no engine, no models, no card
     python check_launcher.py --repo <fork worktree> --fans [--case sv1024]                recentre_fans on a golden mesh
     python check_launcher.py --repo <any Pixal3D checkout> --pictures                      the picture hooks, on the CPU
+    python check_launcher.py --repo <any Pixal3D checkout> --kept                          a refinement's kept side
 
 The check itself (this process) only talks HTTP, as the hub does: it starts the launcher in a child process with
 a scratch projects folder, waits for /spellcast/health, posts one batch with the golden cases' requests, polls
@@ -40,6 +41,13 @@ indices), and the first pass the mesh of the golden run (the manifest's vertices
 --pictures needs neither a server nor the card nor the lock: the launcher's hooks prepare and bundle run on the CPU
 for every golden case whose pictures bring their own transparency (no background removal: mv1024, mv1024b, sv1536,
 big1536), and are compared as above.
+
+--kept needs no server, golden case or model, only the card and the installed cumesh: a bumpy ball of 1.1 M
+triangles whose lower half is a given model's own (the upper half sixteen times finer, as a refiner's) goes through
+the launcher's simplification of a refiner's mesh (pixal3d_glb: own_triangles, _Glb._simplified, own_normals). Every
+one of the model's triangles must come out as it went in, its corners at the model's places bit for bit, with the
+model's normals inside the kept side, the rest simplified to what the prop's faces leave - and the same mesh without
+a given model must reach the prop's faces as before. It is the proof that this system's cumesh wheel locks vertices.
 
 --old-crop: a single picture larger than 1024 px is cut out in Pixal3D's own order (pixal3d_mv.CROP_FIRST off: the
 whole picture reduced to 1024 px first), as the golden cases were captured. The launcher crops such a picture first
@@ -88,6 +96,8 @@ def parse() -> argparse.Namespace:
     p.add_argument("--fans", action="store_true", help="only recentre_fans on the golden decoded mesh (GPU, no server)")
     p.add_argument("--pictures", action="store_true", help="only the hooks prepare and bundle against the golden "
                                                            "inputs (CPU; every captured case unless --cases is given)")
+    p.add_argument("--kept", action="store_true", help="only the simplification around a given model's own triangles "
+                                                       "(GPU, no server, no golden case)")
     p.add_argument("--max-vram-mib", type=int, default=None, help="the engine behaves as on a card of this size")
     p.add_argument("--keep", action="store_true", help="keep the scratch folder (the GLBs, the views, the log)")
     p.add_argument("--old-crop", action="store_true", help="cut a picture over 1024 px out in Pixal3D's own order, "
@@ -746,6 +756,136 @@ def fans(args: argparse.Namespace) -> int:
 
 
 # =====================================================================================================================
+# --kept: the simplification of a refiner's mesh around the given model's own triangles, on the card
+# =====================================================================================================================
+
+KEPT_FACES = 120_000        # the prop's faces in the --kept check (the model's own there: 65,536)
+KEPT_REACHED = 0.8          # cumesh stops at the first step under its target: the share of it that is left at least
+
+
+def bumpy_ball(splits: int) -> tuple[Any, Any]:
+    """(points [V, 3] float64, faces [F, 3] int64) of an octahedron split `splits` times onto a ball of radius 0.4
+    with bumps of a few hundredths: a closed surface with relief, its equator a ring of edges at every split."""
+    import numpy as np
+
+    points = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float64)
+    faces = np.array([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]])
+    for _ in range(splits):
+        points, faces = split(points, faces)
+    points /= np.linalg.norm(points, axis=1, keepdims=True)
+    relief = 0.02 * np.sin(11 * points[:, 0]) * np.cos(13 * points[:, 1]) + 0.01 * np.sin(29 * points[:, 2])
+    return points * (0.4 + relief)[:, None], faces
+
+
+def split(points: Any, faces: Any) -> tuple[Any, Any]:
+    """Every triangle in four, a new point at each edge's middle (one for both triangles of the edge)."""
+    import numpy as np
+
+    edges = np.sort(np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])), axis=1)
+    unique, where = np.unique(edges, axis=0, return_inverse=True)
+    middle = len(points) + where.reshape(3, -1)
+    a, b, c = faces.T
+    ab, bc, ca = middle
+    return (np.concatenate((points, points[unique].mean(axis=1))),
+            np.concatenate((np.stack((a, ab, ca), 1), np.stack((ab, b, bc), 1), np.stack((ca, bc, c), 1),
+                            np.stack((ab, bc, ca), 1))))
+
+
+def kept(args: argparse.Namespace) -> int:
+    import types
+
+    import numpy as np
+
+    sys.path.insert(0, str(LAUNCHERS))
+    import pixal3d_glb
+    import pixal3d_server as server
+
+    server.configure_env(args.repo, True, "flash_attn")
+    import torch
+    import cumesh
+
+    # the given model, and a refiner's mesh of it: the model's own triangles below the equator, above it each split
+    # in sixteen with a finer relief (none on the equator, where the new points lie on the model's edges)
+    points, faces = bumpy_ball(7)
+    normals = points / np.linalg.norm(points, axis=1, keepdims=True)
+    low = (points[faces][:, :, 2] <= 1e-9).all(axis=1)
+    fine_points, fine_faces = points, faces[~low]
+    for _ in range(2):
+        fine_points, fine_faces = split(fine_points, fine_faces)
+    new = (np.arange(len(fine_points)) >= len(points)) & (fine_points[:, 2] > 1e-9)
+    fine_points[new] *= 1 + 0.004 * np.sin(97 * fine_points[new, :1])
+    mesh_points = torch.from_numpy(fine_points.astype(np.float32))
+    mesh_faces = torch.from_numpy(np.concatenate((fine_faces, faces[low])).astype(np.int32))
+    corners = fine_points[mesh_faces.numpy()]
+    areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    given = (points.astype(np.float32), faces, normals.astype(np.float32))
+    glb = types.SimpleNamespace(decimation_target=KEPT_FACES)
+    simplified = pixal3d_glb._Glb._simplified
+    results: list[common.Result] = []
+
+    def made(kept_side: Any) -> tuple[Any, Any, Any, float]:
+        mesh = cumesh.CuMesh()
+        mesh.init(mesh_points.cuda(), mesh_faces.cuda())
+        began = time.perf_counter()
+        mesh = simplified(glb, cumesh, mesh, kept_side)
+        torch.cuda.synchronize()
+        seconds = time.perf_counter() - began
+        if mesh is None:
+            return None, None, None, seconds
+        vertices, triangles = mesh.read()
+        mesh.compute_vertex_normals()
+        return vertices, triangles, mesh.read_vertex_normals(), seconds
+
+    results.append(result("this cumesh locks vertices", pixal3d_glb.locks_vertices(),
+                          f"cumesh {getattr(cumesh, '__file__', '?')}"))
+    own = pixal3d_glb.own_triangles(mesh_points, mesh_faces, given)
+    found = len(own.triangles) if own is not None else 0
+    results.append(result("the model's own triangles are found", found == int(low.sum()),
+                          f"{found:,} of the mesh's {len(mesh_faces):,}; the model has {int(low.sum()):,} below its "
+                          f"equator"))
+    if own is None or not pixal3d_glb.locks_vertices():
+        return common.report(results)
+    with common.gpu_lock("KEPT", "check_launcher kept", expected_minutes=2):
+        with common.peak() as plain_mem:
+            plain = made(None)
+        with common.peak() as mem:
+            vertices, triangles, computed, seconds = made(own)
+        results.append(result("without a given model the mesh reaches the prop's faces",
+                              KEPT_REACHED * KEPT_FACES <= len(plain[1]) <= KEPT_FACES,
+                              f"{len(plain[1]):,} faces in {plain[3]:.2f} s, peak {plain_mem.allocated_mib} MiB"))
+        results.append(result("the locked vertices came back as they were", vertices is not None,
+                              f"{seconds:.2f} s, peak {mem.allocated_mib} MiB"))
+        if vertices is not None:
+            at = pixal3d_glb.at_places(vertices, own.places.cuda())
+            corners = at[triangles.long()].sort(dim=1).values
+            whole = (corners >= 0).all(dim=1)
+            rows, which = torch.unique(torch.cat((own.triangles.cuda(), corners)), dim=0, return_inverse=True)
+            known = torch.zeros(len(rows), dtype=torch.bool, device="cuda")
+            known[which[:found]] = True
+            theirs = known[which[found:]]                   # the mesh's faces that are the model's own triangles
+            there = int(torch.unique(corners[theirs], dim=0).shape[0])
+            results.append(result("every one of the model's triangles is in the mesh, at the model's places",
+                                  there == found,
+                                  f"{there:,} of {found:,}; {int(whole.sum()):,} faces stand on the model's vertices"))
+            rest = len(triangles) - int(whole.sum())
+            wanted = round(KEPT_FACES * (1 - areas[len(fine_faces):].sum() / areas.sum()))
+            results.append(result("the rest is simplified to its share of the prop's faces",
+                                  KEPT_REACHED * wanted <= rest <= wanted, f"{rest:,} faces for {wanted:,}"))
+            shaded = pixal3d_glb.own_normals(computed, vertices, triangles, own)
+            inside = at >= 0                                # every face about the vertex is the model's own
+            inside[triangles.long()[~theirs].reshape(-1)] = False
+            outward = vertices / vertices.norm(dim=1, keepdim=True)     # (the model's normals point out of the ball)
+            off = (shaded - outward).abs().amax(dim=1)
+            results.append(result("the kept side's vertices have the model's normals",
+                                  bool(inside.any()) and float(off[inside].max()) < 1e-5
+                                  and torch.equal(shaded[~inside], computed[~inside])
+                                  and float((computed - outward).abs().amax(dim=1)[inside].max()) > 1e-2,
+                                  f"{int(inside.sum()):,} vertices inside the kept side, "
+                                  f"{int((at >= 0).sum() - inside.sum()):,} on its seam"))
+    return common.report(results)
+
+
+# =====================================================================================================================
 # --pictures: the hooks prepare and bundle against the golden inputs, on the CPU
 # =====================================================================================================================
 
@@ -813,6 +953,8 @@ def main() -> int:
         return fans(args)
     if args.pictures:
         return pictures(args)
+    if args.kept:
+        return kept(args)
     return drive(args)
 
 

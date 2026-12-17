@@ -23,6 +23,11 @@ How a texel gets its value:
    alpha, roughness, metallic, AO map, emissive and the detail normal, all glTF semantics,
    maps sampled trilinearly in linear light at the level the sample's footprint asks for.
    Ambient occlusion is ray traced where the high poly has no AO map (and ao is on).
+   With the model's detail surface (``detail``: the full-detail triangles the high poly was
+   reduced from) the rays of steps 2 and 3 meet the detail instead, and its smooth normals
+   are the detail normal; the paint (colour, alpha, roughness, metallic, AO map, emissive)
+   is the high poly's where the cage ray's line meets it beside the detail's hit
+   (rays.paint_hits). Without one, the high poly is both shape and paint.
 4. The detail normal is encoded in the low poly's tangent frame, for the basis the file
    declares (mikk: per-fragment MikkTSpace; per_vertex: three.js); the height (optional) is the
    hit's offset along the cage normal.
@@ -47,9 +52,9 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import ExitStack, closing
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -87,11 +92,15 @@ SHADE_THREADS = 12
 # 11.6 s with 16 workers; 2048 px: 9.3 -> 3.7 s. A smaller bake is done before workers would be of use.
 CREW_FROM_SIDE = 2048
 # The workers: one per two threads the bake may use (a core each, where a core has two; a third more of them
-# gained 3 %), fewer where RAM is short - a worker holds about WORKER_RAM_MB of its own (220 MB measured
-# with a 300,000-triangle high poly), and CREW_LEAVES_MB stay free. None: so decided; a number: that many
-# (0: none), for tests and measurements.
+# gained 3 %), fewer where RAM is short: as many as leave CREW_LEAVES_MB free at the crew's peak (crew_ram_mb, its
+# terms fitted to measured peaks: 4096 px, no detail, 8 workers 5.0 GB; with a 4 M-triangle detail a worker holds
+# about 0.56 GB more). None: so decided; a number: that many (0: none), for tests and measurements.
 CREW_SIZE: int | None = None
-WORKER_RAM_MB = 300
+CREW_BASE_MB = 170
+MAPS_BYTES_PER_TEXEL = 4
+FILL_BYTES_PER_TEXEL = 70
+WORKER_RAM_MB = 175
+SCENE_BYTES_PER_FACE = 90
 CREW_LEAVES_MB = 2048
 # The rows of a worker's band: few, so that a band's arrays stay in a core's cache and no worker is left
 # with rows nothing lies in (4096 px at 4 samples: 18.2 s of shading with 64 rows, 12.9 with 16, 11.6 with 4).
@@ -199,7 +208,9 @@ class _Job:
     settings: BakeSettings
     mesh: lowpoly.RenderMesh
     high: highpoly.HighPoly
-    scene: rays.Scene
+    detail: highpoly.Shape | None   # the model's detail surface, which the rays meet; None: the high poly's own
+    scene: rays.Scene               # the triangles the rays meet: the detail's, else the high poly's
+    paint: rays.Scene | None        # with a detail, the high poly's, where its paint is looked up (paint_hits)
     parts: rays.Scene | None    # the low poly's own triangles, for rays.other_parts
     claims: rays.Scene | None   # the same, for rays.claimed_by_other_parts
     distance: float
@@ -221,8 +232,13 @@ class _Job:
                               claims=self.claims)
         inside = ~ring
         found = np.flatnonzero(hits.hit)
-        hit = self.high.attributes(hits.prim[found], hits.u[found], hits.v[found], hits.back[found],
-                                   surface.footprint[found])
+        if self.detail is None:
+            hit = self.high.attributes(hits.prim[found], hits.u[found], hits.v[found], hits.back[found],
+                                       surface.footprint[found])
+        else:
+            found, hit = self._painted_detail(hits, found, surface)
+        reached = np.zeros(len(tri), dtype=bool)
+        reached[found] = True
 
         values = np.empty((found.size, layout.width), dtype=np.float32)
         values[:, layout.base] = hit.base
@@ -240,7 +256,22 @@ class _Job:
         if layout.height is not None:
             values[:, layout.height] = hits.height[found]
         return _Chunk(texel=texel[found], values=values, samples=int(inside.sum()),
-                      misses=int((inside & ~hits.hit).sum()), fallbacks=int((inside & hits.fallback).sum()))
+                      misses=int((inside & ~reached).sum()), fallbacks=int((inside & hits.fallback).sum()))
+
+    def _painted_detail(self, hits: rays.CageHits, found: np.ndarray, surface: lowpoly.Surface
+                        ) -> tuple[np.ndarray, highpoly.HitAttributes]:
+        """The detail surface at the cage hits ``found``, painted with the high poly's colours where the same ray's
+        line meets the high poly beside it (rays.paint_hits) -> the samples that found both (one whose paint is not
+        within the ray distance counts as a miss) and their surface: the detail's position and normals, the high
+        poly's paint (a normal map of the high poly's is left out: the detail is the shape it stood in for)."""
+        shape = self.detail.at(hits.prim[found], hits.u[found], hits.v[found], hits.back[found])
+        paint = rays.paint_hits(self.paint, shape.position, surface.cage[found], shape.geometric_normal, self.distance)
+        painted = paint.hit
+        hit = self.high.attributes(paint.prim[painted], paint.u[painted], paint.v[painted], paint.back[painted],
+                                   surface.footprint[found[painted]])
+        smooth = shape.smooth_normal[painted]
+        return found[painted], replace(hit, position=shape.position[painted], smooth_normal=smooth,
+                                       geometric_normal=shape.geometric_normal[painted], normal=smooth)
 
     def _encode_normals(self, world: np.ndarray, surface: lowpoly.Surface, tri: np.ndarray, bary: np.ndarray,
                         found: np.ndarray) -> np.ndarray:
@@ -357,20 +388,37 @@ def _accumulate(maps: _Maps, band: raster.SampleBand, chunks: list[_Chunk], reso
 def job_parts(job: _Job, ring: float, band_rows: int) -> dict[str, Any]:
     """What a worker process needs to shade this bake's bands: everything a chunk reads but the ray scenes,
     which each process builds for itself (job_from)."""
-    return {"settings": job.settings, "mesh": job.mesh, "high": job.high, "distance": job.distance,
-            "ao_distance": job.ao_distance, "ao_output": job.ao_output, "per_vertex": job.per_vertex,
-            "emissive": job.layout.emissive is not None, "height": job.layout.height is not None,
-            "parts": job.parts is not None, "claims": job.claims is not None,
+    return {"settings": job.settings, "mesh": job.mesh, "high": job.high, "detail": job.detail,
+            "distance": job.distance, "ao_distance": job.ao_distance, "ao_output": job.ao_output,
+            "per_vertex": job.per_vertex, "emissive": job.layout.emissive is not None,
+            "height": job.layout.height is not None, "parts": job.parts is not None, "claims": job.claims is not None,
             "ring": ring, "band_rows": band_rows}
+
+
+def _shape_scene(shape: highpoly.Shape) -> rays.Scene:
+    """The ray scene the bake's rays meet: the detail's triangles, or the high poly's (HighPoly.shape)."""
+    return rays.Scene(shape.positions, shape.faces, double_sided=shape.double_sided)
+
+
+def _paint_scene(high: highpoly.HighPoly) -> rays.Scene:
+    """With a detail, the high poly's triangles, where its paint is looked up (rays.paint_hits) whichever way they
+    face."""
+    return rays.Scene(high.positions, high.faces)
+
+
+def scene_faces(high: highpoly.HighPoly, detail: highpoly.Shape | None) -> int:
+    """The triangles of a bake's ray scenes (_scenes), which every process that shades builds for itself."""
+    return len(high.faces) + (len(detail.faces) if detail is not None else 0)
 
 
 def job_from(parts: dict[str, Any]) -> tuple[_Job, raster.Sampler]:
     """job_parts' job again, in this process, and the sampler of its bands."""
-    settings, mesh, high = parts["settings"], parts["mesh"], parts["high"]
+    settings, mesh, high, detail = parts["settings"], parts["mesh"], parts["high"], parts["detail"]
     own = rays.Scene(mesh.positions, mesh.faces) if parts["parts"] or parts["claims"] else None
+    scene = _shape_scene(detail or high.shape)
+    paint = _paint_scene(high) if detail is not None else None
     job = _Job(
-        settings=settings, mesh=mesh, high=high,
-        scene=rays.Scene(high.positions, high.faces, double_sided=high.double_sided),
+        settings=settings, mesh=mesh, high=high, detail=detail, scene=scene, paint=paint,
         parts=own if parts["parts"] else None, claims=own if parts["claims"] else None,
         distance=parts["distance"], ao_distance=parts["ao_distance"], ao_output=parts["ao_output"],
         layout=_Layout(emissive=parts["emissive"], height=parts["height"]), per_vertex=parts["per_vertex"])
@@ -399,23 +447,45 @@ def shade_band(job: _Job, sampler: raster.Sampler, maps: _Maps, index: int) -> t
     return maps.samples - before[0], maps.misses - before[1], maps.fallbacks - before[2]
 
 
-def _crew_size(settings: BakeSettings, threads: int) -> int:
-    """How many worker processes shade this bake (0: its own process does)."""
+def crew_ram_mb(size: int, resolution: int, faces: int) -> int:
+    """What a crew of ``size`` workers adds to the RAM in use, at its peak, for maps ``resolution`` a side and ray
+    scenes of ``faces`` triangles, once it starts (the bake then holds its meshes, scenes and job: the RAM free has
+    counted them). Fitted to the peaks measured at 2048 and 4096 px, crews of 2 to 8, with and without a 4 M-triangle
+    detail (within about 10 %): the maps and the bake's own buffers, the fills of the three maps - side by side in
+    at most three workers, about 1.1 GB each at 4096 px - and each worker's interpreter, bands and ray scenes."""
+    texels = resolution * resolution
+    fills = min(size, len(_FILLS))
+    total = (CREW_BASE_MB * 2 ** 20 + texels * (MAPS_BYTES_PER_TEXEL + fills * FILL_BYTES_PER_TEXEL)
+             + size * (WORKER_RAM_MB * 2 ** 20 + faces * SCENE_BYTES_PER_FACE))
+    return -(-total // 2 ** 20)
+
+
+def _crew_wanted(settings: BakeSettings) -> bool:
+    return CREW_SIZE is not None or settings.texture_size * settings.supersample >= CREW_FROM_SIDE
+
+
+def _crew_size(settings: BakeSettings, threads: int, faces: int) -> int:
+    """How many worker processes shade this bake, whose ray scenes have ``faces`` triangles (0: its own process
+    does): one per two threads, as many as leave CREW_LEAVES_MB free by crew_ram_mb."""
     if CREW_SIZE is not None:
         return CREW_SIZE
-    if settings.texture_size * settings.supersample < CREW_FROM_SIDE:
+    if not _crew_wanted(settings):
         return 0
     size = threads // 2
     free = crew.free_ram_mb()
     if free is not None:
-        size = min(size, (free - CREW_LEAVES_MB) // WORKER_RAM_MB)
+        while size >= 2 and crew_ram_mb(size, settings.texture_size, faces) > free - CREW_LEAVES_MB:
+            size -= 1
     return size if size >= 2 else 0
 
 
-def _start_crew(settings: BakeSettings, threads: int) -> crew.Crew | None:
-    size = _crew_size(settings, threads)
+def _start_crew(job: _Job, threads: int) -> crew.Crew | None:
+    faces = scene_faces(job.high, job.detail)
+    size = _crew_size(job.settings, threads, faces)
     if size < 1:
         return None
+    LOG.info("%d worker processes (%d MB in all at their peak for %d triangles of ray scenes; %s MB free)", size,
+             crew_ram_mb(size, job.resolution, faces), faces, crew.free_ram_mb())
     try:
         return crew.Crew(size)
     except crew.CrewError as error:
@@ -423,17 +493,15 @@ def _start_crew(settings: BakeSettings, threads: int) -> crew.Crew | None:
         return None
 
 
-def _bake_texels_with(workers: crew.Crew, job: _Job, ring: float, report: Progress) -> _Maps:
-    """The texels shaded by the crew: the job and the maps in shared memory, each band to a worker that is
-    free."""
+def _bake_texels_with(workers: crew.Crew, job: _Job, parts: dict[str, Any], report: Progress) -> _Maps:
+    """The texels shaded by the crew: the job (``parts``, in shared memory) and the maps in shared memory, each band to
+    a worker that is free."""
     resolution = job.resolution
-    rows = CREW_BAND_ROWS
-    shared, parts = crew.share(job_parts(job, ring, rows))
     block, maps = shared_maps(job)
     maps.block = block
     try:
         workers.everyone({"job": parts, "maps": block.name})
-        answers = workers.each([{"band": index} for index in range(-(-resolution // rows))],
+        answers = workers.each([{"band": index} for index in range(-(-resolution // CREW_BAND_ROWS))],
                                lambda done, of: report(done / of, f"Baking the textures… {100 * done / of:.0f}%"))
         for answer in answers:
             maps.samples += answer["samples"]
@@ -442,18 +510,33 @@ def _bake_texels_with(workers: crew.Crew, job: _Job, ring: float, report: Progre
     except BaseException:
         maps.close()
         raise
-    finally:
-        crew.release(shared)
     return maps
 
 
-def _bake_texels(job: _Job, ring: float, threads: int, report: Progress, workers: crew.Crew | None = None) -> _Maps:
-    if workers is not None:
+def _bake_texels(job: _Job, ring: float, threads: int, report: Progress, cleanup: ExitStack
+                 ) -> tuple[_Maps, crew.Crew | None]:
+    """The texels shaded -> the maps, and the crew that shaded them (to fill them too), or None."""
+    if _crew_wanted(job.settings):
+        # The crew is sized once the bake holds the meshes, their scenes and the job's copy in shared memory, which
+        # the RAM then free has counted; what the crew adds is counted in (crew_ram_mb). Its start is not hidden
+        # behind the loading then (about a second), but the RAM it is given is there.
+        shared, parts = crew.share(job_parts(job, ring, CREW_BAND_ROWS))
         try:
-            return _bake_texels_with(workers, job, ring, report)
-        except crew.CrewError as error:
-            LOG.warning("the worker processes failed (%s): the bake is shaded in its own process", error)
-            workers.close()
+            workers = _start_crew(job, threads)
+            if workers is not None:
+                cleanup.callback(workers.close)
+                try:
+                    return _bake_texels_with(workers, job, parts, report), workers
+                except crew.CrewError as error:
+                    LOG.warning("the worker processes failed (%s): the bake is shaded in its own process", error)
+                    workers.close()
+        finally:
+            crew.release(shared)
+    return _bake_texels_here(job, ring, threads, report), None
+
+
+def _bake_texels_here(job: _Job, ring: float, threads: int, report: Progress) -> _Maps:
+    """The texels shaded in this process, in chunks on a thread pool."""
     resolution = job.resolution
     threads = min(threads, SHADE_THREADS)
     maps = _Maps(values=np.zeros((resolution * resolution, job.layout.width), dtype=np.float32),
@@ -757,10 +840,12 @@ def _write(out_dir: Path, job: _Job, encoded: _Encoded, stats: dict[str, Any], t
 
 
 def bake(high: str | Path, low: str | Path, out_dir: str | Path, settings: BakeSettings, *,
-         progress: Progress | None = None, cancelled: Callable[[], bool] | None = None,
-         threads: int | None = None) -> BakeResult:
+         detail: str | Path | None = None, progress: Progress | None = None,
+         cancelled: Callable[[], bool] | None = None, threads: int | None = None) -> BakeResult:
     """Bake ``high`` (any model instant_meshes_brush reads) onto the UVs of ``low`` (the retopo
-    OBJ, or a GLB) into ``out_dir`` (created if needed).
+    OBJ, or a GLB) into ``out_dir`` (created if needed). With ``detail`` (the model's detail
+    surface, launchers/detailfile.py) the shape and normals come from it and the paint from
+    ``high``; one that cannot be read leaves ``high`` both, and the result's warnings say so.
 
     ``progress(fraction, message)`` hears how far it is; ``cancelled()`` is asked often and
     stops the bake with BakeCancelled. Raises BakeError, with a message for the artist, when
@@ -770,24 +855,38 @@ def bake(high: str | Path, low: str | Path, out_dir: str | Path, settings: BakeS
     threads = max(1, int(threads or os.cpu_count() or 4))
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    workers = _start_crew(settings, threads)        # (their start runs beside the loading below)
+    with ExitStack() as cleanup:
+        return _bake(high, detail, low, out_dir, settings, reporter, threads, cleanup, started)
+
+
+def _detail(high: highpoly.HighPoly, detail: str | Path | None, report: Progress
+            ) -> tuple[highpoly.Shape | None, rays.Scene | None, list[str]]:
+    """The model's detail surface, when the bake is given one that can be read -> it and the high poly's paint scene
+    (None, None: the high poly is the shape), and what the artist is to be told."""
+    if detail is None:
+        return None, None, []
     try:
-        return _bake(high, low, out_dir, settings, reporter, threads, workers, started)
-    finally:
-        if workers is not None:
-            workers.close()
+        shape = highpoly.load_detail(detail, any(m.double_sided for m in high.materials), report)
+        return shape, _paint_scene(high), []       # (a scene without a pool of its own: nothing to close)
+    except BakeError as error:
+        LOG.warning("%s: the shape comes from the high poly", error)
+        return None, None, [f"{error} The bake took the model's shape from {high.name} instead, which has less "
+                            f"detail."]
 
 
-def _bake(high: str | Path, low: str | Path, out_dir: Path, settings: BakeSettings, reporter: _Reporter,
-          threads: int, workers: crew.Crew | None, started: float) -> BakeResult:
+def _bake(high: str | Path, detail_file: str | Path | None, low: str | Path, out_dir: Path, settings: BakeSettings,
+          reporter: _Reporter, threads: int, cleanup: ExitStack, started: float) -> BakeResult:
     resolution = settings.texture_size
 
     high_poly = highpoly.load(high, reporter.stage(_LOAD))
+    # Rays run on the chunk threads, so the scenes need no pool of their own.
+    detail, paint, detail_warnings = _detail(high_poly, detail_file, reporter.stage(_LOAD))
     reporter.stage(_LOAD)(0.9, "Building the ray-tracing structure…")
-    # Rays run on the chunk threads, so the scene needs no pool of its own.
-    with rays.Scene(high_poly.positions, high_poly.faces, double_sided=high_poly.double_sided) as scene:
-        LOG.info("high poly %s: %d triangles, %d materials (%.1f s)", high_poly.name, len(high_poly.faces),
-                 len(high_poly.materials), time.perf_counter() - started)
+    with _shape_scene(detail or high_poly.shape) as scene:
+        LOG.info("high poly %s: %d triangles, %d materials; shape from %s (%.1f s)", high_poly.name,
+                 len(high_poly.faces), len(high_poly.materials),
+                 f"the detail surface, {len(detail.faces)} triangles" if detail is not None else "the high poly",
+                 time.perf_counter() - started)
         prepare = reporter.stage(_PREPARE)
         prepare(0.0, "Preparing the low poly…")
         low_poly = lowpoly.prepare(low, scene, resolution=resolution, repack_uvs=settings.repack_uvs,
@@ -808,7 +907,7 @@ def _bake(high: str | Path, low: str | Path, out_dir: Path, settings: BakeSettin
         # Dragon, whose d is small; under 1 % of a bake.
         own = rays.Scene(mesh.positions, mesh.faces) if CAGE_STOPS_AT_PARTS or CAGE_LEAVES_CLAIMED else None
         job = _Job(
-            settings=settings, mesh=mesh, high=high_poly, scene=scene,
+            settings=settings, mesh=mesh, high=high_poly, detail=detail, scene=scene, paint=paint,
             parts=own if CAGE_STOPS_AT_PARTS else None, claims=own if CAGE_LEAVES_CLAIMED else None,
             distance=distance,
             ao_distance=ao_percent / 100.0 * scene.diag,
@@ -820,7 +919,7 @@ def _bake(high: str | Path, low: str | Path, out_dir: Path, settings: BakeSettin
         ring = settings.ring if settings.ring is not None else low_poly.ring
         LOG.info("low poly: %s; ray distance %.3f%% of the size; ring %g px (%.1f s)", low_poly.stats,
                  100 * distance / scene.diag, ring, time.perf_counter() - started)
-        maps = _bake_texels(job, ring, threads, reporter.stage(_BAKE), workers)
+        maps, workers = _bake_texels(job, ring, threads, reporter.stage(_BAKE), cleanup)
         LOG.info("texels baked: %d samples, %d missed, %d by the fallback (%.1f s)", maps.samples, maps.misses,
                  maps.fallbacks, time.perf_counter() - started)
 
@@ -837,7 +936,7 @@ def _bake(high: str | Path, low: str | Path, out_dir: Path, settings: BakeSettin
         maps.close()
     miss_fraction = maps.misses / maps.samples
     gap_measured.result()
-    warnings = [*high_poly.warnings, *low_poly.warnings]
+    warnings = [*high_poly.warnings, *detail_warnings, *low_poly.warnings]
     if miss_fraction > MISS_WARNING:
         warnings.append(f"{100 * miss_fraction:.1f}% of the low poly found no high-poly surface within the ray "
                         f"distance ({100 * distance / scene.diag:.2f}% of the model's size); those spots were "
@@ -851,6 +950,7 @@ def _bake(high: str | Path, low: str | Path, out_dir: Path, settings: BakeSettin
         "miss_fraction": miss_fraction,
         "fallback_fraction": maps.fallbacks / maps.samples,
         "high_triangles": int(len(high_poly.faces)),
+        "detail_triangles": int(len(detail.faces)) if detail is not None else None,
         **{key: low_poly.stats[key] for key in ("triangles", "polygons", "vertices", "render_vertices",
                                                 "flipped_triangles",
                                                 "dropped_triangles", "untextured_triangles",

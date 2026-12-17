@@ -27,17 +27,17 @@ import { h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { ACTIVE_JOB, boxesOf, getProp, jobFor, projectId, store } from '../store.js';
 import { queueSettings, replaceProp, startJob } from '../actions.js';
-import { field, segmented, spinner } from '../controls.js';
+import { field, segmented } from '../controls.js';
 import { attempt, confirmDialog, modal, toastError } from '../ui.js';
 import {
   INPUTS_KEY, afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn,
-  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, showConfigFile, stageJob, statsBlock, thumbUrl, toolGate,
+  figure, focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, popStageButton, pressStage, showConfigFile,
+  stageButton, stageJob, statsBlock, thumbUrl, toolGate,
 } from './common.js';
 import {
   OMNI_BOLDNESS, TAKEN_OFF, meshTextured, omniBatch, omniBoldness, omniChosen, omniDetailAsked, omniDetailMade, omniDetailPair, omniFront, omniOwn, omniRepaints, omniStatus, omniTakeOff,
   omniTakenOff, omniTextured, omniViews, omniViewsEye, omniViewsHidden, omnitextureFresh, tileable,
 } from './rules.js';
-import { ring } from '../shell/anim.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import { livePreview } from './images.js';
 import { createFadeSlider } from './fadeslider.js';
@@ -45,8 +45,9 @@ import { fasterSwitch } from './faster.js';
 import { createMaskBar, renameModels, tookOff } from './maskbar.js';
 import { createExamplesBox } from './omniexamples.js';
 
-const INTRO = 'Pick “Include” on each prop on the left that needs Omni-Texture. Click a prop to look at it: you can '
-  + 'also paint on it, or mask a part and have only that painted again, without choosing it.';
+const INTRO = 'Pick “Include” on each prop on the left that needs Omni-Texture, then press “Omni-Texture the chosen” '
+  + 'at the lower left. Click a prop to look at it: you can also paint on it, or mask a part and have only that painted '
+  + 'again, without choosing it.';
 const TICK = 'Pick “Include” on its tile on the left to choose it for Omni-Texture.';
 // The choice on a prop's tile (tileChoice).
 const SKIP = 'skip';
@@ -58,6 +59,8 @@ const VIEWS_EYE = {
   show: 'Show the painted views on the model again',
 };
 const REPAINT_EYE = { hide: 'Hide this repaint: the model shows what is under it', show: 'Show this repaint on the model again' };
+// In the question before every chosen prop is painted again: the way to paint one of them again.
+const ONE_AGAIN = 'To paint only one of them again, press “OmniTex it again” in its panel on the right instead.';
 // The side panel's button: the whole Omni-Texture anew, or - while something is masked - the mask alone.
 const AGAIN = {
   words: 'OmniTex it again',
@@ -302,34 +305,41 @@ async function showInputs(prop, shown) {
 
 /**
  * The button that starts the job for the chosen props (rules.omniBatch); "… again" once every chosen prop has a fresh
- * Omni-Texture (asked first: they are painted anew). Hidden while Omni-Texture can't run here (the viewport says why).
+ * Omni-Texture (asked first: they are painted anew; pressed it is, whatever the answer, so the panel's buttons for one
+ * prop show). Hidden while Omni-Texture can't run here (the viewport says why).
  * before(): waited for just before the job is asked for (the hand paint of the prop shown goes into its files).
  */
 function goButton({ before = null } = {}) {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ot-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary ot-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('ot-go', () => go(), {
+    // None of the included can be painted, a tile still offers "Include", and nothing else holds it (a job at work):
+    // the pointer on it rings the tiles.
+    waitsForTiles: () => !starting && !working() && canRun() && !omniBatch(boxesOf(), liveDeps(), { again: true }).length
+      && boxesOf().some((b) => canChoose(b) && !omniChosen(b)),
+  });
 
   async function go() {
     if (starting) return;
     const deps = liveDeps();
     let ids = omniBatch(boxesOf(), deps).map((b) => b.id);
+    pressStage('omnitexture');
     if (!ids.length) {
       ids = omniBatch(boxesOf(), deps, { again: true }).map((b) => b.id);
       if (!ids.length || !(await confirmDialog({
         title: `Omni-Texture ${plural(ids.length, 'prop')} again?`, ok: 'Paint them again',
         message: 'Every chosen prop has its Omni-Texture already. Painting them again replaces it with a new one; '
-          + 'what you painted or had painted again on them stays on top.',
-      }))) return;
+          + `what you painted or had painted again on them stays on top. ${ONE_AGAIN}`,
+      }))) {
+        render();
+        return;
+      }
     }
     starting = true;
     sync();
     await before?.();
     await attempt(() => startJob('omnitexture', ids));
     starting = false;
-    sync();
+    render();             // (the panel too: its buttons for this prop show from the press on, started or not)
   }
 
   function sync() {
@@ -342,16 +352,10 @@ function goButton({ before = null } = {}) {
     const busy = starting || (!todo.length && working());
     const n = todo.length || again.length;
     btn.disabled = busy || !n;
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'OmniTexturing…' : todo.length || !again.length ? 'Omni-Texture the chosen'
-      : 'Omni-Texture the chosen again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'sparkles';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('sparkles'));
-    }
+    btn.show({
+      words: busy ? 'OmniTexturing…' : todo.length || !again.length ? 'Omni-Texture the chosen' : 'Omni-Texture the chosen again',
+      icon: 'sparkles', count: n, busy,
+    });
     btn.title = busy ? 'The chosen props are being painted. Their tiles say how far each one is.'
       : n ? `Qwen-Image 2.1 paints a new colour texture for ${plural(n, 'chosen prop')}, from a few sides each.`
         : boxesOf().some((b) => omniChosen(b) && !omniFront(b))
@@ -381,7 +385,7 @@ function buildIntro() {
   const el = h('div', { class: 'sv sv-omnitexture sv-single' }, stage);
   let shown = null;
   return {
-    key: 'intro', el, go,
+    key: 'intro', el,
     update() {
       const run = canRun();
       const key = run ? 'choose' : `cant|${toolGate('omnitexture').text}`;
@@ -748,14 +752,16 @@ function buildProp(prop) {
       againBtn.classList.toggle('ghost', !masking);
     }
     // "Render Masked" for whatever is masked - on a prop's own 3D model too -, else the whole Omni-Texture anew
-    // for a chosen prop that has one.
+    // for a chosen prop that has one; that and the button beside it are for this prop alone, so they wait for a
+    // press of "Omni-Texture the chosen" (common.forOneShows).
     const idle = !jobFor('omnitexture', id) && canRun();
-    const chosen = omniChosen(p);
-    againBtn.hidden = !idle || !(masking || (chosen && omniTextured(p)));
+    const forOne = omniChosen(p) && forOneShows('omnitexture', go.offered());
+    againBtn.hidden = !idle || !(masking || (forOne && omniTextured(p)));
     againBtn.disabled = starting || (masking ? mask.working() : !omniFront(p));
     const kind = omniDetailAsked(p);
     const own = OWN[kind];
-    ownBtn.hidden = !idle || masking || !chosen || !own || !meshTextured(p);    // (no texture of its own: nothing to make finer)
+    // (no texture of its own: nothing to make finer)
+    ownBtn.hidden = !idle || masking || !forOne || !own || !meshTextured(p);
     if (own) {
       const ready = detailReady(kind);
       ownWords.textContent = own.words;
@@ -954,11 +960,11 @@ function buildProp(prop) {
     heading.set(p, !canRun() ? '' : chosen ? 'Chosen for Omni-Texture' : 'Not chosen: keeps its own texture',
       thumbUrl(p, 'omnitexture') || thumbUrl(p, 'mesh')
       || (p.images?.chosen ? thumbUrl(p, 'images') || boxFile(p, p.images.chosen, 'images') : null));
+    go.sync();
     syncAgain();
     gate.sync();
     error.sync(p);
     busy.sync(p, wholeJob() ? HELD : '');
-    go.sync();
     syncMask(p);
     given.el.hidden = !canRun();
     given.update(p);
@@ -970,7 +976,7 @@ function buildProp(prop) {
   }
 
   return {
-    key: id, el, go,
+    key: id, el,
     update(p) {
       renderMedia(p);
       renderResult(p);
@@ -1062,7 +1068,7 @@ export default {
     queueSettings(id, 'omnitexture', { chosen });
     if (!chosen) return;
     render();           // (the first prop chosen takes the viewport: its view has the button)
-    ring(view?.go);     // what the pick is for: the button that paints the chosen props
+    popStageButton(host);     // what the pick is for: the button that paints the chosen props
   },
 
   /** Qwen-Image 2.1 starts early only while a chosen prop waits for its Omni-Texture (most props never come here). */

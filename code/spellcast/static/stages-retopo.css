@@ -76,15 +76,8 @@
 .rt-variant-check .spinner { width: 12px; height: 12px; border-width: 2px; }
 
 /* "Retopo All", in the viewport's lower-left corner, over the busy layer like Donate, which steps up. */
-.sv-stagebox > .rt-go {
-  position: absolute; left: 12px; bottom: 10px; z-index: 6; height: 42px; padding: 0 14px 0 12px; gap: 8px;
-  font-size: 14px; font-weight: 650; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-}
+.sv-stagebox > .rt-go { position: absolute; left: 12px; bottom: 10px; z-index: 6; }
 .sv-stagebox:has(> .rt-go) > .btn.donate { bottom: 62px; }
-.rt-glyph { display: grid; place-items: center; }
-.rt-glyph .icon { width: 18px; height: 18px; }
-.rt-glyph .spinner { width: 16px; height: 16px; border-width: 2px; }
-.btn.rt-go.working:disabled { opacity: 0.85; cursor: progress; }
 
 @media (max-width: 860px) {
   .sv-retopo { grid-template-rows: auto minmax(420px, 1fr); }

@@ -460,6 +460,17 @@ def test_the_passes_a_refinement_runs_are_the_hubs() -> None:
                     for mesh in meshes]
 
 
+def test_the_high_poly_detail_of_a_new_prop_is_the_hubs() -> None:
+    """The 3D stage's High-poly detail of a prop that has none saved is half a million triangles: the hub's one value
+    (projects.DEFAULT_DETAIL, a new prop's setting), which the page's slider starts from (rules.js DEFAULT_DETAIL)."""
+    from spellcast.projects import DEFAULT_DETAIL, STAGE_DEFAULTS
+
+    run = _node("--input-type=module", "-e",
+                f"import {{ DEFAULT_DETAIL }} from {json.dumps(RULES.as_uri())};\nconsole.log(DEFAULT_DETAIL);")
+    assert run.returncode == 0, run.stderr
+    assert int(run.stdout) == DEFAULT_DETAIL == STAGE_DEFAULTS["mesh"]["settings"]["decimation_target"] == 500_000
+
+
 def test_the_refiner_and_its_stages_are_the_hubs() -> None:
     """rules.js REFINERS / DEFAULT_REFINER / DIRECT3D_WAYS / direct3dStages / refinedBy == projects.REFINERS /
     DEFAULT_REFINER / DIRECT3D_WAYS / direct3d_stages / refined_by, for each way and grid and for records with and
@@ -590,6 +601,40 @@ def test_the_side_a_refinement_reads_is_the_hubs() -> None:
                                                                 "front", "back"]
     assert [refine_side(mesh, True) for mesh in meshes[-4:]] == ["front", "back", "front", "back"]
     assert {refine_side(mesh, False) for mesh in meshes} == {"front"}, "no picture of its back: its front, always"
+
+
+def test_a_model_made_from_the_front_alone_is_refined_by_the_back_view_the_page_marks(tmp_path: Path) -> None:
+    """A model made from the front view alone, refined once by its front: the page marks the Back slot as the next
+    (rules.js frontOnly and refineSide over the slots the hub fills: adapters/omnitexture.py examples_shown) where the
+    job reads the back (projects.front_only, refine_side over adapters/pixal3d.py back_picture) - the prop's own back
+    view, whole or sliced out of a sheet -, and neither while the views are not those the model was made from."""
+    from spellcast.adapters import omnitexture, pixal3d
+    from spellcast.projects import mesh_source, refine_side
+
+    for rel in ("images/0001.png", "images/0002.png", "images/0003.png", "mesh/views/0_front.png"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"picture")
+    pair = [{"view": "front", "src": "images/0001.png", "rect": None}, {"view": "back", "src": "images/0002.png", "rect": None}]
+    sheet = [{"view": "front", "src": "images/0001.png", "rect": [0, 0, 32, 32]},
+             {"view": "back", "src": "images/0001.png", "rect": [32, 0, 32, 32]}]
+
+    def box(views: list[dict[str, Any]], chosen: str = "images/0001.png",
+            made_of: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {"id": "p_000001", "images": {"chosen": chosen, "views": views},
+                "mesh": {"glb": "mesh/mesh.glb", "source": mesh_source({"chosen": "images/0001.png", "views": made_of or views}),
+                         "stats": {"mode": "single", "views": 1}, "refined": {"passes": [1536], "sides": ["front"]}},
+                "omnitexture": {"settings": {}}}
+
+    boxes = [box(pair), box(sheet), box(pair, chosen="images/0003.png"),
+             box([pair[0], {"view": "back", "src": "images/0003.png", "rect": None}], made_of=pair)]
+    shows = [any(e["side"] == "back" for e in omnitexture.examples_shown(tmp_path, b)) for b in boxes]
+    script = (f"import {{ frontOnly, refineSide }} from {json.dumps(RULES.as_uri())};\n"
+              f"const boxes = {json.dumps(boxes)}, shows = {json.dumps(shows)};\n"
+              f"console.log(JSON.stringify(boxes.map((b, i) => [frontOnly(b), refineSide(b, shows[i])])));")
+    run = _node("--input-type=module", "-e", script)
+    assert run.returncode == 0, run.stderr
+    hub = [[front_only(b), refine_side(b["mesh"], pixal3d.back_picture(b, tmp_path) is not None)] for b in boxes]
+    assert json.loads(run.stdout) == hub == [[True, "back"], [True, "back"], [False, "front"], [False, "front"]]
 
 
 _ST = "omnitexture/ot_002/omnitexture.glb"

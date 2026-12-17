@@ -45,10 +45,11 @@ import httpx
 
 from .. import gpu, paths
 from ..install import models
-from ..projects import (DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES,
-                        REFINE_UNSEEN, REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, direct3d_stages,
-                        effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, parked, refine_passes,
-                        refine_side, refine_textured, refined_after, refinements, tileable_prop)
+from ..projects import (DEFAULT_DETAIL, DEFAULT_DIRECT3D_WAY, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN,
+                        DEFAULT_REFINER, DIRECT3D_WAYS, GEOMETRIES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_UNSEEN,
+                        REFINERS, UNREFINED, VIEW_NAMES, VIEW_ORDER, ProjectError, detail_of, direct3d_stages,
+                        effective_views, front_given, mesh_fresh, mesh_geometry, mesh_source, model_detail, parked,
+                        refine_faces, refine_passes, refine_side, refine_textured, refined_after, refinements, tileable_prop)
 from .base import (PROP_CANCELLED, RESTING, WAITING, WORKING, BatchContext, BatchItem, LaunchSpec, StageError,
                    ToolAdapter, ToolNeedsRestart)
 
@@ -130,7 +131,8 @@ def back_picture(prop: dict[str, Any], prop_dir: Path) -> tuple[Path, list[int] 
     """The picture of the prop's back that Hi3D reads a refinement's shape by, and the part of it that shows the back
     ([x, y, w, h]; None: all of it); None for a prop without one. It is what the page's Back slot shows
     (omnitexture.examples_shown): the picture the artist gave, else the prop's own back view - as Images has it, the
-    slice the 3D generator takes (its framed copy in mesh/views is written anew by the job that would read it)."""
+    slice the 3D generator takes (the framed copy in mesh/views a model made from the views shows is written anew by
+    the job that would read it), also for a model made from the front view alone (projects.front_only)."""
     from . import omnitexture       # not at the top: omnitexture imports procman, which imports the adapters
 
     shown = next((e for e in omnitexture.examples_shown(prop_dir, prop) if e["side"] == "back"), None)
@@ -191,6 +193,10 @@ class Pixal3DAdapter(ToolAdapter):
                                                           or settings["refine_unseen"] not in REFINE_UNSEEN):
             raise StageError("A refinement keeps or redraws what its picture does not show. Reload the page and pick "
                              "again.")
+        if settings.get("refine_faces") is not None and (settings.get("refine") is not True
+                                                         or not refine_faces(settings["refine_faces"])):
+            raise StageError(f"A refined model has {REFINE_FACES_MIN:,} to {REFINE_FACES_MAX:,} triangles. Reload the "
+                             "page and set it again.")
 
     # ---- process lifecycle ----------------------------------------------
     def launch_spec(self, port: int, settings: dict[str, Any]) -> LaunchSpec:
@@ -257,6 +263,7 @@ class Pixal3DAdapter(ToolAdapter):
         finally:
             for prop_id, request in requests.items():
                 _remove(request.partial)        # of a prop that was not made: a made one's is mesh.glb by now
+                _remove(detail_of(request.partial))
                 _tidy_deleted(props[prop_id], request)
 
     async def _multiview_ready(self, ctx: BatchContext) -> bool:
@@ -316,7 +323,7 @@ class Pixal3DAdapter(ToolAdapter):
                 "image_path": image,
                 "seed": seed,
                 "resolution": int(params.get("resolution", 1536)),
-                "decimation_target": int(params.get("decimation_target", 300_000)),
+                "decimation_target": int(params.get("decimation_target", DEFAULT_DETAIL)),
                 "texture_size": int(params.get("texture_size", 4096)),
                 # the views Pixal3D takes, the front first; views_dir: where it keeps the framed pictures it
                 # made of them (what the model saw)
@@ -332,13 +339,20 @@ class Pixal3DAdapter(ToolAdapter):
                              "texture size of this prop in 3D.") from None
         if params.get("refine"):
             body.update(self._refining(prop, params, prop_dir))
+        # the samplers' steps the job's project sets for the model that makes the shape (projects.job_steps); none
+        # named: its own count
+        steps = (params.get("steps") or {}).get(body["geometry"])
+        if steps is not None:
+            body["steps"] = steps
         out = prop_dir / "mesh" / "mesh.glb"
         out.parent.mkdir(parents=True, exist_ok=True)
-        for stale in out.parent.glob("mesh.*.partial.glb"):   # left over if the hub was closed mid-run
-            _remove(stale)
-        # Pixal3D writes next to the final file; the old mesh stays until the new one is complete.
+        for stale in (*out.parent.glob("mesh.*.partial.glb"), *out.parent.glob(detail_of("mesh.*.partial.glb"))):
+            _remove(stale)                                     # left over if the hub was closed mid-run
+        # Pixal3D writes next to the final file; the old mesh stays until the new one is complete. So does the
+        # model's detail surface (detail_of): the full-detail triangles beside the GLB, for its refinements and bake.
         partial = out.with_name(f"mesh.{uuid.uuid4().hex[:8]}.partial.glb")
         body["out_path"] = str(partial.resolve())
+        body["detail_path"] = str(detail_of(partial).resolve())
         return _Request(body, out, partial, warning)
 
     @staticmethod
@@ -350,8 +364,10 @@ class Pixal3DAdapter(ToolAdapter):
         refinement's turn is the back's (projects.refine_side), the prop's picture of its back (back_picture;
         shape_back: Hi3D gets the model turned to face it); else the Front picture the artist gave, or none named - the
         prop's own. What that picture does not show is kept as the model has it, or redrawn, as the job's
-        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The artist's own model is its texture
-        picture's source too: Pixal3D draws it (refine_imported) -
+        "refine_unseen" says (projects.REFINE_UNSEEN; refine_keep_unseen). The refined part is reduced as finely as a
+        model of the job's "refine_faces" triangles (the stage's default where it names none), never by the 3D stage's
+        High-poly detail, which measures a model that stage makes (projects.DEFAULT_REFINE_FACES). The artist's own
+        model is its texture picture's source too: Pixal3D draws it (refine_imported) -
         from the four sides where the prop's settings say so (refine_all_round). StageError where there is no model, or
         the artist's own has no Front picture."""
         made = prop.get("mesh") or {}
@@ -372,6 +388,12 @@ class Pixal3DAdapter(ToolAdapter):
                if refiner == "direct3d" else {"geometry": "hi3d", "refine_passes": list(passes)})
         own = {"image_path": str(model.resolve()), "refine_imported": True,
                "refine_all_round": params.get("refine_all_round") is True} if made.get("imported") else {}
+        # The model's detail surface is what is refined where it has one (projects.model_detail: none for a sculpted
+        # model or an older one); the artist's own model is fitted into the cube from its own file (own_model).
+        detail = model_detail(made)
+        detail_file = prop_dir / detail if detail and not made.get("imported") else None
+        if detail_file is not None and detail_file.is_file():
+            own["refine_detail"] = str(detail_file.resolve())
         back = back_picture(prop, prop_dir)
         if refine_side(made, back is not None) == "back":
             shape = {"shape_picture": str(back[0].resolve()), "shape_rect": back[1], "shape_back": True}
@@ -380,6 +402,7 @@ class Pixal3DAdapter(ToolAdapter):
         else:                           # (the prop's own front: the picture, or the first view, its model was made from)
             shape = {}
         return {"resolution": passes[-1], **how,
+                "decimation_target": int(params.get("refine_faces", DEFAULT_REFINE_FACES)),
                 "textured": refine_textured(made) and params.get("textured") is not False,
                 "refine_from": str(model.resolve()),
                 "refine_keep_unseen": params.get("refine_unseen", DEFAULT_REFINE_UNSEEN) == "keep", **own, **shape,
@@ -403,11 +426,19 @@ class Pixal3DAdapter(ToolAdapter):
                  "views": _count(result.get("views"), used),
                  "mode": result["mode"] if result.get("mode") in MODES else "multi" if used > 1 else "single",
                  "warning": " ".join(warnings) or None,
-                 "ss_retries": _count(result.get("ss_retries"), 0)}
+                 "ss_retries": _count(result.get("ss_retries"), 0),
+                 # the samplers' steps where the project set them (else the model's own count: not noted)
+                 **({"steps": request.body["steps"]} if "steps" in request.body else {})}
         patch = {"glb": f"mesh/{request.out.name}", "source": mesh_source(prop.get("images") or {}), "stats": stats,
                  "geometry": request.body["geometry"],
                  # (as Pixal3D says it made it: one that knows no such choice made the texture)
                  "textured": result.get("textured") is not False}
+        # Its detail surface, where Pixal3D wrote one (_complete put it beside the model); none for a model whose
+        # surface could not be written, or a Pixal3D of before them: the model's GLB is its shape then.
+        detail = request.out.parent / detail_of(request.out.name)
+        faces = result.get("detail_faces")
+        patch["detail"] = {"file": f"mesh/{detail.name}", "faces": faces} \
+            if isinstance(faces, int) and not isinstance(faces, bool) and faces > 0 and detail.is_file() else None
         if request.body.get("refine_from"):
             # The model stays the one its geometry made - or the artist's own, with its import's record and source -,
             # refined: the model that was refined is parked beside the new one (_complete kept its file), with the
@@ -623,7 +654,12 @@ class Pixal3DAdapter(ToolAdapter):
                 if request.body.get("refine_from"):
                     current = refinements(item.prop.get("mesh") or {})[1]
                     shutil.copy2(request.body["refine_from"], request.out.parent / parked(current))
+                    # ... with its detail surface, where it has one (moved: the new model's takes its place)
+                    _move(detail_of(Path(request.body["refine_from"])), detail_of(request.out.parent / parked(current)))
                 os.replace(request.partial, request.out)
+                # The new model's detail surface where Pixal3D wrote one; else none is left of the model before.
+                if not _move(detail_of(request.partial), detail_of(request.out)):
+                    _remove(detail_of(request.out))
             except OSError:
                 raise StageError(f"Could not save mesh/{request.out.name}: it may be open in another program. "
                                  "Close it and try again.") from None
@@ -725,7 +761,8 @@ def _tidy_deleted(item: BatchItem, request: _Request) -> None:
     deleted = item.prop_dir.parents[1] / "deleted"
     if not deleted.is_dir():
         return
-    for gone in deleted.glob(f"*/mesh/{request.partial.name}"):
+    for gone in (*deleted.glob(f"*/mesh/{request.partial.name}"),
+                 *deleted.glob(f"*/mesh/{detail_of(request.partial.name)}")):
         _remove(gone)
     try:
         orphan = (item.prop_dir.is_dir() and any(deleted.glob(f"{item.prop_id}_*"))
@@ -743,6 +780,16 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass   # Pixal3D is still writing it (the hub stopped waiting); the next run removes it
+
+
+def _move(path: Path, to: Path) -> bool:
+    """A file given another name (replacing what had it) -> whether it moved: False where there is none to move (or
+    another program holds it: then nothing changed)."""
+    try:
+        os.replace(path, to)
+        return True
+    except OSError:
+        return False
 
 
 def _remove_dir(path: Path) -> None:

@@ -133,6 +133,34 @@ export function seedInput(value, onChange, { randomMeansMinusOne = true, max = N
   return h('div', { class: 'seed' }, input, dice);
 }
 
+/**
+ * A whole number with a default of its own: set(value, { default, min, max }) shows it, "(default)" beside it while it
+ * is the default; onChange(n) with n clamped to min..max, or null where it is the default or emptied.
+ */
+export function countInput(onChange) {
+  let range = { default: 0, min: 0, max: 0 };
+  const input = h('input', { class: 'input count', type: 'number', step: 1, inputmode: 'numeric' });
+  const note = h('span', { class: 'hint count-note' });
+  const show = (n) => {
+    input.value = String(n);
+    note.textContent = n === range.default ? '(default)' : `(default ${range.default})`;
+  };
+  input.addEventListener('change', () => {
+    const n = parseInt(input.value.trim(), 10);
+    const count = Number.isNaN(n) ? range.default : Math.min(range.max, Math.max(range.min, n));
+    show(count);
+    onChange(count === range.default ? null : count);
+  });
+  const el = h('div', { class: 'count-input' }, input, note);
+  el.set = (value, given) => {
+    range = given;
+    Object.assign(input, { min: given.min, max: given.max, placeholder: String(given.default) });
+    if (document.activeElement !== input) show(value);
+  };
+  el.input = input;
+  return el;
+}
+
 export function progressBar(fraction) {
   const fill = h('span', { class: 'progress-fill' });
   const el = h('div', { class: 'progress' }, fill);

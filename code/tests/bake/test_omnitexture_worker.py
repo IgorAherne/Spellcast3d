@@ -1457,13 +1457,96 @@ def test_a_pictures_tone_is_read_per_colour_from_texels_two_pictures_share() -> 
 
 def test_a_channel_without_any_light_leaves_the_tone_table_whole() -> None:
     """Two pictures of a surface that has no green and no blue at all (a saturated red): those channels have no
-    ratio between the pictures. They are left as they are, and the red is still matched."""
+    ratio between the pictures. They change as the red does, and the red is matched."""
     theirs = np.tile(np.array([[200, 0, 0]], np.uint8), (3000, 1))
     ours = np.tile(np.array([[190, 0, 0]], np.uint8), (3000, 1))
     table = ot_tone.tone_table(theirs, ours)
     assert table is not None and np.isfinite(table).all()
-    assert (table[-1, -1, -1, 1:] == 1.0).all(), "a colour no pair was near: green and blue as they are"
+    assert (table[-1, -1, -1, 1:] == table[-1, -1, -1, 0]).all(), "a colour no pair was near: one change, its hue kept"
     assert ot_tone.recolour(np.array([[200, 0, 0]], np.uint8), table)[0].tolist() == [190, 0, 0]
+
+
+def many_of(rng: np.random.Generator, colour: tuple[int, int, int], n: int = 6000) -> np.ndarray:
+    """`n` texels of a colour (bytes), each channel a few levels off it."""
+    return np.clip(np.array(colour) + rng.integers(-3, 4, (n, 3)), 0, 255).astype(np.uint8)
+
+
+# A model of one strong colour, in two pictures (the later one's colour, the earlier ones'): the channels it has
+# light in a tenth of their level apart, the nearly dark ones 18 levels - next to nothing to the eye, and several
+# times the light.
+ONE_COLOUR = {"green": ((70, 130, 30), (62, 118, 12)), "red": ((150, 34, 30), (136, 16, 12)),
+              "blue": ((30, 70, 140), (12, 62, 128))}
+
+
+@pytest.mark.parametrize("name", list(ONE_COLOUR))
+def test_a_nearly_dark_channel_does_not_keep_two_pictures_apart(name: str) -> None:
+    """_comparable: a model of one strong colour has next to no light in the other channels, and the few levels
+    two pictures of it differ by there are a ratio past AGREE_LIMIT. That says nothing of whether they show one
+    thing: the pictures are matched by the channels that have light, and a nearly dark one changes as their light
+    does - not by its own ratio, which would tint what the later picture shows in another colour."""
+    theirs, ours = ONE_COLOUR[name]
+    rng = np.random.default_rng(11)
+    table = ot_tone.tone_table(many_of(rng, theirs), many_of(rng, ours))
+    assert table is not None, "matched"
+    lit = ot_tone._linear(np.array(theirs, np.uint8)) >= ot_tone.AGREE_WEAK * ot_tone._linear(np.uint8(max(theirs)))
+    assert 1 <= np.count_nonzero(lit) < 3
+    light = lambda colour: float(ot_tone._linear(np.array(colour, np.uint8))[lit] @ ot_tone.LUMA[lit])
+    kept = (light(ours) / light(theirs)) ** (1 / ot_tone.GAMMA)        # the levels' change with that of the light
+    got, grey = ot_tone.recolour(np.array([theirs, (180, 180, 180)], np.uint8), table).astype(int)
+    assert np.abs(got - ours)[lit].max() <= 2, f"the channels with light, brought to the earlier pictures': {got}"
+    assert np.abs(got - np.array(theirs) * kept)[~lit].max() <= 1, f"the nearly dark ones, as the light: {got}"
+    assert np.ptp(grey) <= 6 and np.abs(grey - 180 * kept).max() <= 6, f"a grey detail stays grey: {grey}"
+
+
+def test_pictures_of_one_strong_colour_that_differ_are_still_not_matched() -> None:
+    """What keeps two pictures that do not show one thing from being matched holds for a model of one strong
+    colour too: another exposure altogether, a channel that is dark in one of them alone (a green against a
+    teal), and pictures that differ from texel to texel as two paintings of one thing do not."""
+    theirs, ours = ONE_COLOUR["green"]
+    rng = np.random.default_rng(11)
+    later = many_of(rng, theirs)
+    assert ot_tone.tone_table(later, many_of(rng, ours)) is not None
+    assert ot_tone.tone_table(later, many_of(rng, (96, 178, 14))) is None, "twice the light"
+    assert ot_tone.tone_table(many_of(rng, (70, 130, 110)), many_of(rng, ours)) is None, "blue in one of them alone"
+    other = np.clip(np.array(ours) * rng.choice((0.45, 1.0, 1.9), (len(later), 1)), 0, 255).astype(np.uint8)
+    assert ot_tone.tone_table(later, other) is None, "not one thing texel by texel"
+
+
+def test_pictures_with_light_in_every_channel_are_compared_as_they_are() -> None:
+    """A picture's blue and grey against another's: no channel is nearly dark on that surface, so the pairs are
+    compared channel by channel as they come, and each colour comes out with its own channels' change (the
+    figures: that comparison's, and none of them near AGREE_LIMIT)."""
+    rng = np.random.default_rng(3)
+    blue, grey, skin = (61, 112, 165), (77, 84, 89), (225, 176, 147)
+    theirs = np.concatenate([many_of(rng, blue), many_of(rng, grey)])
+    ours = np.concatenate([many_of(rng, (58, 100, 144)), many_of(rng, (75, 80, 86))])
+    odd = rng.choice(len(ours), len(ours) // 20, replace=False)
+    ours[odd] = np.array([(250, 250, 250), (10, 10, 10)], np.uint8)[rng.integers(0, 2, len(odd))]
+    a, b = ot_tone._linear(ours), ot_tone._linear(theirs)
+    given = ot_tone._comparable(a, b, np.ones(len(a), bool))
+    assert given[0] is a and given[1] is b, "the very pairs"
+    table = ot_tone.tone_table(theirs, ours)
+    assert ot_tone.AGREE_LIMIT[0] < float(table.min()) < float(table.max()) < ot_tone.AGREE_LIMIT[1]
+    probes = np.array([blue, grey, skin, (128, 128, 128), (30, 200, 90)], np.uint8)
+    assert ot_tone.recolour(probes, table).tolist() == [[58, 101, 146], [75, 79, 83], [217, 161, 131],
+                                                        [124, 117, 114], [29, 183, 80]]
+
+
+@pytest.mark.parametrize("brighter", [True, False])
+def test_pictures_a_tone_apart_are_matched_whichever_of_them_is_the_brighter(brighter: bool) -> None:
+    """AGREE_LIMIT, one figure both ways: a picture with 1.68 times another's light, or 1 / 1.68 of it, is matched
+    and brought all the way to it; with 1.75 times, or 1 / 1.75, the two are not matched."""
+    rng = np.random.default_rng(7)
+    base = np.array((120, 110, 100)) * rng.uniform(0.7, 1.2, (6000, 1))
+    assert 1 / ot_tone.AGREE_LIMIT[0] == pytest.approx(ot_tone.AGREE_LIMIT[1])
+    for apart, matched in ((1.68, True), (1.75, False)):
+        lighter = base * apart ** (1 / ot_tone.GAMMA)
+        theirs, ours = (ot_tone.to_bytes(levels) for levels in ((base, lighter) if brighter else (lighter, base)))
+        table = ot_tone.tone_table(theirs, ours)
+        assert (table is not None) == matched, apart
+        if matched:
+            wanted = apart if brighter else 1 / apart
+            assert np.abs(table / wanted - 1.0).max() < 0.004, "the whole difference, not cut short at the limit"
 
 
 def test_a_later_picture_goes_on_in_the_earlier_ones_tone_whatever_its_background(
@@ -1505,6 +1588,30 @@ def test_a_later_picture_goes_on_in_the_earlier_ones_tone_whatever_its_backgroun
     for label in ("white", "black"):
         assert seen[label][1] == pairs and np.array_equal(seen[label][0], side), label
     assert seen["apart"][1] == 0 and (seen["apart"][0] == later).all(), "told to leave them: its own colour"
+
+
+def test_a_later_picture_of_one_strong_colour_goes_on_in_the_earlier_ones_tone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The box's front and back painted green, then the front right view in a lighter green with a few levels more
+    of blue, a channel that green has next to no light in: the worker matches the later picture all the same, and
+    the side face - the front right picture's alone - comes out in the first pictures' green."""
+    monkeypatch.setattr(ot_tone, "AGREE_PAIRS", 500)                # (the box's faces are small: 128 px of texture)
+    later, first = ONE_COLOUR["green"]
+    work = tmp_path / "work"
+    work.mkdir()
+    prop = w.Prop(box(tmp_path / "box.glb"), work, SIZE, 3)
+    try:
+        for k in (0, 1):
+            prop.view(k)
+            prop.project(k, solid(work / f"{k}.png", first))
+        prop.view(2)
+        prop.project(2, solid(work / "2.png", later))
+        side = prop.paint[centre_texels(prop, "+X")].astype(int)
+        assert prop.matched[prop.sheet_of[2]] > 500, "matched"
+        assert np.abs(side - first)[:, :2].max() <= 2, "the side face in the first pictures' green"
+        assert np.abs(side[:, 2] - later[2]).max() <= 4, "its blue about as it came: with the light, not by a ratio"
+    finally:
+        prop.close()
 
 
 def test_a_pictures_tone_is_then_read_place_by_place_on_the_model() -> None:
@@ -1554,6 +1661,27 @@ def test_a_pictures_tone_is_then_read_place_by_place_on_the_model() -> None:
     lit = ours.copy()
     lit[lamp] = rng.integers(0, 256, (int(lamp.sum()), 3))
     assert np.abs(ot_tone.tone_by_place(points, theirs, lit, both)[lamp] - 1.0).max() < 0.12
+
+
+def test_a_nearly_dark_channel_changes_place_by_place_as_the_light_does() -> None:
+    """tone_by_place on a green surface with next to no blue, the later picture a quarter darker on one part and
+    all over a few levels bluer - there, a ratio past AGREE_LIMIT. Its red and green are brought up on the dark
+    part and left as they are elsewhere, and its blue goes with them place by place: changed by that ratio, a
+    detail of another colour the later picture shows there would be tinted."""
+    rng = np.random.default_rng(5)
+    side = 240
+    x, y = (v.reshape(-1) for v in np.meshgrid(np.linspace(0, 1, side), np.linspace(0, 1, side)))
+    points = np.stack([x, y, np.zeros_like(x)], axis=1)
+    dark = x < 0.3
+    later, first = (62, 118, 30), ONE_COLOUR["green"][1]
+    ours = np.clip(np.array(first) * rng.uniform(0.8, 1.25, (len(x), 1)), 0, 255).astype(np.uint8)
+    theirs = np.clip(np.array(later) * rng.uniform(0.8, 1.25, (len(x), 1)) * np.where(dark, 0.86, 1.0)[:, None],
+                     0, 255).astype(np.uint8)                    # (levels: 0.86 ** 2.2 = 0.72 of the light)
+    gains = ot_tone.tone_by_place(points, theirs, ours, np.ones(len(x), bool))
+    assert gains is not None
+    assert abs(float(gains[x < 0.2, 1].mean()) - 0.86 ** -ot_tone.GAMMA) < 0.05, "the dark part, brought up"
+    assert abs(float(gains[x > 0.45, 1].mean()) - 1.0) < 0.03
+    assert np.abs(gains[:, 2] - gains[:, 1]).max() < 0.03, "the blue: as the light there, not by its own ratio"
 
 
 def test_a_later_pictures_own_part_takes_the_tone_the_earlier_ones_have_next_to_it(
@@ -2757,6 +2885,30 @@ def test_a_picture_is_mirrored_without_a_model(tmp_path: Path) -> None:
     assert np.array_equal(flipped, pixels[:, ::-1])
     assert tuple(flipped[5, 49]) == (255, 0, 0, 255) and flipped[:, :10, 3].max() == 0
     assert (tmp_path / "front.png").read_bytes() == before
+
+
+def test_a_slice_of_a_sheet_is_cut_out_without_a_model(tmp_path: Path) -> None:
+    """A view Images slices out of a sheet is cut out into a picture of its own, its part clamped to the sheet; a part
+    outside the sheet is an error, and nothing is written for it."""
+    pixels = np.zeros((40, 60, 4), np.uint8)
+    pixels[..., 3] = 255
+    pixels[:, 30:] = (0, 0, 255, 255)           # the back, blue, in the right half
+    Image.fromarray(pixels, "RGBA").save(tmp_path / "sheet.png")
+    out = tmp_path / "slices" / "sheet-30_0_40_40.png"
+
+    def asked(rect: list[int], to: Path) -> dict[str, Any]:
+        stdout = io.StringIO()
+        w.main(io.StringIO(json.dumps({"cmd": "cut", "picture": str(tmp_path / "sheet.png"), "rect": rect,
+                                       "out": str(to)}) + "\n"), stdout)
+        return json.loads(stdout.getvalue())
+
+    answer = asked([30, 0, 40, 40], out)
+    assert answer["ok"] and answer["picture"] == str(out)
+    with Image.open(out) as made:
+        assert (made.mode, made.size) == ("RGBA", (30, 40))
+        assert np.array_equal(np.asarray(made), pixels[:, 30:])
+    assert "error" in asked([70, 0, 10, 10], tmp_path / "slices" / "outside.png")
+    assert sorted(p.name for p in out.parent.iterdir()) == [out.name]
 
 
 def test_the_props_other_pictures_stand_together_in_one_without_a_model(tmp_path: Path) -> None:

@@ -1,10 +1,11 @@
 // "3D-Refine All": a second pass over the 3D models the artist chooses. Direct3D-V3 - or Hi3D, the project's pick
 // under "Global Refine Settings" at the panel's foot (project.refine: the refiner, Direct3D-V3's way, Faithful or
-// Bold, and whether what the picture does not show is kept as the model has it or redrawn; sent with every refine
-// job) - takes a model that exists and carves it finer by the prop's picture - cleaner surfaces, crisper edges -,
-// then the model's texture is made again on the new shape. It is the 3D stage's work with
-// one parameter more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their errors are
-// the 3D stage's. The panel's Front and Back slots (omniexamples.js,
+// Bold, whether what the picture does not show is kept as the model has it or redrawn, and the refined part's
+// triangles; sent with every refine job; and the refiner's Think Steps, project.steps.refine, which the hub adds to every
+// refine job) - takes a model that exists and carves it finer by the prop's picture - cleaner surfaces, crisper
+// edges -, then the model's texture is made again on the new shape. It is the 3D stage's work with one parameter
+// more (a 3D job with `refine`; adapters/pixal3d.py), so its jobs, their progress and their errors are the 3D
+// stage's. The panel's Front and Back slots (omniexamples.js,
 // the pictures Omni-Texture's slots hold too) show the pictures the refiner reads the shape by: the prop's own, or ones
 // the artist gives in their place. It reads one picture, the model's front: so a model refined once more is read by the
 // picture of its back where the prop has one - the 3D generator turns it round for that -, then by its front again
@@ -13,7 +14,8 @@
 // - from the front, or from all four sides where the artist picks that under the slots ("Texture from": SIDES).
 // Nothing is refined by arriving here: on each prop's tile in the props column the artist picks "Skip | 1024 | 1536"
 // (tileChoice: whether it is chosen, mesh.settings.refine_chosen, and the grid of its pass, refine_passes - 1024 only
-// where its model may take it, rules.js refineChoices), and "3D-Refine more" in the viewport's lower-left corner refines
+// where its model may take it, rules.js refineChoices), and "3D-Refine the chosen" in the viewport's lower-left corner
+// ("... the chosen more" where one of them was refined before: goWords) refines
 // the chosen props' models as they are now - a refined one once more - with "Textures now: NO" to its right, their shapes
 // alone (plain grey maps: quicker, for props Omni-Texture paints anyway). The workbench shows the prop's model, and
 // "Original | Refined 1 | Refined 2 | …" - in the viewport's upper-right corner, and again in the panel's foot - says
@@ -23,37 +25,40 @@
 // the prop's own model, whichever it is. The Smooth and Sharpen brushes of the 3D stage (sculptbar.js) work on it.
 
 import { api, propApi } from '../api.js';
-import { h, plural } from '../dom.js';
+import { formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, bump, getProp, jobFor, projectId, store } from '../store.js';
-import { downloadHi3d, queueSettings, replaceProp, setRefine, startJob } from '../actions.js';
-import { rowField, segmented, spinner } from '../controls.js';
+import { downloadHi3d, queueSettings, replaceProp, setRefine, setSteps, startJob } from '../actions.js';
+import { countInput, rowField, segmented, sliderField } from '../controls.js';
 import { attempt } from '../ui.js';
-import { ring } from '../shell/anim.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine, gateOpen,
-  jobState, modelHeld, stageJob, statsBlock, texturesBox, texturesOn, thumbUrl, toolGate,
+  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, forOneShows,
+  gateLine, gateOpen, jobState, modelHeld, popStageButton, pressStage, stageButton, stageJob, statsBlock,
+  texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
 import { agreeToDirect3d, direct3dHere, direct3dNote, downloadMissing } from './direct3d.js';
 import { DEFAULT_VIEW, modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
-  DEFAULT_REFINER, REFINE_SIDES, frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide,
-  refineTextured, refinedBy, refinedCurrent, refinedModels, refinedSides, refinedUnseen, tileable,
+  DEFAULT_REFINER, DEFAULT_REFINE_FACES, REFINE_FACES_MAX, REFINE_FACES_MIN, REFINE_SIDES, STEPS, STEPS_TITLE,
+  frontGiven, meshFresh, meshGrid, refineChoices, refinePasses, refineSide, refineTextured, refinedBy, refinedCurrent,
+  refinedModels, refinedSides, refinedUnseen, stepsOf, tileable,
 } from './rules.js';
 import { createExamplesBox } from './omniexamples.js';
 import { createSculptBar } from './sculptbar.js';
 
-const GO = '3D-Refine more';
+// The words of the button for the chosen props, and - `go` - of the texts that name it (goWords).
+const GO = '3D-Refine the chosen';
+const GO_MORE = '3D-Refine the chosen more';
 // The choice on a prop's tile: left out, or refined at one of the grids its model may take.
 const SKIP = 'skip';
-const CHOICE_DO = {
-  skip: 'Left out: “3D-Refine more” does not refine it.',
-  1024: 'Refined at the 1024 grid by “3D-Refine more”: the quicker.',
-  1536: 'Refined at the 1536 grid by “3D-Refine more”: finer, two to four times as long as at 1024.',
-};
-const CHOICE_TITLE = 'Whether “3D-Refine more” refines this 3D model, and at which grid';
-const PICK = 'Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “3D-Refine more”.';
+const choiceDo = (go) => ({
+  skip: `Left out: “${go}” does not refine it.`,
+  1024: `Refined at the 1024 grid by “${go}”: the quicker.`,
+  1536: `Refined at the 1536 grid by “${go}”: finer, two to four times as long as at 1024.`,
+});
+const choiceTitle = (go) => `Whether “${go}” refines this 3D model, and at which grid`;
+const pickHint = (go) => `Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “${go}”.`;
 // What a button of the models' switch says (modelSwitch).
 const USE = {
   mine: 'The prop’s 3D model: the one the next stages work with.',
@@ -113,6 +118,11 @@ const UNSEEN_CHOICES = [
     + 'usually comes out smoother.' },
 ];
 const UNSEEN_DONE = { keep: 'Kept', redraw: 'Redrawn' };
+// How finely the refined part is reduced (project.refine.faces: a whole model's triangles at that density; the hub
+// gives the refined part its share of them by area), on a log scale as the 3D stage's High-poly detail.
+const FACES = 'Refined detail';
+const FACES_HINT = 'Higher values accept finer detail and take longer: a few minutes more per model at 4M.';
+const FACES_SAVE_MS = 400;      // (a drag saves once, when it rests)
 /**
  * The open project's refiner, Direct3D-V3's way and what is done with the unseen side (project.refine, the hub's:
  * projects.refine_settings, which also holds the defaults).
@@ -121,6 +131,7 @@ const refinerOf = () => store.project?.refine?.refiner ?? DEFAULT_REFINER;
 const boldOf = () => refinerOf() === 'direct3d' && store.project?.refine?.way === 'bold';
 const unseenOf = () => store.project?.refine?.unseen;
 const keepOf = () => unseenOf() === 'keep';
+const facesOf = () => store.project?.refine?.faces;
 /** The words of `texts` ({keep, redraw}) for the project's unseen side. */
 const asUnseen = (texts) => texts[keepOf() ? 'keep' : 'redraw'];
 
@@ -142,17 +153,25 @@ export function cannotRefine(prop) {
   return '';
 }
 
-/** The artist picked a grid on the prop's tile: "3D-Refine more" refines it. */
+/** The artist picked a grid on the prop's tile: "3D-Refine the chosen" refines it. */
 export const refineChosen = (prop) => prop?.mesh?.settings?.refine_chosen === true;
 
 /** The prop's tile offers the pick: it has a 3D model that this computer could refine and no 3D job has it. */
 const canChoose = (prop) => !prop.draft && !unsupported() && !!prop.mesh?.glb && !tileable(prop) && !jobFor('mesh', prop.id);
 
 /**
- * The props "3D-Refine more" works on: every chosen model that can be refined and is in no 3D job, as it is now - a
- * refined one is refined once more.
+ * The props "3D-Refine the chosen" works on: every chosen model that can be refined and is in no 3D job, as it is now
+ * - a refined one is refined once more.
  */
 export const refineBatch = (boxes) => boxes.filter((p) => refineChosen(p) && !cannotRefine(p) && !jobFor('mesh', p.id));
+
+/**
+ * What the button for the chosen props says: "3D-Refine the chosen", and "... the chosen more" where one of them was
+ * refined before - it is refined further. `also`: the prop a text is about, counted as chosen (what the button says
+ * once it is).
+ */
+const goWords = (also = null) => ([...refineBatch(boxesOf()), also].some((p) => p && refinedModels(p).length > 0)
+  ? GO_MORE : GO);
 
 /**
  * Asks the 3D generator to refine these props' models, each in its own passes (a 3D job with the parameter
@@ -165,6 +184,7 @@ export async function refine(ids, textured = true) {
   await startJob('mesh', ids, { params: { refine: true, refiner,
     ...(refiner === 'direct3d' ? { refine_way: boldOf() ? 'bold' : 'faithful' } : {}),
     ...(unseenOf() ? { refine_unseen: unseenOf() } : {}),
+    ...(facesOf() ? { refine_faces: facesOf() } : {}),
     ...(textured ? {} : { textured: false }) } });
 }
 
@@ -187,7 +207,7 @@ async function pickRefine(patch) {
 
 let host = null;
 let ctx = null;
-let view = null;         // the prop view on screen: {key, el, go (the corner's button row), update(prop), destroy()}
+let view = null;         // the prop view on screen: {key, el, update(prop), destroy()}
 let shownId = null;      // the prop shown last, kept while nobody picks another
 let lastView = DEFAULT_VIEW;
 
@@ -202,11 +222,11 @@ function status(prop) {
   if (why) return { state: 'unreachable', message: why };
   const current = refinedCurrent(prop);
   if (current) return { state: 'done', message: `Refined ${current}, at ${refinedGrid(prop, current)}` };
-  return { state: 'idle', message: refineChosen(prop) ? `Chosen: waits for “${GO}”`
+  return { state: 'idle', message: refineChosen(prop) ? `Chosen: waits for “${goWords(prop)}”`
     : refinedModels(prop).length ? 'The original, as it was made' : 'Not chosen: stays as it was made' };
 }
 
-// ---- "3D-Refine more" and "Textures now: YES | NO", in the viewport's lower-left corner (as the 3D stage's) -----
+// ---- "3D-Refine the chosen" and "Textures now: YES | NO", in the viewport's lower-left corner (as the 3D stage's)
 
 /**
  * The button that starts the job for the chosen props (refineBatch) - each model as it is now, a refined one refined
@@ -215,11 +235,13 @@ function status(prop) {
  * in the model's file before any job reads it: actions.js startJob.)
  */
 function goButtons() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ms-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary ms-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('ms-go', () => go(), {
+    // None of the chosen can be refined, a tile still offers its pick, and nothing else holds it (a job at work, its
+    // tool): the pointer on it rings the tiles.
+    waitsForTiles: () => !starting && !stageJob('mesh') && gateOpen(toolGate('mesh'))
+      && !refineBatch(boxesOf()).length && boxesOf().some((p) => canChoose(p) && !refineChosen(p)),
+  });
   const textures = texturesBox('refine', () => sync());
   const el = h('div', { class: 'ms-go-row' }, btn, textures);
 
@@ -227,10 +249,11 @@ function goButtons() {
     const ids = refineBatch(boxesOf()).map((p) => p.id);
     if (starting || !ids.length) return;
     starting = true;
+    pressStage('refine');
     sync();
     await attempt(() => refine(ids, texturesOn('refine')));
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {
@@ -240,24 +263,16 @@ function goButtons() {
     const busy = starting || (!n && !!stageJob('mesh'));
     btn.disabled = busy || !n || !gateOpen(toolGate('mesh'));
     textures.sync();
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'Refining…' : GO;
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'sparkles';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('sparkles'));
-    }
+    btn.show({ words: busy ? 'Refining…' : goWords(), icon: 'sparkles', count: n, busy });
     const refused = [...new Set(boxesOf().filter(refineChosen).map(cannotRefine).filter(Boolean))];
     btn.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
       : n ? `${REFINER_NAME[refinerOf()]} refines the 3D model of ${plural(n, 'chosen prop')} as it is now (a refined `
         + 'one once more), one after '
         + `the other${texturesOn('refine') ? '.' : ': their shapes alone, with plain grey maps in place of a texture (Textures now: NO).'}`
-        : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : PICK;
+        : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : pickHint(goWords());
   }
   el.sync = sync;
-  el.button = btn;
+  el.offered = btn.offered;
   return el;
 }
 
@@ -273,13 +288,14 @@ function modelSwitch(use) {
   const el = h('div', { class: 'rf-sides' });
   let drawn = null;
   el.sync = (models, current, off) => {
-    const key = JSON.stringify([models, current, off]);
+    const pick = models.length ? '' : pickHint(goWords());
+    const key = JSON.stringify([models, current, off, pick]);
     if (key === drawn) return;
     drawn = key;
     const kept = models.map((file, i) => ({ value: i + 1, file })).filter((o) => o.file);
     const options = [{ value: 0, label: 'Original', title: USE.original }, ...(models.length
       ? kept.map(({ value }) => ({ value, label: `Refined ${value}`, title: USE.refined(value) }))
-      : [{ value: 1, label: 'Refined 1', title: `Not refined yet. ${PICK}` }])];
+      : [{ value: 1, label: 'Refined 1', title: `Not refined yet. ${pick}` }])];
     const seg = segmented(options, current, (index) => {
       seg.set(current);         // (the tick moves once the hub has made that model the prop's)
       use(index);
@@ -350,9 +366,9 @@ function buildProp(prop) {
     const chosen = refineChosen(p);
     pane.badges(
       cannotRefine(p) || unsupported() || jobFor('mesh', p.id) ? null
-        : !chosen ? h('span', { class: 'chip', title: PICK }, icon('info'),
+        : !chosen ? h('span', { class: 'chip', title: pickHint(goWords(p)) }, icon('info'),
           current ? 'Not chosen: stays as it is' : 'Not chosen: stays as it was made')
-          : h('span', { class: 'chip ot-chosen' }, icon('sparkles'), `Chosen: waits for “${GO}”`));
+          : h('span', { class: 'chip ot-chosen' }, icon('sparkles'), `Chosen: waits for “${goWords(p)}”`));
     const held = !!file && !!stageJob('mesh');
     const key = held ? 'held' : file ? boxFile(p, file, 'mesh') : 'none';
     if (key === shown) return;
@@ -410,19 +426,37 @@ function buildProp(prop) {
   const [, boldHint] = wayField.children;
   const unseen = segmented(UNSEEN_CHOICES, unseenOf(), (v) => attempt(() => setRefine({ unseen: v })));
   unseen.setAttribute('aria-label', 'Unseen side');
+  let facesSave = null;
+  const faces = sliderField(FACES, {
+    value: facesOf() ?? DEFAULT_REFINE_FACES,
+    toPos: (v) => Math.round((Math.log(v / REFINE_FACES_MIN) / Math.log(REFINE_FACES_MAX / REFINE_FACES_MIN)) * 1000),
+    fromPos: (pos) => Math.round((REFINE_FACES_MIN * (REFINE_FACES_MAX / REFINE_FACES_MIN) ** (pos / 1000)) / 10_000)
+      * 10_000,
+    format: (v) => `${formatCount(v)} tris`,
+    onInput: (v) => {
+      store.project.refine.faces = v;           // (the next refinement's, at once; the hub's once the drag rests)
+      clearTimeout(facesSave);
+      facesSave = setTimeout(() => attempt(() => setRefine({ faces: v })), FACES_SAVE_MS);
+    },
+    hint: FACES_HINT,
+    row: true,
+  });
+  const steps = countInput((n) => attempt(() => setSteps('refine', refinerOf(), n)));
+  steps.input.setAttribute('aria-label', STEPS_TITLE);
+  const stepsHint = h('span');
   const hi3dCredit = poweredByHi3d();
   const download = hi3dDownloadNote(() => render(),
     () => (refinerOf() === 'direct3d' ? downloadMissing(boldOf()) : downloadHi3d()));
   const general = h('div', { class: 'ot-general' }, h('div', { class: 'ot-general-title' }, GENERAL),
     h('div', { class: 'hint' }, GENERAL_HINT), rowField('Refiner', refiner), wayField, rowField('Unseen side', unseen),
-    hi3dCredit, download);
+    rowField(STEPS_TITLE, steps, stepsHint), faces, hi3dCredit, download);
   const el = h('div', { class: 'sv sv-refine' }, h('div', { class: 'sv-media' }, pane.el),
     h('div', { class: 'sv-side' },
       h('div', { class: 'sv-side-scroll' }, heading, pictures.el, textureField, bare, facts, general),
       h('div', { class: 'sv-foot' }, error, gate, sidesFoot, one)));
 
   return {
-    key: id, el, go,
+    key: id, el,
     update(p) {
       const made = p.mesh || {};
       const cannot = cannotRefine(p);
@@ -454,23 +488,28 @@ function buildProp(prop) {
       boldHint.textContent = asUnseen(BOLD);
       boldHint.hidden = !boldOf();
       unseen.set(unseenOf());
+      faces.set(facesOf() ?? DEFAULT_REFINE_FACES);
+      steps.set(stepsOf(store.project, 'refine', by), STEPS[by]);
+      stepsHint.textContent = STEPS[by].hint;
       hi3dCredit.hidden = by !== 'hi3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));
-      one.hidden = unsupported();
+      one.hidden = unsupported() || !forOneShows('refine', go.offered());
       one.disabled = !!cannot || working || !gateOpen(toolGate('mesh'));
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';
       one.title = cannot || working ? '' : refinesWords(refinePasses(p)[0], SIDE_NAME[nextSide(p)]);
-      // (of the prop's own model, where that is a refinement's)
+      // (of the prop's own model, where that is a refinement's) How it was refined on the left, the rest on the right.
       const current = refinedCurrent(p);
       facts.replaceChildren(current ? statsBlock([
         ['Refined by', REFINER_NAME[refinedBy(p)[current - 1]] ?? null],
         ['Refined at', String(refinedGrid(p, current))],
         ['Read by', SIDE_NAME[refinedSides(p)[current - 1]] ?? null],
+      ], [made.stats?.warning], [
         ['Unseen side', UNSEEN_DONE[refinedUnseen(p)[current - 1]] ?? null],
+        [STEPS_TITLE, made.stats?.steps ? String(made.stats.steps) : null],
         ['Made in', made.stats?.seconds ? `${Math.round(made.stats.seconds / 60)} min` : null],
-      ], [made.stats?.warning]) : '');
+      ]) : '');
     },
     destroy() {
       pictures.destroy();
@@ -539,11 +578,11 @@ export default {
    */
   tileChoice: (prop) => (canChoose(prop) ? {
     options: [SKIP, ...refineChoices(prop).map(([grid]) => String(grid))].map((value) => ({
-      value, label: value === SKIP ? 'Skip' : value, title: CHOICE_DO[value],
+      value, label: value === SKIP ? 'Skip' : value, title: choiceDo(goWords(prop))[value],
     })),
     value: refineChosen(prop) ? String(refinePasses(prop)[0]) : SKIP,
     chosen: refineChosen(prop),
-    title: CHOICE_TITLE,
+    title: choiceTitle(goWords(prop)),
   } : null),
 
   /** A click on one of them: the prop left out, or chosen at that grid (saved like any setting). */
@@ -552,7 +591,7 @@ export default {
     if (!prop || !canChoose(prop)) return;
     queueSettings(id, 'mesh', value === SKIP ? { refine_chosen: false } : { refine_chosen: true, refine_passes: [Number(value)] });
     render();
-    if (value !== SKIP) ring(view?.go?.button);     // what the pick is for: the button that refines the chosen props
+    if (value !== SKIP) popStageButton(host);     // what the pick is for: the button that refines the chosen props
   },
 
   /** The prop the workbench shows. */

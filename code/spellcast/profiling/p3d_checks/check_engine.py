@@ -300,8 +300,8 @@ def install_hi3d_fakes() -> None:
         return torch.unique(grid, dim=0), {"center": center, "scale": scale, "res": structure}
 
     def sample(transformer: Any, steps: Any, tokens: Any, coords: Any, index: int, total: int, generator: Any,
-               device: Any, tick: Any, kv_cache: bool = False) -> tuple:
-        CURRENT.tap("hi3d_sample", index=index, total=total, tokens=coords.shape[0], kv_cache=kv_cache)
+               device: Any, tick: Any, kv_cache: bool = False, count: int = 0) -> tuple:
+        CURRENT.tap("hi3d_sample", index=index, total=total, tokens=coords.shape[0], kv_cache=kv_cache, count=count)
         assert transformer.name == hi3d.TRANSFORMERS[index] and steps == "fake hi3d scheduler"
         feats = torch.randn(coords.shape[0], 32, generator=generator) * 0.1 + tokens.float().mean() \
             + transformer.weight + index
@@ -381,7 +381,8 @@ def install_direct3d_fakes() -> None:
 
     def sample(denoiser: Any, coords: Any, context: Any, generator: Any, stage: int, config: dict,
                tick: Any, *, exact: bool) -> Any:
-        CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows)
+        CURRENT.tap("d3d_sample", stage=stage, tokens=coords.shape[0], rows=denoiser.lean_rows,
+                    sampling=dict(config["sampling"]))
         CURRENT.tap("d3d_exact", exact=exact)
         assert denoiser.name == direct3d.NETWORKS[stage] and config["image_size"] == stage
         sdf = torch.randn(coords.shape[0], 8, generator=generator) * 0.1 + float(context.mean()) + denoiser.weight
@@ -523,6 +524,7 @@ class FakeLoader:
             self.on_event({"kind": "net_load", "name": name, "bytes_read": 0, "bytes": 1})
         module = self.builders[name][0](self.device) if name in self.builders else make_net(name)
         self.modules[name] = module
+        self.world.ram_room -= self.world.load_ram.get(name, 0)
         flows = [loaded for loaded in self.modules if "_flow." in loaded]
         assert len(flows) <= 1, f"two flow networks on the card: {flows}"
         if self.on_event is not None:
@@ -539,6 +541,7 @@ class FakeLoader:
             module = self.modules.pop(name)
             gc.collect()
             assert sys.getrefcount(module) <= 2, f"{name} is dropped while something else still refers to it"
+            self.world.ram_room += self.world.load_ram.get(name, 0)
             self._log("drop", name)
             if self.on_event is not None:
                 self.on_event({"kind": "net_drop", "name": name})
@@ -624,6 +627,7 @@ class RecordedLoader:
         if pending and not (cancelled is not None and cancelled()):
             raise pending.pop(0)
         module = self.real.load(name, cancelled)
+        self.world.ram_room -= self.world.load_ram.get(name, 0)
         flows = [loaded for loaded in self.real.loaded() if "_flow." in loaded]
         assert len(flows) <= 1, f"two flow networks on the card: {flows}"
         return module
@@ -637,6 +641,7 @@ class RecordedLoader:
             assert self.real.get(name) is not None, f"{name} is dropped but not loaded"
             self._log("drop", name)
         self.real.drop(*names)
+        self.world.ram_room += sum(self.world.load_ram.get(name, 0) for name in names)
 
     def drop_all(self) -> None:
         self._log("drop_all")
@@ -782,10 +787,19 @@ class FakeStore:
     def pinned_room(self) -> int:
         return self.world.ram_room
 
+    def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+        return self.world.ram_room - aside - beside, self.world.ram_own
+
+    def slots_due(self) -> int:
+        return self.world.slots_due
+
     def lend_pinned(self, nbytes: int) -> Any:
         import torch
 
-        assert 0 < nbytes <= self.world.ram_room, nbytes
+        assert 0 < nbytes, nbytes
+        if nbytes > self.world.ram_room:            # as PropStore.lend_pinned: the part's ladder takes it
+            raise torch.OutOfMemoryError(f"out of memory: {nbytes} bytes of page-locked RAM asked for, "
+                                         f"{self.world.ram_room} to spare")
         self._log("lend_pinned", nbytes)
         return torch.empty(min(nbytes, 64), dtype=torch.uint8).as_strided((nbytes,), (0,))
 
@@ -882,7 +896,15 @@ class RecordedStore:
         return self.real.stats()
 
     def pinned_room(self) -> int:
-        return min(self.world.ram_room, self.real.pinned_room())
+        return self.pinned_limit()[0]
+
+    def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+        room, own = self.real.pinned_limit(aside, beside)
+        world_room = self.world.ram_room - aside - beside
+        return (room, own) if room < world_room else (world_room, self.world.ram_own)
+
+    def slots_due(self) -> int:
+        return self.world.slots_due
 
     def lend_pinned(self, nbytes: int) -> Any:
         self._log("lend_pinned", nbytes)
@@ -985,6 +1007,9 @@ class World:
         self.cancel = False
         self.limit = 6068                           # what the loader's set_cap answers (MiB)
         self.ram_room = 1 << 40                     # what the store's pinned_room answers (bytes)
+        self.ram_own = False                        # pinned_limit: the process's own share bound ram_room
+        self.slots_due = 0                          # the store's slots still to be made (bytes)
+        self.load_ram: dict[str, int] = {}          # network -> bytes of ram_room its load takes (its drop gives back)
         self.surface_ooms: dict[int, int] = {}      # Direct3D-V3 surfaces (extract) of a stage that run out of memory
         self.d3d_on_disk = (512, 1024, 1536)        # the Direct3D-V3 stages whose files are there (register)
         self.headroom: int | None = None            # what the loader's headroom_mib answers (None: cannot say)
@@ -1190,6 +1215,24 @@ def oom() -> BaseException:
 # =====================================================================================================================
 # The tests (--fake)
 # =====================================================================================================================
+
+@test
+def a_batch_gives_the_ram_it_freed_back_at_its_end() -> None:
+    """The heap a batch freed is handed back to the system once, after its last part (store.release_freed_ram), so
+    that it does not count against the next batch's share of the RAM - a cancelled batch too."""
+    from pixal3d.staged import runner
+
+    kept = runner.release_freed_ram
+    try:
+        for cancel_at in (None, ("hr", "A", 2)):
+            world, calls = World(), []
+            world.cancel_at = cancel_at
+            runner.release_freed_ram = lambda: calls.append(len(world.starts())) or 0
+            world.run(requests("AB"), paired=False)
+            assert calls == [len(world.starts())], (cancel_at, calls, world.starts())
+    finally:
+        runner.release_freed_ram = kept
+
 
 @test
 def order_every_part_for_all_props_multi_view_first() -> None:
@@ -3685,6 +3728,39 @@ def a_refining_request_runs_hi3ds_last_passes_on_the_mesh_it_was_given() -> None
 
 
 @test
+def the_steps_a_request_names_reach_the_samplers_that_make_its_shape_and_no_others() -> None:
+    """sampler_params' steps: Pixal3D's flows sample with the request's counts laid over the pipeline file's, Hi3D's
+    passes with its "hi3d" count (hi3d.steps_of) and Direct3D-V3's stages with its "direct3d" count laid over the
+    checkpoint's sampling (direct3d.sampling_of); a request that names none samples with the file's, the scheduler's
+    (hi3d.STEPS) and the checkpoint's own - and the props beside one that names some are made as alone."""
+    from pixal3d.staged import hi3d
+
+    stepped = {"ss": {}, "shape": {"steps": 20}, "tex": {}}           # (as the launcher's samplers_of asks)
+    world = World()
+    world.run([request("A", sampler_params=stepped), request("E")])
+    assert world.states() == {"A": "done", "E": "done"}, world.results
+    counts = {(entry[3], entry[1]): entry[4]["steps"] for entry in world.log if entry[0] == "sample"}
+    assert counts == {(("ss", "A"), "ss"): 12, (("lr", "A"), "shape"): 20, (("hr", "A"), "shape"): 20,
+                      (("tex", "A"), "tex"): 12, (("ss", "E"), "ss"): 12, (("lr", "E"), "shape"): 12,
+                      (("hr", "E"), "shape"): 12, (("tex", "E"), "tex"): 12}, counts
+    expect_alone(world, "E")
+    for asked, count in (({}, hi3d.STEPS), ({"hi3d": {"steps": 42}}, 42)):
+        world = World()
+        passes: list[int] = []
+        world.taps["hi3d_sample"] = [lambda count, **_: passes.append(count)]
+        world.run([request("H", sampler_params={"ss": {}, "shape": {}, "tex": {}, **asked})], hi3d=True)
+        assert world.states() == {"H": "done"} and passes == [count] * hi3d.PASSES[1536], (asked, passes)
+    for asked, sampling in (({}, {"steps": 3}), ({"direct3d": {"steps": 25}}, {"steps": 25})):
+        world = World()
+        stages: list[dict] = []
+        world.taps["d3d_sample"] = [lambda sampling, **_: stages.append(sampling)]
+        world.run([request("R", refine_stages=(1024, 1536), sampler_params={"ss": {}, "shape": {}, "tex": {},
+                                                                              **asked})], direct3d=True)
+        assert world.states() == {"R": "done"} and stages == [sampling] * 2, (asked, stages)
+        assert world.engine.direct3d_stages[1536]["sampling"] == {"steps": 3}, "the checkpoint's own stays"
+
+
+@test
 def a_shape_refined_by_a_picture_of_its_back_goes_through_hi3d_turned_half_round_and_comes_back() -> None:
     """PropRequest.refine_from_back: Hi3D's passes get the given mesh turned half round about Y - the picture is of
     its front then -, and the mesh they make is turned back. So it is, point for point, the half turn of what the same
@@ -3749,15 +3825,12 @@ def a_hi3d_mesh_past_the_cube_is_scaled_into_it_and_a_huge_one_reduced() -> None
     quads = np.array([[i * side + j, (i + 1) * side + j, (i + 1) * side + j + 1, i * side + j + 1]
                       for i in range(side - 1) for j in range(side - 1)])
     faces = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]]).astype(np.int64)
-    try:
-        fewer_vertices, fewer_faces = refine.simplified(vertices, faces, faces.shape[0] // 2)
-    except ImportError:
-        return                                   # pyfqmr is Hi3D's package: not in every check venv
+    fewer_vertices, fewer_faces, held = refine.reduced(vertices, faces, faces.shape[0] // 2)
     assert fewer_faces.shape[0] <= faces.shape[0] // 2 + 2 and fewer_faces.shape[0] > faces.shape[0] // 4
-    assert fewer_vertices.dtype == np.float64 and fewer_faces.dtype == np.int64
+    assert fewer_vertices.dtype == np.float64 and fewer_faces.dtype == np.int64 and held == 0
     assert fewer_vertices.flags["C_CONTIGUOUS"] and fewer_faces.flags["C_CONTIGUOUS"]
     assert np.abs(fewer_vertices).max() <= np.abs(vertices).max() + 1e-6
-    assert refine.simplified(vertices, faces, faces.shape[0])[1] is faces     # under the target: untouched
+    assert np.array_equal(refine.reduced(vertices, faces, faces.shape[0])[1], faces)     # under the target: untouched
 
 
 @test
@@ -3879,15 +3952,15 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
             return tuple(float(np.abs(length[side] - want[side]).mean()) / voxel for side in (front, back)
                          for want in (lumpy_radius(directions), np.full(len(length), 0.36)))
 
-        vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
         assert closed(faces) and vertices.dtype == np.float64 and faces.dtype == np.int64
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
-        vertices, faces = unseen.kept((refine.half_turn(smooth), smooth_faces),
-                                      (refine.half_turn(lumpy), lumpy_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((refine.half_turn(smooth), smooth_faces),
+                                         (refine.half_turn(lumpy), lumpy_faces), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(refine.half_turn(vertices))
         assert closed(faces) and front_smooth < 0.3 < front_lumpy and back_lumpy < 0.3 < back_smooth
-        vertices, faces = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, smooth_faces), (smooth, smooth_faces), resolution, "cpu")
         assert closed(faces) and abs(np.linalg.norm(vertices, axis=1) - 0.36).max() < 0.25 * voxel
         # (its vertices on the given surface itself, where it crosses the grid's edges, not near it)
         distance = unseen.signed_distances(torch.from_numpy(smooth), torch.from_numpy(smooth_faces))(
@@ -3899,7 +3972,7 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         holed = smooth_faces[~((middles[:, 2] < -0.2) & (np.abs(middles[:, 0]) < 0.1))]
         flipped = lumpy_faces.copy()
         flipped[::7] = flipped[::7, ::-1]
-        vertices, faces = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
+        vertices, faces, _ = unseen.kept((smooth, holed), (lumpy, flipped), resolution, "cpu")
         front_lumpy, front_smooth, back_lumpy, back_smooth = off(vertices)
         assert closed(faces) and front_lumpy < 0.3 < front_smooth and back_smooth < 0.3 < back_lumpy, off(vertices)
         # where the kept surface is wholly the given one, it is the given's own vertices (most: at this coarse grid the
@@ -3908,7 +3981,7 @@ def a_kept_refinement_has_the_refined_surface_where_the_picture_shows_it_and_the
         surfaces = (unseen.Surface(smooth, smooth_faces, grid, "cpu"),) * 2
         weight = torch.zeros(*(size // unseen.WEIGHT_CELL for size in grid.size))
         made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
-        vertices, faces = unseen.own_vertices(surfaces, weight, grid, *made)
+        vertices, faces, _ = unseen.own_vertices(surfaces, weight, grid, *made)
         own = (np.abs(vertices[:, None, :] - smooth[None]).max(-1) < 1e-12).any(1)
         a, b, c = (vertices[faces[:, k]] for k in range(3))
         assert closed(faces) and own.mean() > 0.5 and len(made[1]) > 2 * len(faces), (own.mean(), len(faces))
@@ -3958,7 +4031,7 @@ def a_kept_surface_is_closed_wherever_the_given_shapes_sign_is_wrong_away_from_i
     try:
         for name, line in lines.items():
             unseen.Surface.signed = wrong_along(line)
-            vertices, faces = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+            vertices, faces, _ = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
             length = np.linalg.norm(vertices, axis=1)
             assert closed(faces), name
             # every point within the band's reach of a surface (the line's stub there included), none along the rest
@@ -3969,6 +4042,738 @@ def a_kept_surface_is_closed_wherever_the_given_shapes_sign_is_wrong_away_from_i
             assert np.abs(length[behind & ~stub] - 0.36).max() < 0.3 * voxel, name
     finally:
         unseen.Surface.signed, unseen.SOFT_VOXELS = signed, soft
+
+
+@test
+def a_kept_surface_leads_with_the_given_shapes_own_triangles() -> None:
+    """unseen.kept counts the triangles of its surface that are the given shape's own (their three welded corners a
+    triangle of it) and puts them first: a smooth ball kept behind a lumpy one's front has them on its back, none
+    after them, and is still one closed surface; the same shape kept everywhere (its picture shows nothing of it) is
+    its own triangles, every one, wound as they were."""
+    import numpy as np
+    import torch
+    from pixal3d.staged import unseen
+
+    resolution = 64                     # (the weight's grid is coarse: below this nothing is wholly the given's)
+    smooth, smooth_faces, _ = lumpy_ball(0.36, 0.0, 8)
+    lumpy, lumpy_faces, _ = lumpy_ball(0.36, 0.06, 24)
+    triangles = {tuple(sorted(tuple(smooth[i]) for i in face)) for face in smooth_faces}
+
+    def theirs(vertices: Any, faces: Any) -> Any:
+        return np.array([tuple(sorted(tuple(vertices[i]) for i in face)) in triangles for face in faces], dtype=bool)
+
+    soft = unseen.SOFT_VOXELS
+    unseen.SOFT_VOXELS = 2.0
+    try:
+        vertices, faces, own = unseen.kept((smooth, smooth_faces), (lumpy, lumpy_faces), resolution, "cpu")
+        mine = theirs(vertices, faces)
+        assert closed(faces) and own > 0 and mine[:own].all() and not mine[own:].any(), (own, int(mine.sum()))
+        middles = vertices[faces[:own]].mean(1)
+        assert (middles[:, 2] < 0).all(), "a triangle of the given shape kept where the picture shows the refined one"
+        grid = unseen.Grid.around((smooth,), resolution)
+        surfaces = (unseen.Surface(smooth, smooth_faces, grid, "cpu"),) * 2
+        weight = torch.zeros(*(size // unseen.WEIGHT_CELL for size in grid.size))
+        made = unseen.surface(surfaces, weight, grid, unseen.band(surfaces, grid))
+        vertices, faces, own = unseen.own_vertices(surfaces, weight, grid, *made)
+        mine = theirs(vertices, faces)
+        # ... every one of them: where the merge leaves a quad's other diagonal, the shape's own go in its place
+        assert mine.all() and own == len(faces) == len(smooth_faces) and closed(faces), (own, len(faces))
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        assert ((np.cross(b - a, c - a) * (a + b + c)).sum(1) > 0).all(), "a triangle turned inwards"
+    finally:
+        unseen.SOFT_VOXELS = soft
+
+
+def held_sphere() -> tuple:
+    """A fine lumpy ball (closed) with the faces of its back (z < -0.15) first, and how many they are."""
+    import numpy as np
+
+    vertices, faces, _ = lumpy_ball(0.36, 0.03, 48)
+    back = vertices[faces].mean(1)[:, 2] < -0.15
+    return vertices, np.concatenate((faces[back], faces[~back])), int(back.sum())
+
+
+def triangle_places(vertices: Any, faces: Any) -> set:
+    return {tuple(sorted(tuple(vertices[i]) for i in face)) for face in faces}
+
+
+@test
+def a_reduction_leaves_the_held_faces_as_they_are_and_closes_its_seam_on_them() -> None:
+    """refine.reduced with held faces: the first ones come back bit for bit (the same three corner places each), the
+    rest reduced to what the target leaves them, at least a quarter of it, and the mesh closed along the seam - also
+    where the rest is reduced in pieces (CHUNK_FACES), whose borders join as the seam does; a held face at an edge
+    more than two faces share is given back to the rest (pyfqmr would move the edge); where the seam does not come
+    back whole the mesh is reduced without the held faces."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    for chunk in (refine.CHUNK_FACES, (len(faces) - held) // 4):
+        chunks, refine.CHUNK_FACES = refine.CHUNK_FACES, chunk
+        try:
+            fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, target, held)
+        finally:
+            refine.CHUNK_FACES = chunks
+        assert kept == held and closed(fewer_faces), chunk
+        assert triangle_places(fewer_vertices, fewer_faces[:kept]) == triangle_places(vertices, faces[:held])
+        want = held + max(target - held, target // 4)
+        assert want - 2 <= len(fewer_faces) <= want * 1.15, (chunk, len(fewer_faces), want)
+    # a budget the held faces nearly fill: the rest keeps a quarter of it
+    fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, held + 50, held)
+    assert len(fewer_faces) - kept >= (held + 50) // 4 - 2 and closed(fewer_faces)
+    # a face of the rest twice over at the seam: the held face across that edge joins the rest
+    width = int(faces.max()) + 1
+    held_edges = set(refine._edge_keys(faces[:held], width).tolist())
+    at_seam = next(i for i in range(held, len(faces))
+                   if set(refine._edge_keys(faces[i:i + 1], width).tolist()) & held_edges)
+    pinched = np.concatenate((faces, faces[at_seam:at_seam + 1]))
+    fewer_vertices, fewer_faces, kept = refine.reduced(vertices, pinched, target, held)
+    assert kept == held - 1, (kept, held)
+    assert triangle_places(fewer_vertices, fewer_faces[:kept]) < triangle_places(vertices, faces[:held])
+    # the seam broken: pyfqmr's rest comes back with a point of its border moved
+    quadric = refine._Quadrics.__call__
+    calls = []
+
+    def moved(self: Any, vertices: Any, faces: Any, target: int) -> tuple:
+        calls.append(len(faces))
+        fewer_vertices, fewer_faces = quadric(self, vertices, faces, target)
+        return fewer_vertices + (1e-3 if len(calls) == 1 else 0.0), fewer_faces
+
+    refine._Quadrics.__call__ = moved
+    try:
+        fewer_vertices, fewer_faces, kept = refine.reduced(vertices, faces, target, held)
+    finally:
+        refine._Quadrics.__call__ = quadric
+    assert kept == 0 and calls == [len(faces) - held, len(faces)], calls
+    assert triangle_places(fewer_vertices, fewer_faces) == triangle_places(*refine._quadric(vertices, faces, target))
+
+
+@test
+def the_reduction_runs_pyfqmr_in_a_process_of_its_own() -> None:
+    """refine.reduced hands pyfqmr's reductions to a process of its own (quadric_worker.py), whose tables go with it
+    - none runs in this process -, and gets the same mesh, bit for bit, as from pyfqmr here; where that process cannot
+    run, the reductions run here and the mesh is the same."""
+    import numpy as np
+    from pixal3d.staged import quadric_worker, refine
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    chunks, refine.CHUNK_FACES = refine.CHUNK_FACES, (len(faces) - held) // 4
+    here, script = refine._quadric, quadric_worker.__file__
+    try:
+        def nowhere(vertices: Any, faces: Any, target: int) -> tuple:
+            assert len(faces) <= target, "pyfqmr ran in the engine's process"
+            return here(vertices, faces, target)
+
+        refine._quadric = nowhere
+        apart = refine.reduced(vertices, faces, target, held)
+        refine._quadric = here
+        quadric_worker.__file__ = script + ".missing"           # the process ends at once: the reductions run here
+        alone = refine.reduced(vertices, faces, target, held)
+    finally:
+        refine.CHUNK_FACES, refine._quadric, quadric_worker.__file__ = chunks, here, script
+    assert apart[2] == alone[2] == held, (apart[2], alone[2])
+    assert np.array_equal(apart[0], alone[0]) and np.array_equal(apart[1], alone[1])
+
+
+@test
+def the_reduction_keeps_a_boxs_edges_and_corners() -> None:
+    """refine.reduced puts each collapse's point at its quadric's optimum (pyfqmr), where cumesh's midpoint of an edge
+    across a crease cuts the crease off: a finely divided box reduced fifty times over keeps every point on its faces
+    and its eight corners."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    side = 25
+    u, v = np.meshgrid(np.linspace(-0.3, 0.3, side), np.linspace(-0.3, 0.3, side), indexing="ij")
+    grid = np.stack((u.ravel(), v.ravel()), 1)
+    quads = np.array([[i * side + j, (i + 1) * side + j, (i + 1) * side + j + 1, i * side + j + 1]
+                      for i in range(side - 1) for j in range(side - 1)])
+    square = np.concatenate((quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]))
+    points, faces = [], []
+    for axis in range(3):
+        for sign in (-1.0, 1.0):
+            plane = np.insert(grid, axis, sign * 0.3, axis=1)
+            faces.append(square[:, ::-1] if (sign > 0) == (axis == 1) else square)
+            faces[-1] = faces[-1] + sum(len(p) for p in points)
+            points.append(plane)
+    welded, where = np.unique(np.concatenate(points), axis=0, return_inverse=True)
+    box = where.reshape(-1)[np.concatenate(faces)]
+    fewer_vertices, fewer_faces, _ = refine.reduced(welded, box, len(box) // 50)
+    assert len(fewer_faces) <= len(box) // 50 + 2 and closed(fewer_faces)
+    off = np.abs(np.abs(fewer_vertices) - 0.3).min(1)
+    assert off.max() < 1e-9, f"a point {off.max():.2e} off the box's faces"
+    corners = {tuple(c) for c in np.array(np.meshgrid(*[[-0.3, 0.3]] * 3)).T.reshape(-1, 3)}
+    assert corners <= {tuple(p) for p in np.round(fewer_vertices, 12)}
+
+
+@test
+def a_kept_refinement_hands_over_its_own_triangles_held_through_the_reduction_and_a_resume() -> None:
+    """hand_over with the kept surface's own triangles (unseen.kept's count): reduced to the detail surface's faces
+    (refine.detail_faces) around them, they lead the prop's mesh, each the same three places (fitted into the cube
+    with the rest) - for Hi3D and Direct3D-V3, read from the front and from the back, and for a textured prop resumed
+    at its finish. Where the seam does not hold, the mesh is reduced as one and the notes say so (keep_unseen own
+    False)."""
+    import numpy as np
+    from pixal3d.staged import refine, unseen
+
+    vertices, faces, held = held_sphere()
+    target = len(faces) // 3
+    real, detail, quadric = unseen.kept, refine.detail_faces, refine._Quadrics.__call__
+    given = np.random.default_rng(9).uniform((0.05, -0.3, 0.1), (0.4, 0.3, 0.35), size=(36, 3)).astype(np.float32)
+    refine.detail_faces = lambda resolution: target
+
+    class Died(SystemExit):
+        pass
+
+    def die(prop: str, mesh: Any) -> None:
+        raise Died()
+
+    try:
+        unseen.kept = lambda *args, **kwargs: (vertices, faces, held)
+        for name, build, extra in (("H", {"hi3d": True}, {"refine_passes": (1536,)}), ("R", {"direct3d": True}, {})):
+            payload = {**REQUESTS[name]["payload"], "mesh": (given, np.arange(36, dtype=np.int32).reshape(-1, 3))}
+            for back in (False, True):
+                ask = {"payload": payload, "refine_from_back": back, "refine_keep_unseen": True, **extra}
+                world = World()
+                world.run([request(name, **ask)], **build)
+                assert world.states() == {name: "done"}, world.results
+                mesh, notes = world.finished[name]
+                own = (refine.half_turn(vertices) if back else vertices) * mesh.cube_scale
+                assert len(mesh.faces) < len(faces) and "own" not in notes["keep_unseen"]
+                assert triangle_places(np.float32(own), faces[:held]) == \
+                    triangle_places(mesh.vertices.numpy(), mesh.faces[:held].numpy()), (name, back)
+                resumed_own = own
+                world = World()
+                world.taps["finish"] = [die]
+                try:
+                    world.run([request(name, request_hash="k", **ask)], paired=False, **build)
+                except Died:
+                    pass
+                world.taps.clear()
+                world.finished.clear()
+                world.run([request(name, request_hash="k", **ask)], resume=True, paired=False, **build)
+                assert world.states() == {name: "done"}, name
+                again = world.finished[name][0]
+                assert triangle_places(np.float32(resumed_own), faces[:held]) == \
+                    triangle_places(again.vertices.numpy(), again.faces[:held].numpy()), (name, back, "resumed")
+            refine._Quadrics.__call__ = lambda self, v, f, t: (
+                quadric(self, v, f, t)[0] + (1e-3 if len(f) != len(faces) else 0), quadric(self, v, f, t)[1])
+            world = World()
+            world.run([request(name, payload=payload, refine_keep_unseen=True, **extra)], **build)
+            refine._Quadrics.__call__ = quadric
+            mesh, notes = world.finished[name]
+            assert notes["keep_unseen"]["own"] is False, notes
+    finally:
+        unseen.kept, refine._Quadrics.__call__, refine.detail_faces = real, quadric, detail
+
+
+OVERLAP_WAIT_S = 3.0        # how long a watched reduction waits for another prop's sampling to step
+
+
+def kept_batch(names: str, world: Any = None, raising: bool = False, ask: dict | None = None, let_go: bool = False,
+               takes: int = 0, until_stopped: bool = False, **build: Any) -> tuple[Any, list[dict]]:
+    """Direct3D-V3 props (R, R2, ...) whose keep step holds faces, refined in one batch, with refine.reduced watched:
+    each call waits up to OVERLAP_WAIT_S for a sampling step of another prop and notes whether one came while it ran
+    ("stepped": it ran beside that sampling) and how many reductions ran at once; `raising`: the first one fails;
+    `ask`: more of the requests' fields; `let_go`: each keep step's first try runs out of video memory, so that the
+    next lets go of the stage's network (the next prop loads it again); `takes`: bytes of the world's ram_room each
+    reduction holds while it runs; `until_stopped`: each reduction then goes on until its stop is asked ("stopped"),
+    OVERLAP_WAIT_S at most. -> (the world, the calls in the order they ended)."""
+    import threading
+
+    import numpy as np
+    import torch
+    from pixal3d.staged import refine, unseen
+
+    vertices, faces, held = held_sphere()
+    real_kept, real_reduced, detail = unseen.kept, refine.reduced, refine.detail_faces
+    lock, running, started, calls, keeps = threading.Lock(), [0], [], [], [0]
+    world = world or World()
+    order = names.split(",")
+
+    def stepped(name: str) -> bool:
+        """Has another prop's sampling stepped since `name` rested after its stage (its reduction was handed on)?"""
+        events = world.events()
+        rested = [i for i, (kind, part, prop, *_) in enumerate(events)
+                  if kind == "prop_rest" and part.startswith("d3d_s") and prop == name]
+        return bool(rested) and any(kind == "step" and part.startswith("d3d_s") and prop != name
+                                    for kind, part, prop, *_ in events[rested[-1] + 1:])
+
+    def watched(v: Any, f: Any, target: int, kept: int = 0, stop: Any = None) -> tuple:
+        with lock:
+            running[0] += 1
+            name = order[len(started) % len(order)]
+            started.append(name)
+            call = {"prop": name, "at_once": running[0], "stepped": False, "ended": False, "stopped": False}
+            world.ram_room -= takes
+        try:
+            deadline = time.monotonic() + OVERLAP_WAIT_S
+            while time.monotonic() < deadline and not call["stepped"]:
+                call["stepped"] = stepped(name)
+                time.sleep(0.01)
+            if raising and name == order[0]:
+                raise RuntimeError("the reduction failed (injected)")
+            deadline = time.monotonic() + OVERLAP_WAIT_S
+            while until_stopped and stop is not None and time.monotonic() < deadline:
+                try:
+                    stop.check()
+                except BaseException:
+                    call["stopped"] = True
+                    raise
+                time.sleep(0.01)
+            answer = real_reduced(v, f, target, kept)
+            call["ended"] = True
+            return answer
+        finally:
+            with lock:
+                running[0] -= 1
+                calls.append(call)
+                world.ram_room += takes
+
+    def kept(*args: Any, **kwargs: Any) -> tuple:
+        keeps[0] += 1
+        if let_go and keeps[0] % 2:
+            raise torch.OutOfMemoryError("out of memory (injected)")
+        return vertices, faces, held
+
+    try:
+        unseen.kept = kept
+        refine.reduced, refine.detail_faces = watched, (lambda resolution: len(faces) // 3)
+        given = (vertices.astype(np.float32)[:36], np.arange(36).reshape(-1, 3))
+        payload = {**REQUESTS["R"]["payload"], "mesh": given}
+        world.run([request(name, payload=payload, refine_keep_unseen=True, **(ask or {})) for name in order],
+                  direct3d=True, paired=False, **build)
+    finally:
+        unseen.kept, refine.reduced, refine.detail_faces = real_kept, real_reduced, detail
+    return world, calls
+
+
+@test
+def a_reduction_runs_beside_the_next_props_sampling_and_makes_the_same_mesh() -> None:
+    """refine.hand_over hands a kept mesh's reduction back as steps (types.FinishSteps): it runs while the part's
+    next prop samples - the last prop's, which nothing follows in the part, before the part ends -, one at a time,
+    and every prop's mesh is the one the sequential order (PIXAL3D_REFINE_OVERLAP=off) makes, bit for bit."""
+    import os
+
+    names = "R,R2,R3"
+    world, calls = kept_batch(names)
+    assert world.states() == dict.fromkeys(names.split(","), "done"), world.results
+    assert [call["stepped"] for call in calls] == [True, True, False], calls
+    assert max(call["at_once"] for call in calls) == 1, calls
+    os.environ["PIXAL3D_REFINE_OVERLAP"] = "off"
+    try:
+        alone, sequential = kept_batch(names)
+    finally:
+        del os.environ["PIXAL3D_REFINE_OVERLAP"]
+    assert not any(call["stepped"] for call in sequential), sequential
+    for name in names.split(","):
+        mesh, again = world.finished[name][0], alone.finished[name][0]
+        assert all(bool((getattr(mesh, key) == getattr(again, key)).all()) for key in ("vertices", "faces")), name
+        assert float(mesh.cube_scale) == float(again.cube_scale), name
+
+
+@test
+def a_reduction_runs_first_where_beside_it_the_next_stage_would_give_way() -> None:
+    """The next prop's stage counts what the reduction under way may still take in RAM as taken
+    (refine.reduction_ram: FinishSteps.ram_bytes / helper_ram_bytes, store.pinned_limit's `aside` / `beside`); where
+    its page-locked RAM is then short, the reduction ends first - its mesh stored, as in the sequential order - and the
+    stage runs at its level: the overlap never costs a level."""
+    from pixal3d.staged import direct3d_memory as memory, refine
+
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    real = refine.reduction_ram
+    refine.reduction_ram = lambda faces: (2 << 30, 0)    # more than the network's load the plan counted beside
+    try:
+        world = World()
+        world.ram_room = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB
+        world, calls = kept_batch("R,R2", world)
+    finally:
+        refine.reduction_ram = real
+    assert world.states() == {"R": "done", "R2": "done"}, world.results
+    assert not any(call["stepped"] for call in calls), calls
+    for name in ("R", "R2"):
+        noted = world.puts[name]["notes"]["direct3d"]
+        assert noted["stages"] == [1536] and "retreat" not in noted, (name, noted)
+    put = next(i for i, entry in enumerate(world.log) if "put_device" in entry and "R" in entry and refine.MESH in entry)
+    lent = [i for i, entry in enumerate(world.log) if entry[:2] == ("store", "lend_pinned")]
+    assert len(lent) == 2 and lent[0] < put < lent[1], (put, lent)
+
+
+@test
+def a_stage_whose_loan_would_not_fit_beside_the_reduction_waits_for_it() -> None:
+    """A stage judged before its network is loaded again (the keep step of the prop before let it go) asks for its
+    page-locked RAM once the network is in: where that loan would not fit beside what the reduction under way may
+    still take, the stage waits for the reduction there too and keeps its level - the loan never runs out of memory
+    for the overlap (the part's ladder would give the stage way)."""
+    from pixal3d.staged import direct3d_memory as memory, refine
+
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    host, load = memory.host_bytes({}, counted[1536]), 4 << 30
+    world = World()
+    world.load_ram = {"d3d_t1536": load}            # more than the reduction is foreseen to take
+    world.ram_room = host + load                    # in the sequential order the loan fits once the network is in
+    world, calls = kept_batch("R,R2", world, let_go=True, takes=64 * memory.MIB)
+    assert world.states() == {"R": "done", "R2": "done"}, world.results
+    for name in ("R", "R2"):
+        noted = world.puts[name]["notes"]["direct3d"]
+        assert noted["stages"] == [1536] and "retreat" not in noted, (name, noted)
+    loads = [entry[1] for entry in world.entries("load") if entry[1].startswith("d3d_t")]
+    assert loads == ["d3d_t1536"] * 2, loads       # (the keep step of R let the network go)
+    assert not any(call["stepped"] for call in calls), calls
+    put = next(i for i, entry in enumerate(world.log) if "put_device" in entry and "R" in entry and refine.MESH in entry)
+    loaded = [i for i, entry in enumerate(world.log) if entry[:2] == ("load", "d3d_t1536")]
+    lent = [i for i, entry in enumerate(world.log) if entry[:2] == ("store", "lend_pinned")]
+    assert len(lent) == 2 and loaded[1] < put < lent[1], (loaded, put, lent)
+
+
+@test
+def a_loan_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> None:
+    """A stage's loan of page-locked RAM takes the look its plan took (direct3d_memory.settled_room): where the room
+    looks short - the network loaded again since the stage's own check, a reduction's freed heap still the process's -
+    the freed heap is given back and the loan asked for then; a loan that fits asks for nothing, and one still short
+    runs out of memory as the store says."""
+    import types
+
+    import torch
+    from pixal3d.staged import direct3d_memory as memory, settle
+
+    class Store:
+        room = 0
+
+        def pinned_limit(self, aside: int = 0, beside: int = 0) -> tuple[int, bool]:
+            return self.room - aside - beside, True
+
+        def lend_pinned(self, nbytes: int) -> int:
+            if nbytes > self.room:
+                raise torch.OutOfMemoryError("out of memory")
+            return nbytes
+
+    kept = settle.release_freed_ram
+    try:
+        for room, freed, lent, released in ((100, 50, True, 0), (99, 1, True, 1), (99, 0, False, 1)):
+            store, calls = Store(), []
+            store.room = room
+            ctx = types.SimpleNamespace(store=store, steps_ram=lambda: (0, 0), finish_steps=lambda stored=True: None)
+
+            def release(store: Any = store, freed: int = freed) -> int:
+                calls.append(store.room)
+                store.room += freed
+                return freed
+
+            settle.release_freed_ram = release
+            try:
+                granted = memory.lend(ctx, 100) == 100
+            except torch.OutOfMemoryError:
+                granted = False
+            assert (granted, len(calls)) == (lent, released), (room, freed, granted, calls)
+    finally:
+        settle.release_freed_ram = kept
+
+
+@test
+def a_texture_quality_that_looks_short_is_weighed_again_once_the_process_has_made_room() -> None:
+    """parts.resolution_fits takes the second look of every RAM rule (settle.settled) before a texture's quality is
+    lowered: where the RAM its finish needs looks short the heap this process has freed is given back and the rule
+    weighed again; still short, the dual grids made ahead for the batch's props - resting in RAM until each prop's
+    encode, one perhaps still being made - go to rest in the store and it is weighed once more. A rule that fits
+    asks for nothing, one still short says "ram". A grid at rest is read back for its prop's encode, the same grid,
+    and its counts are known without it. A batch of three refined props in which the other props' grids alone make
+    the RAM look short keeps every texture at the quality asked for."""
+    import concurrent.futures
+    import tempfile
+    import types
+
+    import torch
+    from pixal3d.staged import parts, refine, settle
+    from pixal3d.staged.store import MIB, PropStore
+
+    kept = parts.ram_available_mib, parts.card_limits, settle.release_freed_ram
+    voxels = 1_000_000
+    need = int(parts.RAM_FLOOR_MIB + parts.hook_ram_mib(voxels))
+    parts.card_limits = lambda ctx: None
+    try:
+        # the freed heap: (available, what a release gives back, the verdict, releases asked for)
+        for available, freed, verdict, released in ((need, 50, None, 0), (need - 1, 1, None, 1),
+                                                    (need - 1, 0, "ram", 1)):
+            room, calls = [available], []
+
+            def release(room: list = room, freed: int = freed, calls: list = calls) -> int:
+                calls.append(room[0])
+                room[0] += freed
+                return freed
+
+            settle.release_freed_ram = release
+            parts.ram_available_mib = lambda room=room: room[0]
+            ctx = types.SimpleNamespace(store=types.SimpleNamespace(), check=lambda: None)
+            said = parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels)
+            assert (said, len(calls)) == (verdict, released), (available, freed, said, calls)
+
+        # the grids: two made ahead - one of them still being made - hold the RAM the rule needs until they rest
+        settle.release_freed_ram = lambda: 0
+        with tempfile.TemporaryDirectory() as folder:
+            store = PropStore(Path(folder), "cpu", ram_mib=1, slots=0)
+            store.begin({})
+            grids = {}
+            for name in ("R", "R2"):
+                store.open_prop(name)
+                generator = torch.Generator().manual_seed(len(name))
+                grids[name] = (torch.randint(0, 1536, (300_000, 3), generator=generator, dtype=torch.int32),
+                               torch.rand(300_000, 3, generator=generator),
+                               torch.rand(300_000, 3, generator=generator) > 0.5)
+            made, late = concurrent.futures.Future(), concurrent.futures.Future()
+            made.set_result(grids["R"])
+            store.mesh_grids = {"R": (1536, made), "R2": (1536, late)}
+            threading.Timer(0.3, late.set_result, [grids["R2"]]).start()
+
+            def at_hand() -> int:
+                return sum(1 for _, grid in store.mesh_grids.values() if not isinstance(grid, refine._Rested))
+
+            parts.ram_available_mib = lambda: need - (1 if at_hand() else 0)
+            ctx = types.SimpleNamespace(store=store, check=lambda: None)
+            assert parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels) is None
+            assert at_hand() == 0 and late.done(), store.mesh_grids
+            stats = store.stats()
+            assert stats["ram_bytes"] <= MIB and stats["disk_bytes"] > 8 * MIB and not stats["queued"], stats
+            prop = types.SimpleNamespace(id="R")
+            counted = refine._counted(store, prop, {}, 1536, "cpu")
+            assert counted == (300_000, refine._tokens(grids["R"][0], 1536)), counted
+            assert "R" in store.mesh_grids                          # looked at, not taken
+            back = refine._grid(store, prop, {}, 1536)
+            assert all(a.dtype == b.dtype and torch.equal(a, b) for a, b in zip(back, grids["R"]))
+            assert "R" not in store.mesh_grids
+            # a grid at rest for a resolution encode does not settle on is let go of, and the grid made anew
+            real, anew = refine.dual_grid, []
+            refine.dual_grid = lambda vertices, faces, resolution: anew.append(resolution) or grids["R"]
+            try:
+                refine._grid(store, types.SimpleNamespace(id="R2"), {"vertices": None, "faces": None}, 1408)
+            finally:
+                refine.dual_grid = real
+            store.flush()
+            assert anew == [1408] and not store.mesh_grids and not store.stats()["disk_bytes"], (anew, store.stats())
+            # a grid a cancelled batch left being made: the rule waits for its thread, whose RAM goes with it
+            left = threading.Thread(target=time.sleep, args=(0.3,), name=refine.GRID_THREAD, daemon=True)
+            left.start()
+            parts.ram_available_mib = lambda: need - (1 if left.is_alive() else 0)
+            assert parts.resolution_fits(ctx, 0, 1, 1536, voxels=voxels) is None and not left.is_alive()
+            store.close()
+
+        # the batch: each prop's finish fits the RAM only once no other prop's grid is at hand
+        names = "R,R2,R3"
+        parts.ram_available_mib = lambda: 60_000
+        plenty, _ = kept_batch(names)
+        assert plenty.states() == dict.fromkeys(names.split(","), "done"), plenty.results
+        most = max(int(plenty.puts[name]["coords_hr"]["voxels"][0]) for name in names.split(","))
+        world = World()
+
+        def available() -> int:
+            pending = getattr(world.store, "mesh_grids", None) or {}
+            others = sum(1 for prop, (_, grid) in pending.items()
+                         if type(grid).__name__ != "_Rested" and prop != world.now[1])
+            return int(parts.RAM_FLOOR_MIB + parts.hook_ram_mib(most)) + (0 if others else 8)
+
+        parts.ram_available_mib = available
+        world, _ = kept_batch(names, world)
+        assert world.states() == dict.fromkeys(names.split(","), "done"), world.results
+        for name in names.split(","):
+            stored = world.puts[name]["coords_hr"]
+            assert int(stored["res"][0]) == 1536 and "memory_cap" not in world.finished[name][1], \
+                (name, stored["res"], world.finished[name][1].get("memory_cap"))
+            assert torch.equal(stored["coords"], plenty.puts[name]["coords_hr"]["coords"]), name
+            assert torch.equal(world.puts[name]["shape_slat"]["feats"], plenty.puts[name]["shape_slat"]["feats"]), name
+        rested = [entry[2] for entry in world.log if entry[:2] == ("store", "put_device") and entry[3] == refine.GRID]
+        assert rested, "no grid went to rest although the rule looked short"
+    finally:
+        parts.ram_available_mib, parts.card_limits, settle.release_freed_ram = kept
+
+
+@test
+def a_failed_cancelled_or_killed_reduction_beside_the_next_prop_stays_its_own() -> None:
+    """A reduction under way that fails fails its own prop alone, the next goes on; a cancel while it runs leaves no
+    helper process; a process killed while it runs resumes the batch to the same meshes."""
+    import psutil
+
+    world, calls = kept_batch("R,R2", raising=True)
+    assert world.states() == {"R": "failed", "R2": "done"}, world.results
+    assert "injected" in world.results["R"]["error"]["detail"] and calls[0]["stepped"], (world.results, calls)
+    world = World()
+    world.cancel_at = ("d3d_s1536", "R2", 2)
+    world, calls = kept_batch("R,R2", world)
+    assert world.states() == {"R": "cancelled", "R2": "cancelled"}, world.results
+    assert calls and calls[0]["stepped"], calls
+    assert not [child for child in psutil.Process().children(recursive=True)
+                if "quadric_worker" in " ".join(child.cmdline())], "a helper process is left"
+
+    class Died(SystemExit):
+        pass
+
+    whole, _ = kept_batch("R,R2")
+    world = World()
+    world.fail_step[("d3d_s1536", "R2", 2)] = [Died()]     # the process ends while R's reduction runs
+    try:
+        kept_batch("R,R2", world, ask={"request_hash": "k"})
+    except Died:
+        pass
+    world.finished.clear()
+    world, _ = kept_batch("R,R2", world, ask={"request_hash": "k"}, resume=True)
+    assert world.states() == {"R": "done", "R2": "done"}, world.results
+    for name in ("R", "R2"):
+        assert bool((world.finished[name][0].faces == whole.finished[name][0].faces).all()), name
+
+
+@test
+def a_cancel_ends_the_reduction_under_way_and_stores_nothing_of_it() -> None:
+    """A cancel asked while a prop's reduction runs beside the next prop's sampling ends the reduction where it
+    stands - its helper process at once - rather than wait for its end: the batch is cancelled with nothing of that
+    prop stored (no mesh, no dual grid started). The reduction itself, stopped while its helper works, raises
+    Cancelled, runs nothing in this process and leaves no helper; and the wait for a reduction under way (a stage
+    that does not fit beside it, the keep step of the next prop, the part's end) is a cancel point."""
+    import threading
+    import types as pytypes
+
+    import psutil
+    from pixal3d.staged import quadric_worker, refine
+    from pixal3d.staged.runner import _Tail
+    from pixal3d.staged.types import Cancelled, FinishSteps
+
+    def helpers() -> list:
+        return [child for child in psutil.Process().children(recursive=True)
+                if "quadric_worker" in " ".join(child.cmdline())]
+
+    # the batch: R's reduction is under way when the cancel comes at R2's second sampling step
+    world = World()
+    world.cancel_at = ("d3d_s1536", "R2", 2)
+    world, calls = kept_batch("R,R2", world, until_stopped=True)
+    assert world.states() == {"R": "cancelled", "R2": "cancelled"}, world.results
+    assert [(call["prop"], call["stepped"], call["stopped"], call["ended"]) for call in calls] == \
+        [("R", True, True, False)], calls
+    assert refine.MESH not in world.puts.get("R", {}), sorted(world.puts.get("R", {}))
+    assert not getattr(world.store, "mesh_grids", None), "a dual grid was started for a cancelled prop"
+    assert not helpers(), "a helper process is left"
+
+    # the reduction: stopped while its helper is given a piece
+    vertices, faces, held = held_sphere()
+    stop, sent = refine._Stop(), []
+    here, send = refine._quadric, quadric_worker.send
+
+    def nowhere(vertices: Any, faces: Any, target: int) -> tuple:
+        assert len(faces) <= target, "a stopped reduction went on in the engine's process"
+        return here(vertices, faces, target)
+
+    def stopping(stream: Any, array: Any) -> None:
+        sent.append(len(array))
+        if len(sent) == 2:
+            stop()
+        send(stream, array)
+
+    refine._quadric, quadric_worker.send = nowhere, stopping
+    try:
+        try:
+            refine.reduced(vertices, faces, len(faces) // 3, held, stop)
+            raise AssertionError("a stopped reduction ran to its end")
+        except Cancelled:
+            pass
+        assert len(sent) <= 3, sent                 # (the piece under way, no other)
+        assert not helpers(), "a stopped reduction left its helper process"
+        try:
+            refine.reduced(vertices, faces, len(faces) // 3, held, stop)     # stopped before it began
+            raise AssertionError("a reduction began after its stop")
+        except Cancelled:
+            pass
+        assert not helpers(), "a reduction that never began left a helper process"
+    finally:
+        refine._quadric, quadric_worker.send = here, send
+
+    # the wait: a cancel asked while the GPU thread waits for the steps a part handed back
+    for stored in (True, False):
+        runner = _bare_runner([])
+        gate, asked, results = threading.Event(), [], []
+        steps = FinishSteps(steps=[("cpu", lambda state: gate.wait(OVERLAP_WAIT_S))], state={},
+                            result=lambda state: results.append(1) or {},
+                            cancel=lambda: (asked.append(1), gate.set()))
+        prop = pytypes.SimpleNamespace(id="R", part="d3d_s1536", state="resting")
+        runner._tails.append(_Tail(prop, steps, part="d3d_s1536"))
+        runner._pump_tails(until=lambda: True)
+        runner.ctx.cancelled = lambda: True
+        began = time.monotonic()
+        try:
+            runner._finish_part_steps(stored)
+            raise AssertionError(f"the wait (stored={stored}) went on to the step's end through a cancel")
+        except Cancelled:
+            pass
+        runner._drop_part_steps()
+        assert asked == [1] and not runner._tails and not results, (stored, asked, runner._tails, results)
+        assert time.monotonic() - began < OVERLAP_WAIT_S / 2, time.monotonic() - began
+        runner._worker.shutdown(wait=True)
+
+
+@test
+def a_refiners_mesh_is_handed_over_as_the_detail_surface_of_its_grid() -> None:
+    """refine.detail_faces: four million faces at 1536 and as the grid's square below (1024: 1.78 M); hand_over reduces
+    a refiner's mesh that keeps nothing to that count, on the CPU here (cumesh where there is a card)."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    assert refine.detail_faces(1536) == refine.DETAIL_FACES == 4_000_000
+    assert refine.detail_faces(1024) == 1_777_778
+    vertices, faces, _ = held_sphere()
+    detail = refine.detail_faces
+    refine.detail_faces = lambda resolution: len(faces) // 4
+    try:
+        world = World()
+        payload = {**REQUESTS["R"]["payload"], "mesh": (vertices.astype(np.float32), faces.astype(np.int32))}
+        world.run([request("R", payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        mesh = world.finished["R"][0]
+        # (the fake refiner draws a mesh of its own, larger than this: reduced to about the count)
+        assert len(faces) // 4 * 0.8 <= len(mesh.faces) <= len(faces) // 4 * 1.15, len(mesh.faces)
+        assert signed_volume(mesh.vertices.numpy(), mesh.faces.numpy()) > 0, "the detail surface faces out"
+    finally:
+        refine.detail_faces = detail
+
+
+def signed_volume(vertices: Any, faces: Any) -> float:
+    import numpy as np
+
+    v = np.asarray(vertices, dtype=np.float64)
+    a, b, c = (v[np.asarray(faces)[:, k]] for k in range(3))
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6)
+
+
+@test
+def a_refiners_surface_that_faces_in_is_handed_over_facing_out() -> None:
+    """refine.facing_out: a closed surface wound inward (signed volume below zero) comes back turned over, every
+    triangle the same three corners; one facing out comes back as it is. hand_over runs every refiner's mesh through
+    it: the detail surface's file promises a surface that faces out."""
+    import numpy as np
+    from pixal3d.staged import refine
+
+    vertices, faces, _ = held_sphere()
+    assert signed_volume(vertices, faces) > 0
+    assert refine.facing_out(vertices, faces) is faces
+    inward = faces[:, [0, 2, 1]]
+    turned = refine.facing_out(vertices, inward)
+    assert signed_volume(vertices, turned) > 0 and np.array_equal(np.sort(turned, 1), np.sort(faces, 1))
+    real = refine.coarsened
+    try:                                    # a refiner whose extraction winds inward: handed over facing out
+        refine.coarsened = lambda v, f, target, device: (v, np.ascontiguousarray(f[:, [0, 2, 1]]))
+        world = World()
+        payload = {**REQUESTS["R"]["payload"], "mesh": (vertices.astype(np.float32), faces.astype(np.int32))}
+        world.run([request("R", payload=payload)], direct3d=True)
+        assert world.states() == {"R": "done"}, world.results
+        mesh = world.finished["R"][0]
+        assert signed_volume(mesh.vertices.numpy(), mesh.faces.numpy()) > 0
+    finally:
+        refine.coarsened = real
 
 
 @test
@@ -4005,7 +4810,7 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
 
                 def same(given: Any, refined: Any, resolution: int, device: str, parents: int = 0) -> tuple:
                     calls.append((given, refined, resolution, parents))
-                    return refined
+                    return (*refined, 0)
 
                 _, plain, notes = run(False, same)
                 assert not calls and "keep_unseen" not in notes, (name, back)
@@ -4020,7 +4825,7 @@ def a_refinement_that_keeps_what_its_picture_does_not_show_hands_over_the_kept_s
 
                 big = np.array([[0.7, 0.1, 0.2], [-0.2, 0.3, 0.1], [0.1, -0.4, 0.3], [0.2, 0.2, -0.3]])
                 tetra = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])
-                _, mesh, _ = run(True, lambda *args, **kwargs: (big, tetra))
+                _, mesh, _ = run(True, lambda *args, **kwargs: (big, tetra, 0))
                 own = big * (turn if back else 1)
                 assert abs(mesh.cube_scale - refine.CUBE_FIT / 0.7) < 1e-6, mesh.cube_scale
                 assert np.allclose(mesh.vertices.double().numpy() / mesh.cube_scale, own, atol=1e-6)
@@ -4320,7 +5125,7 @@ def an_asked_1536_stage_alone_foreseen_not_to_fit_gives_way_to_the_1024_stage() 
     sampled: list[int] = []
     world = World()
     world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
     kept = memory.sample_mib
     try:
         memory.sample_mib = lambda tokens, use, largest=0: world.limit + 1 if tokens == counted.get(1536) else 1
@@ -4348,7 +5153,7 @@ def a_finished_sampling_is_never_lost_to_its_surface() -> None:
         seen: list = []
         sampled: list = []
         world.taps["d3d_extract"] = [lambda stage, tables, beside: seen.append((tables, beside))]
-        world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+        world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
         world.run([request("R")], direct3d=True, paired=False)
         assert world.states() == {"R": "done"} and sampled == [1536], (world.results, sampled)
         # the first try beside the stage's network, every later one with it let go
@@ -4395,7 +5200,8 @@ def the_sampling_rule_counts_a_crowded_window_where_the_class_copies_windows() -
 def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     """A 1536 stage alone given way says why, in the prop's notes and in the words the launcher shows
     (direct3d.gave_way_words): video memory short - needed and free as the rule and the cap say -, or the page-locked
-    RAM the store cannot lend; an attempt that ran out of memory as it ran says that."""
+    RAM the store cannot lend, whose advice names who holds it (other programs, or the 3D tool's own share: a
+    restart); an attempt that ran out of memory as it ran says that."""
     from pixal3d.staged import direct3d, direct3d_memory as memory
 
     if REAL_LOADER:
@@ -4423,11 +5229,239 @@ def a_stage_given_way_at_its_start_says_what_was_short() -> None:
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
     assert "of RAM and" in retreat["why"] and retreat["free_mib"] <= retreat["needed_mib"], retreat
+    assert "close other programs" in retreat["why"] and "restart" not in retreat["why"], retreat
+    world = World()
+    world.ram_room = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
+    world.ram_own = True                # the process's own share held it back: other programs are not to blame
+    world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+    retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
+    assert world.states() == {"R": "done"} and retreat["by"] == "ram", (world.results, retreat)
+    assert "restart Spellcast3D" in retreat["why"] and "close other programs" not in retreat["why"], retreat
     world = World()
     world.fail_step[("d3d_s1536", "R", 1)] = [oom()]
     world.run([request("R")], direct3d=True, paired=False)
     retreat = world.puts["R"]["notes"]["direct3d"]["retreat"]
     assert retreat["by"] == "card" and "ran out of video memory" in retreat["why"] and "needed_mib" not in retreat
+
+
+@test
+def ram_that_looks_short_is_looked_at_again_after_the_freed_heap_goes_back() -> None:
+    """A stage whose page-locked RAM looks short gives the heap this process freed back to the system
+    (store.release_freed_ram) and looks again before it gives way: where that makes the room, the 1536 stage runs; a
+    stage that fits never asks for it; one still short after it gives way as before."""
+    from pixal3d.staged import direct3d_memory as memory, settle
+
+    if REAL_LOADER:
+        return
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    short = memory.host_bytes({}, counted[1536]) + memory.STAGE_LOAD_RAM_MIB * memory.MIB - 1
+    kept = settle.release_freed_ram
+    try:
+        for room, freed, stages, released in ((1 << 40, 1 << 30, [1536], 0), (short, 1 << 30, [1536], 1),
+                                              (short, 0, [1024], 1)):
+            world, calls = World(), []
+            world.ram_room = room
+
+            def release(world: Any = world, freed: int = freed) -> int:
+                calls.append(world.ram_room)
+                world.ram_room += freed
+                return freed
+
+            settle.release_freed_ram = release
+            world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+            noted = world.puts["R"]["notes"]["direct3d"]
+            assert world.states() == {"R": "done"} and noted["stages"] == stages, (room, freed, noted)
+            assert len(calls) == released if freed else len(calls) >= released, (room, freed, calls)
+    finally:
+        settle.release_freed_ram = kept
+
+
+@test
+def a_plan_leaves_the_ram_its_load_will_still_take() -> None:
+    """A stage planned before its network is loaded leaves aside what the load will take and keep
+    (direct3d_memory.load_ram): the store's slots still to make - due until its first want(), and not where a closed
+    store left its own to borrow - and what the load takes from the heap: the smaller figure in a process whose heap
+    holds freed memory, the larger in one that has not loaded yet (its slots are due) and at the second look, once the
+    freed heap has gone back to the system."""
+    import tempfile
+
+    import torch
+    from pixal3d.staged import direct3d_memory as memory
+    from pixal3d.staged import settle, store
+
+    with tempfile.TemporaryDirectory() as folder:
+        slots = 2 * 32 * store.MIB
+        made = store.PropStore(Path(folder), "cpu", ram_mib=64, slots=2, slot_mib=32)
+        made.begin({})
+        made.open_prop("a")
+        made.put_device("a", "big", {"x": torch.zeros(8)})
+        assert made.slots_due() == slots, made.slots_due()
+        made.want("a", "big")
+        assert made.slots_due() == 0, made.slots_due()
+        made.close()
+        again = store.PropStore(Path(folder), "cpu", ram_mib=64, slots=2, slot_mib=32)
+        assert again.slots_due() == 0, again.slots_due()         # the closed store's slots wait to be borrowed
+        again.close()
+    if REAL_LOADER:
+        return
+    counted: dict[int, int] = {}
+    world = World()
+    world.ram_room = 0
+    world.taps["d3d_tokens"] = [lambda stage, count: counted.setdefault(stage, count)]
+    world.run([request("R")], direct3d=True, paired=False)
+    needed = memory.host_bytes({}, counted[1536])
+    warm, bare = memory.STAGE_LOAD_RAM_MIB * memory.MIB, memory.BARE_HEAP_LOAD_RAM_MIB * memory.MIB
+    slots = 256 * memory.MIB
+    assert warm < bare, (warm, bare)
+    kept = settle.release_freed_ram
+    try:
+        # (the store's slots due, the room at the plan, the freed heap the second look gets back, the stage made)
+        for due, room, freed, stages in ((0, needed + warm, 0, [1536]),                 # a process that has loaded
+                                         (0, needed + warm - 1, 0, [1024]),
+                                         (slots, needed + slots + bare, 0, [1536]),     # a process's first load
+                                         (slots, needed + slots + bare - 1, 0, [1024]),
+                                         (0, needed + warm - 1, bare - warm + 1, [1536]),       # the second look
+                                         (0, needed + warm - 1, bare - warm, [1024])):
+            world = World()
+            world.ram_room, world.slots_due = room, due
+
+            def release(world: Any = world, freed: int = freed) -> int:
+                world.ram_room += freed
+                return freed
+
+            settle.release_freed_ram = release
+            world.run([request("R", refine_stages=(1536,))], direct3d=True, paired=False)
+            noted = world.puts["R"]["notes"]["direct3d"]
+            assert world.states() == {"R": "done"} and noted["stages"] == stages, (due, room, freed, noted)
+    finally:
+        settle.release_freed_ram = kept
+
+
+@test
+def the_share_of_the_ram_counts_what_is_the_process_s_own() -> None:
+    """PropStore.pinned_limit holds the process to its share of the PC's RAM by store.own_ram: memory taken from the
+    heap, or as an anonymous map (what a page-locked loan is), counts in full; the pages of a file the process has
+    mapped and read through - its libraries' code, a model's file - do not, resident as they are."""
+    import mmap
+    import tempfile
+    import zlib
+
+    import numpy as np
+    from pixal3d.staged import store
+
+    size, slack = 96 * store.MIB, 24 * store.MIB
+    before = store.own_ram()
+    heap = np.ones(size, dtype=np.uint8)
+    assert abs(store.own_ram() - before - size) <= slack, (store.own_ram() - before, "heap")
+    before = store.own_ram()
+    loan = mmap.mmap(-1, size)
+    np.frombuffer(loan, dtype=np.uint8)[:] = 1
+    assert abs(store.own_ram() - before - size) <= slack, (store.own_ram() - before, "an anonymous map")
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "model.bin"
+        path.write_bytes(bytes(size))
+        before = store.own_ram()
+        with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            zlib.crc32(mapped)
+            assert abs(store.own_ram() - before) <= slack, (store.own_ram() - before, "a mapped file")
+        kept = store.own_ram
+        try:
+            made = store.PropStore(Path(folder), "cpu", ram_mib=64, slots=0)
+            for available, own, limit in ((12, 3, (5 * store.GIB, True)),       # half of 16 GiB less the process's own
+                                          (4, 3, (4 * store.GIB - store.RAM_FLOOR, False)),     # the PC's RAM binds
+                                          (12, 9, (0, True))):
+                store.read_ram_with(lambda available=available: (16 * store.GIB, available * store.GIB))
+                store.own_ram = lambda own=own: own * store.GIB
+                assert made.pinned_limit() == limit, (available, own, made.pinned_limit())
+            made.close()
+        finally:
+            store.own_ram = kept
+            store.read_ram_with(None)
+    del heap, loan
+
+
+FREED_TENSORS_CHILD = r"""
+import sys
+import threading
+import time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import pixal3d_server
+pixal3d_server.configure_env(Path(sys.argv[2]), True, "flash_attn")
+import psutil
+import torch
+MIB = 1 << 20
+own = lambda: psutil.Process().memory_full_info().uss
+before = own()
+for size in (96, 200, 96):
+    block = torch.empty(size * MIB, dtype=torch.uint8).fill_(1)
+    del block
+print("left", (own() - before) // MIB)
+before = own()
+made = []
+worker = threading.Thread(target=lambda: made.extend(torch.empty(96 * MIB, dtype=torch.uint8).fill_(1) for _ in "ab"))
+worker.start()
+worker.join()
+time.sleep(0.5)                 # the thread has ended for the system as well
+made.clear()
+print("left", (own() - before) // MIB)
+"""
+
+
+@test
+def the_ram_of_a_freed_tensor_is_the_system_s_again_as_the_launcher_sets_the_process_up() -> None:
+    """The 3D program's settings for PyTorch's allocator of CPU memory (pixal3d_server.configure_env), in a process
+    of its own as the 3D program is one: the RAM of CPU tensors of 64 MiB and more - the store's resting copies, a
+    network's weights on their way to the card, a surface's grids - is the system's again once they are freed, the
+    first ones of the process's life as well, and those a thread made that has ended since (the dual grid's).
+    Without the settings Windows keeps each of them, whole, for as long as the process lives, where it counts against
+    the page-locked RAM of every later stage."""
+    import subprocess
+
+    plain = {name: value for name, value in os.environ.items() if not name.startswith("MIMALLOC_")}
+    done = subprocess.run([sys.executable, "-B", "-c", FREED_TENSORS_CHILD, str(common.LIVE_LAUNCHERS), os.getcwd()],
+                          capture_output=True, text=True, timeout=300, env={**plain, "CUDA_VISIBLE_DEVICES": "-1"})
+    left = [int(line.split()[1]) for line in done.stdout.splitlines() if line.startswith("left ")]
+    assert done.returncode == 0 and len(left) == 2, done.stdout[-2000:] + done.stderr[-2000:]
+    assert left[0] <= 32, f"{left[0]} MiB of 392 MiB made and freed by one thread stayed in the process"
+    assert left[1] <= 32, f"{left[1]} MiB of 192 MiB made by a thread that ended, freed by another, stayed"
+
+
+@test
+def the_grid_made_ahead_is_made_by_a_thread_that_ends_with_it() -> None:
+    """refine._grid_ahead: each prop's dual grid is made on a thread of its own that has ended once the grid is
+    there, and `_grid` hands that grid to encode. A thread that waited for the next grid would keep this one's RAM
+    on Windows after encode, on the engine's thread, has let go of it."""
+    import torch
+    from pixal3d.staged import refine
+
+    mesh = {"vertices": torch.rand(300, 3) - 0.5, "faces": torch.arange(300, dtype=torch.int32).view(-1, 3)}
+    store = types.SimpleNamespace(get_large=lambda prop, name: mesh)
+    makers: list[threading.Thread] = []
+    real = refine.dual_grid
+
+    def dual_grid(vertices: Any, faces: Any, resolution: int) -> tuple:
+        makers.append(threading.current_thread())
+        return real(vertices, faces, resolution)
+
+    refine.dual_grid = dual_grid
+    try:
+        props = [types.SimpleNamespace(id=name) for name in ("R", "R2")]
+        for prop in props:
+            refine._grid_ahead(store, prop, 64)
+        grids = [refine._grid(store, prop, mesh, 64) for prop in props]
+    finally:
+        refine.dual_grid = real
+    for maker in makers:
+        maker.join(10.0)
+    assert len(makers) == 2 and makers[0] is not makers[1] and threading.current_thread() not in makers, makers
+    assert not any(maker.is_alive() for maker in makers), "a grid's thread lives on"
+    expected = real(mesh["vertices"], mesh["faces"], 64)
+    assert not store.mesh_grids and all(torch.equal(a, b) for grid in grids for a, b in zip(grid, expected))
 
 
 @test
@@ -4440,7 +5474,7 @@ def named_stages_run_in_turn_each_on_the_mesh_of_the_one_before() -> None:
     for stages in ((512, 1024, 1536), (1024, 1536), (512,)):
         world = World()
         sampled: list[tuple] = []
-        world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append(stage)]
+        world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append(stage)]
         world.run([request("R", refine_stages=stages), request("R2", refine_stages=stages, seed=7), request("A")],
                   direct3d=True)
         assert world.states() == {"R": "done", "R2": "done", "A": "done"}, world.results
@@ -4517,7 +5551,7 @@ def a_1536_stage_that_runs_out_of_memory_gives_way_to_the_1024_stage() -> None:
         expect_alone(world, "A")
     rows_seen: list = []
     world = World()
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: rows_seen.append((stage, rows))]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: rows_seen.append((stage, rows))]
     world.fail_step[("d3d_s1024", "R", 1)] = [oom()]
     world.run([request("R", refine_stages=(1024,))], direct3d=True, paired=False)
     assert world.states() == {"R": "done"}, world.results
@@ -4557,7 +5591,7 @@ def d3d_give_way(stages: tuple, stage: int, way: str) -> Any:
         world.surface_ooms = {stage: len(direct3d.SURFACE_TRIES)}
     world.ram_room = 1 << 30
     sampled: list = []
-    world.taps["d3d_sample"] = [lambda stage, tokens, rows: sampled.append((stage, rows))]
+    world.taps["d3d_sample"] = [lambda stage, tokens, rows, **_: sampled.append((stage, rows))]
     world.sampled = sampled
     try:
         world.run([request("R", refine_stages=stages)], direct3d=True, paired=False)

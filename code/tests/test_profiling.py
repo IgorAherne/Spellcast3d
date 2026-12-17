@@ -873,14 +873,15 @@ def test_membench_batch_body_passes_the_launchers_validation(tmp_path: Path, mon
     assert server.BatchRunner._refusal(SimpleNamespace(projects_root=work.resolve()), request) is None
     assert all(server.validate(item) is None for item in request.items)
     hub_keys = {"id", "image_path", "seed", "resolution", "decimation_target", "texture_size", "views", "views_dir",
-                "out_path", "geometry", "textured"}             # adapters/pixal3d.py _request + the id of _start
+                "out_path", "detail_path", "geometry", "textured"}  # adapters/pixal3d.py _request + the id of _start
     # the bench names the geometry only for a prop set to Hi3D (the launcher's default is Pixal3D's own), and
     # never asks for a prop without its texture
     assert all(set(item) | {"geometry", "textured"} == hub_keys for item in body["items"])
     # (and never refines a model that exists: only a 3D job with the parameter "refine" does, _refining)
     assert set(server.BatchItem.model_fields) == hub_keys | {"refine_from", "refine_passes", "refine_stages",
                                                              "refine_imported", "refine_all_round", "shape_picture",
-                                                             "shape_rect", "shape_back", "refine_keep_unseen"}
+                                                             "shape_rect", "shape_back", "refine_keep_unseen",
+                                                             "refine_detail"}
     # ... unless its props file says so: a model refined by the picture of its back, a part of a sheet, what that
     # picture does not show kept
     (pictures / "model.glb").write_bytes(b"x")

@@ -80,7 +80,7 @@ WAIT_POLL = 5.0                         # seconds between looks at an installer 
 EXIT_POLL = 0.5
 # qwen_download.py's exit codes (its EXIT_*; a test compares them): 2 is argparse's own, a bad argv
 EXIT_OK, EXIT_FAILED, EXIT_CHECKSUM, EXIT_DISK_FULL, EXIT_DENIED, EXIT_NO_SOURCE = 0, 1, 3, 4, 5, 6
-EXIT_NOT_SERVED, EXIT_CERTIFICATE = 7, 8
+EXIT_NOT_SERVED, EXIT_CERTIFICATE, EXIT_GONE = 7, 8, 9
 
 
 @dataclass(frozen=True)
@@ -314,9 +314,10 @@ class BackgroundDownload:
             return (f"This build of Spellcast3D does not know where to download {name} from yet. Update "
                     f"Spellcast3D, then try again.")
         if code == EXIT_NOT_SERVED:
-            return (f"{title} cannot be downloaded: the server answered that a file is not there, or not to be had "
-                    f"(another try would change nothing). Update Spellcast3D, then try again; if it still fails, "
-                    f"please report it. {hint}")
+            return (f"{title} cannot be downloaded: the server refuses to give out a file (another try would change "
+                    f"nothing). Update Spellcast3D, then try again; if it still fails, please report it. {hint}")
+        if code == EXIT_GONE:
+            return f"{models.gone_words(f'a file of {name}')} {hint}"
         if code == EXIT_CERTIFICATE:
             return certs.refused_words(f"the download site of {name} (code/logs/{self.log_file.name} names it)")
         return f"The download of {name} stopped unexpectedly (exit code {code}). {hint}"

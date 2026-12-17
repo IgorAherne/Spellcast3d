@@ -63,7 +63,8 @@ Large arrays are deflated on a thread pool while the records are built (zlib rel
 makes a million-triangle mesh several times faster to write; the bytes are the same either way.
 
 parse_fbx reads such a file back into records whose properties stay encoded, so set_embedded_map can
-swap one embedded map (the artist's painting on a bake) and write the rest back byte for byte.
+swap one embedded map (the artist's painting on a bake) and write the rest back byte for byte, and renamed can
+give a bake's file the names it is saved under for the artist.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ from __future__ import annotations
 import os
 import struct
 import zlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from itertools import count
@@ -672,6 +673,49 @@ def set_embedded_map(data: bytes, image: bytes, key: str = "basecolor") -> bytes
     if content is None or content.props in ([], [b"R" + bytes(4)]):
         return None
     content.props = [_encode(bytes(image))]
+    return _file_bytes(root)
+
+
+_FILE_RECORDS = frozenset({b"Filename", b"RelativeFilename", b"FileName"})     # a Video's and a Texture's file
+_DOCUMENT_PROPERTIES = frozenset({"DocumentUrl", "SrcDocumentUrl", "Original|FileName"})
+
+
+def _string(prop: bytes) -> str | None:
+    """An encoded property's text, or None when it is no string."""
+    return prop[5:].decode("utf-8", "replace") if prop[:1] == b"S" else None
+
+
+def renamed(data: bytes, name: str, files: Mapping[str, str]) -> bytes:
+    """The FBX ``data`` (written here) as the file ``<name>.fbx`` beside other files: every map file it names that
+    ``files`` lists ({"maps/basecolor.png": "Crate_basecolor.png"}, either slash) is named as given there, the file
+    names itself <name>.fbx, and its model and mesh are called ``name`` (as write_fbx_materials calls them).
+    Everything else, the embedded maps included, stays byte for byte."""
+    root = parse_fbx(data)
+    names = {old.replace("\\", "/"): new for old, new in files.items()}
+
+    def flat(prop: bytes) -> bytes:
+        new = names.get((_string(prop) or "").replace("\\", "/"))
+        return prop if new is None else _encode(new)
+
+    def properties(node: _Node, wanted: frozenset[str], value: Callable[[bytes], bytes]) -> None:
+        for block in (child for child in node.children if child.name == b"Properties70"):
+            for entry in block.children:
+                if entry.props and _string(entry.props[0]) in wanted:
+                    entry.props[-1] = value(entry.props[-1])
+
+    for top in root.children:
+        if top.name == b"FBXHeaderExtension":
+            for info in (child for child in top.children if child.name == b"SceneInfo"):
+                properties(info, _DOCUMENT_PROPERTIES, lambda prop: _encode(f"{name}.fbx"))
+        elif top.name == b"Objects":
+            for node in top.children:
+                if node.name in (b"Video", b"Texture"):
+                    for child in node.children:
+                        if child.name in _FILE_RECORDS and child.props:
+                            child.props[0] = flat(child.props[0])
+                    properties(node, frozenset({"Path"}), flat)
+                elif node.name in (b"Model", b"Geometry") and len(node.props) > 1:
+                    node.props[1] = _encode(_name(name, node.name.decode("ascii")))
     return _file_bytes(root)
 
 

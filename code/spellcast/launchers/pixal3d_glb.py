@@ -8,24 +8,32 @@ followed by what the launcher does with the mesh (the turn to face +Z, the strea
 (3D-Refine, and the Hi3D Shape) takes to_glb's remesh=False branch instead: the remesh rebuilds the surface where the
 unsigned distance to the decoded mesh is one cell of a 512 grid, so it lays every surface a cell further out, closes
 every gap under two cells (fingers) and drops what is finer than its grid - Hi3D's mesh is one closed surface made at
-its full grid already, and remeshed after every refinement a model would grow fatter by a cell each time. It is
-cut where the work changes sides:
+its full grid already, and remeshed after every refinement a model would grow fatter by a cell each time. Where a
+refinement kept the surface of the model it was given, that model's own triangles among the mesh's are left out of
+the simplification, with that model's normals (own_triangles): the side the artist asked to keep is the one they
+had. It is cut where the work changes sides:
 
     cpu  bvh       the decoded mesh's BVH: cuBVH builds its tree on the CPU for seconds (without Python's lock, in
                    Spellcast3D's build of cumesh) while the GPU thread decodes the next prop. With a cumesh whose
                    cuBVH can be built without the card (`upload=False`, Spellcast3D's wheel from round F on) the
                    tree stays in RAM and takes nothing on the card here; with an older cumesh, which uploads at
                    construction, it is built here only when the engine has room for it on the card meanwhile, else
-                   by geometry
+                   by geometry. Before it, for a refinement that kept the given model's surface, which of the
+                   mesh's triangles are that model's own (own_triangles)
     gpu  geometry  the remesh guided by that BVH (uploaded for the step, the card copy let go when it returns),
-                   simplify, the clean-up, the degenerate faces, and the GPU half of CuMesh.uv_unwrap (the fast
-                   clustering into charts) with the vertex normals
+                   simplify (around the given model's own triangles), the clean-up, the degenerate faces, and the
+                   GPU half of CuMesh.uv_unwrap (the fast clustering into charts) with the vertex normals - for a
+                   mesh much finer than an ordinary model, on a copy of it reduced to one (charted_copy), with the
+                   copy's triangles nearest to the mesh's vertices and faces
     cpu  unwrap    the rest of CuMesh.uv_unwrap: xatlas on the charts (always CPU code); then, Spellcast3D's own,
-                   the atlas's small islands joined onto their neighbours (uv_islands) and the atlas packed again
+                   the atlas's small islands joined onto their neighbours (uv_islands), a copy's atlas carried over
+                   to the mesh and its small islands joined again (uv_carry), and the atlas packed again
     gpu  bake      the texels' places on the mesh (nvdiffrast in UV space), moved onto the decoded mesh (its BVH
                    again: the same tree uploaded once more, or built again with an older cumesh), the texture
                    volume sampled there
-    cpu  export    the texture clean-up (cv2.inpaint), the trimesh, the turn, the streak check, the file
+    cpu  export    the texture clean-up (cv2.inpaint), the trimesh, the turn, the streak check, the file; then,
+                   Spellcast3D's own, the model's detail surface beside it where the request names a detail_path
+                   (_write_detail: a refiner's decoded mesh, which the engine reduced to the detail's faces)
 
 Each step is to_glb's (and uv_unwrap's) code in their order, with their dtypes, devices, arguments and
 empty_cache() points; to_glb's verbose and tqdm lines are left out (the launcher runs it with verbose off), its bar
@@ -111,7 +119,16 @@ FILL_AFTER_REMESH_PERIMETER = 0.06
 # twice the seams of the same model remeshed); with 1 the charts and seams are about the remeshed model's, the shape
 # the same.
 SKINNY_WEIGHT = 1.0
+# What the artist is told when a refinement kept what its picture does not show, but the model's own triangles there
+# were simplified with the rest: this cumesh cannot leave them out, or did not (own_triangles, _Glb._simplified), or
+# the engine could not hold them out of its own reduction.
+UNHELD_WARNING = ("What the picture does not show was kept, but simplified with the rest of the model this time "
+                  "instead of left as your model's own triangles.")
 RASTER_CHUNK = 100000                 # faces rasterized at a time (to_glb's own figure)
+# What the artist is told of a refined model whose detail surface could not be saved (a full disk): it is made all the
+# same, and its own mesh is what a refinement starts from and a bake reads.
+DETAIL_MISSING = ("Its full-detail surface could not be kept, so refining and baking this model use the mesh "
+                  "you see.")
 # A model made without its texture: the base colour, roughness and metallic of every texel (the page's bare clay,
 # viewer3d.js CLAY, matt and no metal).
 PLAIN_COLOUR = (126, 133, 145)
@@ -122,8 +139,13 @@ PLAIN_ROUGHNESS, PLAIN_METALLIC = 153, 0
 DECODED = ("vertices", "faces")                         # finish_steps: the decoded mesh (CPU); bvh builds from it
 VOXELS = ("voxels",)                                    # finish_steps: the texture volume (TextureVoxels: in RAM, or
 #                                                         in the prop's work folder until the bake)
+GIVEN = ("given",)                                      # finish_steps, for a refinement that kept the given model's
+#                                                         surface: what reads that model (bvh takes it)
+KEPT = ("kept",)                                        # bvh: that model's own triangles in the decoded mesh (Kept)
 CHARTS = ("num_charts", "chart_vertices", "chart_faces", "chart_vertex_offset", "chart_face_offset", "chart_vmap",
           "unwrap_vertices", "normals")                 # geometry
+CARRIED = ("charted_vertices", "charted_faces", "unwrap_faces", "near_vertex", "near_face")   # geometry, for a mesh
+#                                                         charted as a coarser copy (charted_copy)
 SOURCE = ("source_vertices", "source_faces")            # geometry: the decoded mesh as CuMesh reads it (DECODED's
 #                                                         tensors themselves), for the bake
 HELD = ("bvh", "card_mib")                              # bvh or geometry, when the engine gave it room: the BVH kept
@@ -184,52 +206,315 @@ def fill_after_remesh(cumesh: Any, mesh: Any) -> Any:
         return mesh
 
 
-def join_islands(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any]:
-    """xatlas's atlas (CPU tensors: vmap into positions, faces over the split vertices, uvs) with its small islands
-    joined onto their neighbours (uv_islands) and packed again by xatlas from those UVs: far fewer crumbs, the
-    same triangles in the same order. As it was when nothing joins, or PIXAL3D_JOIN_ISLANDS is off; the join never
-    costs the mesh: if it fails, xatlas's atlas stays."""
-    if os.environ.get("PIXAL3D_JOIN_ISLANDS", "").strip().lower() in ("off", "0", "false", "no"):
+def finished_atlas(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any, copy: dict | None = None
+                   ) -> tuple[Any, Any, Any]:
+    """xatlas's atlas of the charts (CPU tensors: vmap into the charted vertices, faces over the split vertices, uvs)
+    -> the mesh's, in the same dtypes: the small islands joined onto their neighbours (join_islands); for a mesh
+    charted as a copy (`copy`: CARRIED's tensors, whose "charted_vertices" vmap indexes), the copy's atlas carried
+    over to the mesh (`positions`, uv_carry) and the small islands joined again; and the atlas packed again by xatlas
+    from those UVs where anything changed. The mesh's own atlas when the pack fails (a copy's is its only one)."""
+    import uv_carry
+
+    charted = (copy["charted_vertices"] if copy else positions).numpy()
+    atlas_vmap, atlas_faces, atlas_uvs, joined = join_islands(charted, vmap.numpy(), faces.numpy(), uvs.numpy())
+    if copy:
+        started = time.perf_counter()
+        atlas_vmap, atlas_faces, atlas_uvs, alone = uv_carry.carried_atlas(
+            positions.numpy(), copy["unwrap_faces"].numpy(), charted, copy["charted_faces"].numpy(), atlas_vmap,
+            atlas_faces, atlas_uvs, copy["near_vertex"].numpy(), copy["near_face"].numpy())
+        print(f"[spellcast] The atlas of a copy of {len(copy['charted_faces']):,} faces carried over to the model's "
+              f"{len(atlas_faces):,} ({alone:,} faces laid on their own; {time.perf_counter() - started:.1f} s).",
+              flush=True)
+        atlas_vmap, atlas_faces, atlas_uvs, _ = join_islands(positions.numpy(), atlas_vmap, atlas_faces, atlas_uvs)
+    elif not joined:
         return vmap, faces, uvs
-    import numpy as np
-    import torch
+    try:
+        packed_vmap, packed_faces, packed_uvs = packed_atlas(cumesh, positions.numpy(), atlas_vmap, atlas_faces,
+                                                             atlas_uvs)
+    except Exception as exc:
+        if copy:
+            raise
+        print(f"[spellcast] Note: the small UV islands were left as xatlas made them ({type(exc).__name__}: {exc}).",
+              flush=True)
+        return vmap, faces, uvs
+    return packed_vmap.type(vmap.dtype), packed_faces, packed_uvs
+
+
+def join_islands(positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any, int]:
+    """An atlas (numpy: vmap into positions, faces over the split vertices, uvs) with its small islands joined onto
+    their neighbours (uv_islands): far fewer crumbs, the same triangles in the same order, the joined islands where
+    they lay (packed_atlas packs it again). Also how many joined: none when PIXAL3D_JOIN_ISLANDS is off; the join
+    never costs the mesh: if it fails, the atlas stays as it was."""
+    if os.environ.get("PIXAL3D_JOIN_ISLANDS", "").strip().lower() in ("off", "0", "false", "no"):
+        return vmap, faces, uvs, 0
     import uv_islands
 
     started = time.perf_counter()
     try:
-        joined_vmap, joined_faces, joined_uvs, joined = uv_islands.join_small_charts(
-            positions.numpy(), vmap.numpy(), faces.numpy(), uvs.numpy())
-        if joined == 0:
-            return vmap, faces, uvs
-        # xatlas packs it again as a few meshes of whole islands (uv_islands.chart_groups): it reads the charts of
-        # several meshes side by side, and those of one mesh of 300k triangles in ten times the time.
-        points = np.ascontiguousarray(positions.numpy()[joined_vmap], dtype=np.float32)
-        units = np.ascontiguousarray(uv_islands.packing_units(joined_uvs), dtype=np.float32)
-        atlas = cumesh.Atlas()
-        parts = []
-        for triangles in uv_islands.chart_groups(joined_faces, len(joined_vmap)):
-            corners, local = np.unique(joined_faces[triangles], return_inverse=True)
-            parts.append((triangles, corners))
-            atlas.add_mesh(torch.from_numpy(points[corners]),
-                           torch.from_numpy(np.ascontiguousarray(local.reshape(-1, 3), dtype=np.int32)),
-                           uvs=torch.from_numpy(units[corners]))
-        atlas.compute_charts(use_input_mesh_uvs=True)
-        atlas.pack_charts()
-        packed_vmap, packed_uvs = [], []
-        packed_faces = torch.empty((len(joined_faces), 3), dtype=torch.int32)
-        for index, (triangles, corners) in enumerate(parts):
-            xref, part_faces, part_uvs = atlas.get_mesh(index)
-            packed_faces[torch.from_numpy(triangles)] = part_faces + sum(len(part) for part in packed_vmap)
-            packed_vmap.append(torch.from_numpy(joined_vmap[corners])[xref.long()])
-            packed_uvs.append(part_uvs)
-        packed_vmap, packed_uvs = torch.cat(packed_vmap).to(vmap.dtype), torch.cat(packed_uvs)
+        joined_vmap, joined_faces, joined_uvs, joined = uv_islands.join_small_charts(positions, vmap, faces, uvs)
     except Exception as exc:
         print(f"[spellcast] Note: the small UV islands were left as xatlas made them ({type(exc).__name__}: {exc}).",
               flush=True)
-        return vmap, faces, uvs
-    print(f"[spellcast] Joined {joined:,} small UV islands onto their neighbours "
-          f"({time.perf_counter() - started:.1f} s).", flush=True)
-    return packed_vmap, packed_faces, packed_uvs
+        return vmap, faces, uvs, 0
+    if joined:
+        print(f"[spellcast] Joined {joined:,} small UV islands onto their neighbours "
+              f"({time.perf_counter() - started:.1f} s).", flush=True)
+    return joined_vmap, joined_faces, joined_uvs, joined
+
+
+def packed_atlas(cumesh: Any, positions: Any, vmap: Any, faces: Any, uvs: Any) -> tuple[Any, Any, Any]:
+    """An atlas (numpy: vmap into positions, faces over the split vertices, uvs) packed by xatlas from its own UVs,
+    its islands as they are -> CPU tensors (vmap int64, faces int32, uvs float32), the faces in their order."""
+    import numpy as np
+    import torch
+    import uv_islands
+
+    # xatlas packs it as a few meshes of whole islands (uv_islands.chart_groups): it reads the charts of several
+    # meshes side by side, and those of one mesh of 300k triangles in ten times the time. It is handed the mesh
+    # XATLAS_SPAN across: it leaves out of every chart a face whose area is under FLT_EPSILON in the units it is
+    # given, which in the unit box is one of a few thousand faces of a model of 2M (each a crumb of its own).
+    points = positions[vmap]
+    span = float((points.max(axis=0) - points.min(axis=0)).max()) if len(points) else 0.0
+    points = np.ascontiguousarray(points * (XATLAS_SPAN / span if span > 0 else 1.0), dtype=np.float32)
+    units = np.ascontiguousarray(uv_islands.packing_units(uvs), dtype=np.float32)
+    atlas = cumesh.Atlas()
+    parts = []
+    for triangles in uv_islands.chart_groups(faces, len(vmap)):
+        corners, local = np.unique(faces[triangles], return_inverse=True)
+        parts.append((triangles, corners))
+        atlas.add_mesh(torch.from_numpy(points[corners]),
+                       torch.from_numpy(np.ascontiguousarray(local.reshape(-1, 3), dtype=np.int32)),
+                       uvs=torch.from_numpy(units[corners]))
+    atlas.compute_charts(use_input_mesh_uvs=True)
+    atlas.pack_charts()
+    packed_vmap, packed_uvs = [], []
+    packed_faces = torch.empty((len(faces), 3), dtype=torch.int32)
+    for index, (triangles, corners) in enumerate(parts):
+        xref, part_faces, part_uvs = atlas.get_mesh(index)
+        packed_faces[torch.from_numpy(triangles)] = part_faces + sum(len(part) for part in packed_vmap)
+        packed_vmap.append(torch.from_numpy(np.asarray(vmap)[corners])[xref.long()])
+        packed_uvs.append(part_uvs)
+    packed_uvs = torch.cat(packed_uvs)
+    square(units[faces], packed_uvs, packed_faces)
+    return torch.cat(packed_vmap).long(), packed_faces, packed_uvs
+
+
+def square(given: Any, packed_uvs: Any, packed_faces: Any) -> None:
+    """Undo the stretch of a packed atlas that is not square: the binding divides xatlas's coordinates by its atlas's
+    width and its height, so an atlas twice as wide as high comes back with every face stretched twice along v.
+    xatlas only moves, turns and scales the charts it packs alike, so the faces' maps from their given UVs (`given`,
+    F x 3 x 2) to the packed ones (packed_uvs, a CPU tensor, rows packed_faces) tell its width over its height; the
+    longer side is scaled to the shorter's units, in place (the atlas then fills that much of the square)."""
+    import numpy as np
+
+    before = given[:, 1:] - given[:, :1]                                    # F x 2 x 2: edges as rows
+    corners = packed_uvs.numpy()[packed_faces.numpy()].astype(np.float64)
+    after = corners[:, 1:] - corners[:, :1]
+    det = before[:, 0, 0] * before[:, 1, 1] - before[:, 0, 1] * before[:, 1, 0]
+    usable = np.abs(det) > 1e-12 * np.maximum((before ** 2).sum((1, 2)), 1e-300)
+    if not usable.any():
+        return
+    maps = np.linalg.solve(before[usable], after[usable])                   # rows map given -> packed
+    along_u, along_v = np.median((maps[:, :, 0] ** 2).sum(1)), np.median((maps[:, :, 1] ** 2).sum(1))
+    wide = float(np.sqrt(along_v / along_u)) if along_u > 0 else 1.0     # the atlas's width over its height
+    if abs(wide - 1.0) < 1e-3:
+        return
+    if wide > 1:
+        packed_uvs[:, 1] /= wide
+    else:
+        packed_uvs[:, 0] *= wide
+
+
+# ---- the atlas of a fine mesh, made on a coarser copy of it ---------------------------------------------------------
+
+# A mesh of more than COPY_ABOVE faces is charted as a copy of itself reduced to CHART_FACES, and takes the copy's
+# atlas (uv_carry): its islands then follow the shape, not the triangles, and xatlas's charting - which grows with
+# the square of a chart's faces - works on the faces of an ordinary model. A mesh of fewer is charted itself, as
+# before: the 3D stage's models (its High-poly detail, 300k by default) and a refined model of 300k (its kept side on
+# top: 305-320k), which a copy of nearly its own faces would only cost the carrying.
+CHART_FACES = 300_000
+COPY_ABOVE = 450_000
+XATLAS_SPAN = 1000.0                # the mesh's size across as packed_atlas hands it to xatlas
+
+
+def without_degenerate(cumesh: Any, mesh: Any) -> Any:
+    """The CuMesh without its faces of (nearly) no area, which fail xatlas's normal assertions: a new CuMesh when it
+    had any, else the same."""
+    import torch
+
+    vertices, faces = mesh.read()
+    corners = vertices[faces.long()]
+    degenerate = torch.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0], dim=1).norm(dim=1) < 1e-10
+    if not degenerate.any():
+        return mesh
+    kept = cumesh.CuMesh()
+    kept.init(vertices, faces[~degenerate])
+    return kept
+
+
+def charted_copy(cumesh: Any, mesh: Any) -> Any:
+    """The copy of a mesh (a CuMesh) its atlas is charted on: a CuMesh reduced to CHART_FACES faces (skinny triangles
+    weighed SKINNY_WEIGHT, as each sliver would be a chart of its own) and cleaned as a simplified mesh is, without
+    the faces xatlas cannot take. None for a mesh of COPY_ABOVE faces or fewer: it is charted itself."""
+    if int(mesh.num_faces) <= COPY_ABOVE:
+        return None
+    copy = cumesh.CuMesh()
+    copy.init(*mesh.read())
+    copy.simplify(CHART_FACES, verbose=False, options={"lambda_skinny": SKINNY_WEIGHT})
+    copy.remove_duplicate_faces()
+    copy.repair_non_manifold_edges()
+    copy.unify_face_orientations()
+    copy.remove_degenerate_faces()
+    return without_degenerate(cumesh, copy)
+
+
+def nearest_triangles(cumesh: Any, copy_vertices: Any, copy_faces: Any, vertices: Any, faces: Any) -> tuple[Any, Any]:
+    """The copy's triangle nearest to each vertex of the mesh and to the middle of each face (CPU int64 tensors),
+    the card's BVH of the copy asked for both."""
+    bvh = cumesh.cuBVH(copy_vertices, copy_faces)
+    _, near_vertex, _ = bvh.unsigned_distance(vertices)
+    _, near_face, _ = bvh.unsigned_distance(vertices[faces.long()].mean(dim=1))
+    del bvh
+    return near_vertex.cpu(), near_face.cpu()
+
+
+# ---- a refinement's kept side: the given model's own triangles, left out of the simplification ---------------------
+
+_locks_vertices: bool | None = None  # whether this cumesh's simplify leaves a mesh's first vertices alone (first use)
+
+
+def locks_vertices() -> bool:
+    """Whether the installed cumesh's simplify leaves a mesh's first vertices as they are (`simplify(...,
+    locked_vertices=n)`: Spellcast3D's cumesh from 0.0.1.post8). Without it nothing can be left out of a
+    simplification: an edge between two border vertices collapses to its middle, so a part reduced alone no longer
+    meets the part left out."""
+    global _locks_vertices
+    if _locks_vertices is None:
+        try:
+            import cumesh
+
+            _locks_vertices = "locked_vertices" in inspect.signature(cumesh.CuMesh.simplify).parameters
+        except Exception:       # no cumesh at all: the steps fail where they first need it, with its own error
+            _locks_vertices = False
+    return _locks_vertices
+
+
+@dataclasses.dataclass
+class Kept:
+    """The given model's own triangles in a refiner's decoded mesh (own_triangles): what the simplification leaves
+    as it is. CPU tensors, in the mesh's frame."""
+    places: Any         # [K, 3] float32: the given model's vertices those triangles stand on
+    normals: Any        # [K, 3] float32: the given model's normals there
+    at: Any             # [V] int64: each vertex of the mesh that is a corner of one - its row of `places`; else -1
+    triangles: Any      # [T, 3] int64: the triangles, as rows of `places` in rising order
+
+
+def own_triangles(vertices: Any, faces: Any, given: tuple[Any, Any, Any]) -> Kept | None:
+    """The triangles of a refiner's decoded mesh (CPU tensors: vertices [V, 3], faces [F, 3]) that are triangles of the
+    model the refinement was given (`given`: its points, faces and vertex normals, numpy, in the mesh's frame), or
+    None where it has none. Where its picture does not show the model the engine's Keep step builds the mesh of the
+    given shape's own triangles; the given shape is the model itself, or its detail surface, which holds the model's
+    triangles wherever no refinement has redrawn them - there to a step of the detail file's grid (detailfile.STEPS
+    along the box's largest side: half a step at most, a fiftieth of a fine voxel). So a triangle is the model's own
+    when each corner lies within one step of a vertex of the model and those three vertices are a triangle of it;
+    its corners take the model's places exactly (Kept.places)."""
+    import numpy as np
+    import torch
+    from scipy.spatial import cKDTree
+
+    import detailfile                   # launchers/ (this script's folder)
+
+    points, triangles, normals = given
+    points = np.ascontiguousarray(points, dtype=np.float32)
+    welded, where = np.unique(points, axis=0, return_inverse=True)      # (a model's UV seams double its vertices)
+    where = where.reshape(-1)
+    mine = vertices.numpy()
+    reach = float((mine.max(0) - mine.min(0)).max()) / detailfile.STEPS
+    distance, nearest = cKDTree(welded).query(mine, distance_upper_bound=reach, workers=min(4, os.cpu_count() or 1))
+    at = np.where(np.isfinite(distance), nearest, -1)
+
+    def keys(corners: Any) -> Any:      # one value per triangle, whichever corner comes first
+        ordered = np.ascontiguousarray(np.sort(corners, axis=1), dtype=np.int64)
+        return ordered.view(np.dtype((np.void, 24))).reshape(-1)
+
+    rows = faces.numpy()
+    corners = at[rows]
+    own = (corners >= 0).all(1)
+    own[own] = np.isin(keys(corners[own]), keys(where[np.asarray(triangles)]))
+    if not own.any():
+        return None
+    used = np.unique(corners[own])
+    row = np.full(len(welded), -1, dtype=np.int64)
+    row[used] = np.arange(len(used))
+    corner = np.zeros(len(mine), dtype=bool)
+    corner[rows[own]] = True
+    summed = np.zeros((len(welded), 3))
+    np.add.at(summed, where, np.asarray(normals, dtype=np.float64))
+    summed = summed[used] / np.maximum(np.linalg.norm(summed[used], axis=1, keepdims=True), 1e-30)
+    return Kept(places=torch.from_numpy(np.ascontiguousarray(welded[used])),
+                normals=torch.from_numpy(summed.astype(np.float32)),
+                at=torch.from_numpy(np.where(corner, row[at], -1)),
+                triangles=torch.from_numpy(np.unique(np.sort(row[corners[own]], axis=1), axis=0)))
+
+
+def at_places(vertices: Any, places: Any) -> Any:
+    """Each vertex's row [V] (int64) in `places` where it stands at one of them bit for bit, else -1 (the card's
+    tensors; a vertex the simplification left alone is where own_triangles put it)."""
+    import torch
+
+    rows, where = torch.unique(torch.cat((places, vertices)), dim=0, return_inverse=True)
+    row = torch.full((len(rows),), -1, dtype=torch.int64, device="cuda")
+    row[where[:len(places)]] = torch.arange(len(places), device="cuda")
+    return row[where[len(places):]]
+
+
+def simplified_around(cumesh: Any, mesh: Any, places: Any, rest: int, options: dict) -> Any:
+    """`mesh` (a CuMesh) simplified to `rest` faces beside those it leaves as they are: the faces whose three
+    vertices stand at `places` (at_places). Those vertices go first and cumesh locks them: an edge between two of them
+    is never collapsed, an edge to one collapses onto it, so the faces left out and the faces reduced keep sharing
+    their vertices and no seam opens. A new CuMesh; None where the locked vertices did not come back as they were (a
+    cumesh that does not do what it says: the caller then simplifies the whole mesh)."""
+    import torch
+
+    vertices, faces = mesh.read()
+    del mesh
+    held = at_places(vertices, places) >= 0
+    count = int(held.sum())
+    order = torch.cat((held.nonzero()[:, 0], (~held).nonzero()[:, 0]))
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(len(order), device="cuda")
+    left_out = int(held[faces.long()].all(1).sum())
+    vertices = vertices[order].contiguous()
+    faces = rank[faces.long()].to(faces.dtype).contiguous()
+    mesh = cumesh.CuMesh()
+    mesh.init(vertices, faces)
+    mesh.simplify(left_out + rest, verbose=False, options=options, locked_vertices=count)
+    after = mesh.read()[0]
+    if after.shape[0] < count or not torch.equal(after[:count], vertices[:count]):
+        return None
+    return mesh
+
+
+def own_normals(normals: Any, vertices: Any, faces: Any, kept: Kept) -> Any:
+    """The vertex normals [V, 3] of a mesh simplified around the given model's own triangles (vertices, faces: the
+    card's tensors), with that model's own normals at each vertex whose every face is one of those triangles, so
+    the kept side shades as the model did. Computed again they would not be: the model's normals took in triangles
+    the Keep step left out (hidden copies inside), and may be the artist's sculpting's. A vertex with any other face
+    about it keeps the computed one - at the seam, and where the simplification left a face across a crevice
+    between the model's vertices, which the model's normals on either bank would light as a bright tooth."""
+    import torch
+
+    at = at_places(vertices, kept.places.cuda())
+    corners = at[faces.long()].sort(dim=1).values
+    triangles = kept.triangles.cuda()
+    rows, where = torch.unique(torch.cat((triangles, corners)), dim=0, return_inverse=True)
+    known = torch.zeros(len(rows), dtype=torch.bool, device="cuda")
+    known[where[:len(triangles)]] = True
+    inside = at >= 0
+    inside[faces.long()[~known[where[len(triangles):]]].reshape(-1)] = False
+    normals = normals.clone()
+    normals[inside] = kept.normals.cuda()[at[inside]]
+    return normals
 
 
 def host_trees() -> bool:
@@ -592,8 +877,9 @@ class _Glb:
     def __init__(self, px: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, views: int, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], inline: bool, types: Any, faces: int = 0,
-                 textured: bool = True, remesh: bool = True) -> None:
+                 textured: bool = True, remesh: bool = True, detail_path: str | None = None) -> None:
         self.px = px
+        self.detail_path = str(detail_path) if detail_path else None    # the detail surface's file (_write_detail)
         self.textured = bool(textured)                          # False: no texture volume, flat maps (plain_maps)
         self.remesh = bool(remesh)                              # False: the decoded mesh simplified, not remeshed
         self.faces = int(faces)                                 # of the decoded mesh
@@ -627,14 +913,16 @@ class _Glb:
 
     def bvh(self, state: dict) -> None:
         """CPU: the BVH of the decoded mesh for the remesh and the bake, built here on the worker thread while the
-        GPU thread decodes the next prop. Reads DECODED. With host trees it is built in RAM alone (`upload=False`:
-        the card is not touched; geometry and bake upload it for their own queries) and kept under "bvh" for both.
+        GPU thread decodes the next prop; before it, the given model's own triangles in the mesh (_own). Reads
+        DECODED. With host trees it is built in RAM alone (`upload=False`: the card is not touched; geometry and
+        bake upload it for their own queries) and kept under "bvh" for both.
         With an older cumesh it uploads as it is built, so it is built here only when the engine's
         state["room_mib"] has room for it on the card meanwhile (HELD); else nothing, and geometry builds it. The
         hold is then written before the build, since the engine counts it from that key; a release meanwhile (a
         decode ran out of memory) takes the key away, and the tree built for nothing is dropped."""
         import cumesh
 
+        self._own(state)
         if host_trees():
             state["bvh"] = cumesh.cuBVH(state["vertices"], state["faces"], upload=False)
             return
@@ -648,6 +936,34 @@ class _Glb:
             return
         state["bvh"] = made
 
+    @staticmethod
+    def _own(state: dict) -> None:
+        """A refinement that kept the given model's surface: that model read (GIVEN, used up here) and its own
+        triangles found in the decoded mesh (KEPT; none: nothing of it is left there). Where this cumesh cannot
+        leave them out of the simplification, or the model cannot be read or matched, the mesh is simplified whole
+        and the artist is told (state "unheld", UNHELD_WARNING): the refinement itself is never lost to it."""
+        given = state.pop("given", None)
+        if given is None:
+            return
+        if not locks_vertices():
+            state["unheld"] = True
+            print("[spellcast] Note: this cumesh cannot leave the given model's own triangles out of the "
+                  "simplification (it needs Spellcast3D's 0.0.1.post8 or later): the whole mesh is simplified.",
+                  flush=True)
+            return
+        began = time.perf_counter()
+        try:
+            kept = own_triangles(state["vertices"], state["faces"], given())
+        except Exception as exc:
+            state["unheld"] = True
+            print(f"[spellcast] Note: the given model's own triangles could not be found in the refined mesh "
+                  f"({type(exc).__name__}: {exc}): the whole mesh is simplified.", flush=True)
+            return
+        if kept is not None:
+            state["kept"] = kept
+            print(f"[spellcast] Kept side: {len(kept.triangles):,} triangles of the mesh are the given model's own and "
+                  f"stay as they are ({time.perf_counter() - began:.1f} s).", flush=True)
+
     def geometry(self, state: dict) -> None:
         """GPU: the decoded mesh -> the cleaned, simplified remesh, split into charts. Reads DECODED and the BVH
         under "bvh" when the bvh step built it; writes SOURCE and CHARTS, all on the CPU, and leaves nothing on the
@@ -658,7 +974,7 @@ class _Glb:
         if host_trees():
             bvh = state.get("bvh")          # the bvh step's tree in RAM; an attempt that failed uploads it again
             try:
-                found = self._geometry(state["vertices"], state["faces"], bvh=bvh, host=True)
+                found = self._geometry(state["vertices"], state["faces"], bvh=bvh, host=True, kept=state.get("kept"))
             finally:
                 if bvh is not None:
                     bvh.release_device()    # the card copy, whatever happened; the tree in RAM serves the bake
@@ -666,14 +982,15 @@ class _Glb:
         else:
             bvh = state.pop("bvh", None)    # the bvh step's, when it built one (an attempt that failed: used again)
             held = int(state.pop("card_mib", 0) or 0)
-            found = self._geometry(state["vertices"], state["faces"], int(state.get("room_mib") or 0), bvh, held)
+            found = self._geometry(state["vertices"], state["faces"], int(state.get("room_mib") or 0), bvh, held,
+                                   kept=state.get("kept"))
             del bvh
         state.update(found)                 # the card's copies died with _geometry's frame
         del found
         torch.cuda.empty_cache()
 
     def _geometry(self, decoded_vertices: Any, decoded_faces: Any, room_mib: int = 0, bvh: Any = None,
-                  bvh_mib: int = 0, host: bool = False) -> dict:
+                  bvh_mib: int = 0, host: bool = False, kept: Kept | None = None) -> dict:
         import numpy as np
         import torch
         import cumesh
@@ -720,36 +1037,49 @@ class _Glb:
             held = {"bvh": bvh, "card_mib": bvh_mib} if 0 < room_mib and bvh_mib <= room_mib else {}
         del bvh
         torch.cuda.empty_cache()
-        mesh = self._cleaned_shell(cumesh, shell) if self.remesh else self._simplified(mesh)
+        unheld = {}
+        if self.remesh:
+            mesh = self._cleaned_shell(cumesh, shell)
+        else:
+            mesh = self._simplified(cumesh, mesh, kept)
+            if mesh is None:                # the vertices cumesh was to lock moved: the whole mesh, and say so
+                print("[spellcast] Note: cumesh did not leave the given model's own triangles as they were: the "
+                      "whole mesh is simplified.", flush=True)
+                kept = None
+                unheld = {"unheld": True}
+                mesh = cumesh.CuMesh()
+                mesh.init(decoded_vertices.cuda(), decoded_faces.cuda())
+                mesh = self._simplified(cumesh, mesh)
         self.report(BARS[2], 3, 6, always=True)
 
         # --- UV parameterization ---
-        # Remove degenerate (zero-area) faces that cause xatlas normal assertion failures
-        verts_tmp, faces_tmp = mesh.read()
-        v0 = verts_tmp[faces_tmp[:, 0]]
-        v1 = verts_tmp[faces_tmp[:, 1]]
-        v2 = verts_tmp[faces_tmp[:, 2]]
-        face_areas = torch.cross(v1 - v0, v2 - v0, dim=1).norm(dim=1)
-        degenerate = face_areas < 1e-10
-        if degenerate.any():
-            good_faces = faces_tmp[~degenerate]
-            mesh = cumesh.CuMesh()
-            mesh.init(verts_tmp, good_faces)
-        del verts_tmp, faces_tmp, v0, v1, v2, face_areas, degenerate
-
-        # CuMesh.uv_unwrap up to its xatlas part, with to_glb's compute_charts_kwargs
+        mesh = without_degenerate(cumesh, mesh)
+        # CuMesh.uv_unwrap up to its xatlas part, with to_glb's compute_charts_kwargs - on the mesh, or on a coarser
+        # copy of it when it is much finer than an ordinary model (charted_copy; unwrap carries the copy's atlas over)
         mesh.remove_degenerate_faces()
+        copy = charted_copy(cumesh, mesh)
+        charted = mesh if copy is None else copy
         # 1. Fast mesh clustering
-        mesh.compute_charts(
+        charted.compute_charts(
             threshold_cone_half_angle_rad=np.radians(90.0),
             refine_iterations=0,
             global_iterations=1,
             smooth_strength=1,
         )
-        new_vertices, new_faces = mesh.read()
+        charted_vertices, charted_faces = charted.read()
         (num_charts, charts_id, chart_vmap, chart_faces, chart_vertex_offset,
-         chart_face_offset) = mesh.read_atlas_charts()
-        chart_vertices = new_vertices[chart_vmap].cpu()
+         chart_face_offset) = charted.read_atlas_charts()
+        carried = {}
+        if copy is None:
+            new_vertices, new_faces = charted_vertices, charted_faces
+        else:
+            new_vertices, new_faces = mesh.read()
+            near_vertex, near_face = nearest_triangles(cumesh, charted_vertices, charted_faces, new_vertices,
+                                                       new_faces)
+            carried = {"charted_vertices": charted_vertices.cpu(), "charted_faces": charted_faces.cpu(),
+                       "unwrap_faces": new_faces.cpu(), "near_vertex": near_vertex, "near_face": near_face}
+        del copy, charted
+        chart_vertices = charted_vertices[chart_vmap].cpu()
         chart_faces = chart_faces.cpu()
         chart_vertex_offset = chart_vertex_offset.cpu()
         chart_face_offset = chart_face_offset.cpu()
@@ -757,12 +1087,16 @@ class _Glb:
         # to_glb computes and reads the vertex normals after the unwrap; xatlas does not touch this mesh, so they
         # are the same now. The unwrap indexes them with its vertex map (out_normals).
         mesh.compute_vertex_normals()
-        normals = mesh.read_vertex_normals().cpu()
+        normals = mesh.read_vertex_normals()
+        if kept is not None:
+            normals = own_normals(normals, new_vertices, new_faces, kept)
+        normals = normals.cpu()
         unwrap_vertices = new_vertices.cpu()
         return {"source_vertices": source_vertices, "source_faces": source_faces, "num_charts": int(num_charts),
                 "chart_vertices": chart_vertices, "chart_faces": chart_faces,
                 "chart_vertex_offset": chart_vertex_offset, "chart_face_offset": chart_face_offset,
-                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **held}
+                "chart_vmap": chart_vmap, "unwrap_vertices": unwrap_vertices, "normals": normals, **carried, **held,
+                **unheld}
 
     @staticmethod
     def _remesh(cumesh: Any, vertices: Any, faces: Any, aabb: Any, grid_size: Any, bvh: Any) -> list:
@@ -799,28 +1133,50 @@ class _Glb:
         mesh.unify_face_orientations()
         return fill_after_remesh(cumesh, mesh)
 
-    def _simplified(self, mesh: Any) -> Any:
+    def _simplified(self, cumesh: Any, mesh: Any, kept: Kept | None = None) -> Any:
         """to_glb's remesh=False branch: the decoded mesh itself simplified and cleaned, skinny triangles weighed
-        SKINNY_WEIGHT."""
+        SKINNY_WEIGHT - around the given model's own triangles where a refinement kept them (`kept`: their corners
+        are put at the model's places and left there, simplified_around). The prop's faces are then the measure of
+        the rest alone, by its share of the mesh's surface: what the refinement made comes out as fine as in a model
+        simplified whole, and the kept side as it was, whatever it took - so the model has more faces than the prop
+        asks where its kept side is finer than that, and fewer where it is coarser. None where cumesh did not leave
+        the kept triangles as they were."""
+        import torch
+
         options = {"lambda_skinny": SKINNY_WEIGHT}
-        mesh.simplify(self.decimation_target * 3, verbose=False, options=options)
-        mesh.remove_duplicate_faces()
-        mesh.repair_non_manifold_edges()
-        mesh.remove_small_connected_components(1e-5)
-        mesh.simplify(self.decimation_target, verbose=False, options=options)
-        mesh.remove_duplicate_faces()
-        mesh.repair_non_manifold_edges()
-        mesh.remove_small_connected_components(1e-5)
+        target = self.decimation_target
+        if kept is not None:
+            vertices, faces = mesh.read()
+            at, places = kept.at.cuda(), kept.places.cuda()
+            vertices[at >= 0] = places[at[at >= 0]]
+            mesh = cumesh.CuMesh()
+            mesh.init(vertices, faces)
+            corners = vertices[faces.long()]
+            areas = torch.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0], dim=1).norm(dim=1)
+            left_out = (at >= 0)[faces.long()].all(dim=1)
+            target = round(target * float(areas[~left_out].sum() / areas.sum().clamp_min(1e-30)))
+            del vertices, faces, at, corners, areas, left_out
+        for wanted in (target * 3, target):
+            if kept is None:
+                mesh.simplify(wanted, verbose=False, options=options)
+            else:
+                mesh = simplified_around(cumesh, mesh, places, wanted, options)
+                if mesh is None:
+                    return None
+            mesh.remove_duplicate_faces()
+            mesh.repair_non_manifold_edges()
+            mesh.remove_small_connected_components(1e-5)
         mesh.unify_face_orientations()
         return mesh
 
     def unwrap(self, state: dict) -> None:
-        """CPU: xatlas on the charts (the rest of CuMesh.uv_unwrap), on the CPU tensors geometry left. Reads
-        CHARTS; writes UNWRAPPED."""
+        """CPU: xatlas on the charts (the rest of CuMesh.uv_unwrap), on the CPU tensors geometry left; then
+        finished_atlas (the small islands joined, a charted copy's atlas carried over to the mesh, the atlas packed
+        again). Reads CHARTS (and CARRIED, for a mesh charted as a copy); writes UNWRAPPED."""
         import torch
         import cumesh
 
-        _drop(state, DECODED)               # geometry's input; it is done
+        _drop(state, DECODED + KEPT)        # geometry's input; it is done
         num_charts = state["num_charts"]
         chart_vertices, chart_faces = state["chart_vertices"], state["chart_faces"]
         chart_vertex_offset, chart_face_offset = state["chart_vertex_offset"], state["chart_face_offset"]
@@ -850,7 +1206,8 @@ class _Glb:
         vmaps = torch.cat(vmaps, dim=0)
         faces = torch.cat(faces, dim=0)
         uvs = torch.cat(uvs, dim=0)
-        vmaps, faces, uvs = join_islands(cumesh, state["unwrap_vertices"], vmaps, faces, uvs)
+        copy = {key: state[key] for key in CARRIED} if CARRIED[0] in state else None
+        vmaps, faces, uvs = finished_atlas(cumesh, state["unwrap_vertices"], vmaps, faces, uvs, copy)
         vertices = state["unwrap_vertices"][vmaps]
         normals = state["normals"][vmaps]   # to_glb: mesh.read_vertex_normals()[out_vmaps]
         state.update(out_vertices=vertices, out_faces=faces, out_uvs=uvs, out_normals=normals)
@@ -861,7 +1218,7 @@ class _Glb:
         on the card, HELD); writes BAKED on the CPU and leaves nothing on the card (the kept BVH is used up here)."""
         import torch
 
-        _drop(state, CHARTS)                # unwrap's input; it is done
+        _drop(state, CHARTS + CARRIED)      # unwrap's input; it is done
         self.report(BARS[3], 4, 6)          # to_glb's bar reaches this point once the unwrap is over
         if not self.textured:               # nothing to sample: the export writes flat maps
             _drop(state, HELD)
@@ -994,7 +1351,7 @@ class _Glb:
         import trimesh.visual
         from PIL import Image
 
-        _drop(state, SOURCE + VOXELS)       # bake's input; it is done
+        _drop(state, VOXELS)                # bake's input; it is done (the decoded mesh: once the detail is written)
         pool = _export_pool()
         alpha_mode = 'OPAQUE'
         if self.textured:
@@ -1014,6 +1371,44 @@ class _Glb:
             doubleSided=False,              # to_glb: True if not remesh; the launcher's faces are wound alike either way
         )
         self._write(state, material)
+        # The model's detail surface beside its file (written: its folder is there, and the prop was not deleted)
+        faces = self._write_detail(state)
+        _drop(state, SOURCE)
+        if faces:
+            state["result"]["detail_faces"] = faces
+        elif self.detail_path and not self.remesh:      # (a refined model's, asked for and not written)
+            said = state["result"].get("warning")
+            state["result"]["warning"] = f"{said} {DETAIL_MISSING}" if said else DETAIL_MISSING
+
+    def _write_detail(self, state: dict) -> int | None:
+        """A refined model's detail surface at detail_path (detailfile.py): the refiner's decoded mesh as it came (the
+        engine reduced it to the detail surface's faces and turned it to face out: refine.detail_faces,
+        refine.facing_out), in the GLB's frame - turned as _write turns the mesh (a rotation: no winding changes), the
+        engine's fit into the cube taken out. A Pixal3D model (remeshed) has none: its GLB is its shape. -> its
+        faces, or None: none asked for or none to write, or it could not be written - the model is made all the same,
+        without one (the next refinement and the bake read its GLB), and the log says why."""
+        if not self.detail_path or self.remesh:
+            return None
+        vertices, faces = state["source_vertices"], state["source_faces"]
+        import numpy as np
+        import detailfile                   # launchers/ (this script's folder)
+
+        began = time.perf_counter()
+        try:
+            points = vertices.numpy().astype(np.float64) if hasattr(vertices, "numpy") else \
+                np.asarray(vertices, dtype=np.float64)
+            rows = faces.numpy() if hasattr(faces, "numpy") else np.asarray(faces)
+            points = points[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])      # (_write: y and z swapped, y turned over)
+            turn = np.asarray(self.rotation, dtype=np.float64)
+            points = points @ turn[:3, :3].T + turn[:3, 3]
+            detailfile.write(self.detail_path, points, rows)
+        except (OSError, ValueError) as exc:
+            print(f"[spellcast] The model's detail surface could not be saved ({exc}); the model is kept without "
+                  f"one.", flush=True)
+            return None
+        print(f"[spellcast] Detail surface: {len(rows):,} faces saved beside the model "
+              f"({time.perf_counter() - began:.1f} s).", flush=True)
+        return int(len(rows))
 
     def _maps(self, state: dict, pool: Any) -> tuple[Any, Any, Any, Any]:
         """The baked texels (BAKED) -> the base colour with its alpha and the metallic-roughness map, their gaps
@@ -1086,6 +1481,8 @@ class _Glb:
         # --- The launcher's own: decoded_to_glb's turn, save_glb's check and file ---
         glb.apply_transform(np.array(self.rotation, dtype=np.float64))
         warning = self.streak_warning(glb) or (pixal3d_guard.STREAK_WARNING if self.blocked else None)
+        if state.get("unheld"):
+            warning = " ".join(text for text in (warning, UNHELD_WARNING) if text)
         self.report(SAVING, 0, 1)
         # The mesh folder again if it went, but never a prop's folder: a prop the artist deleted while its mesh was
         # made fails (kind "input") instead of coming back as a folder of its own.
@@ -1126,10 +1523,21 @@ def out_of_cube(rotation: Any, cube_scale: float) -> Any:
     return np.asarray(rotation, dtype=np.float64) @ np.diag([1.0 / cube_scale] * 3 + [1.0])
 
 
+def in_cube(given: tuple[Any, Any, Any], cube_scale: float) -> tuple[Any, Any, Any]:
+    """A given model (points, faces, normals) with its points as the engine fitted them into the cube
+    (DecodedMesh.cube_scale: float64 products rounded to float32), so that they are the decoded mesh's own where it
+    kept them."""
+    import numpy as np
+
+    points, faces, normals = given
+    return (np.asarray(points, dtype=np.float64) * cube_scale).astype(np.float32), faces, normals
+
+
 def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimation_target: int, texture_size: int,
                  out_path: str, multi: bool, ss_retries: int, blocked: bool, rotation: Any,
                  streak_warning: Callable[[Any], str | None], *, views: int = 1, inline: bool = False,
-                 types: Any = None, work_folder: Path | str | None = None, remesh: bool = True) -> Any:
+                 types: Any = None, work_folder: Path | str | None = None, remesh: bool = True,
+                 detail_path: str | None = None, given: Callable[[], tuple[Any, Any, Any]] | None = None) -> Any:
     """The decoded `mesh` (vertices, faces, coords, attrs: the engine's DecodedMesh, or the reference pipeline's
     mesh) -> a FinishSteps whose five steps write the GLB to `out_path` and whose result is what the hub keeps with
     the mesh: {"mode", "views", "warning", "ss_retries", "resolution"} (save_glb's answer and the resolution), and
@@ -1145,7 +1553,11 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     (run_all), so every step reports to_glb's bar and "Saving GLB" as to_glb and save_glb did; under the engine
     only the first step reports (_Glb.report). `types`: what provides FinishSteps and PropFailed (default: the
     fork's pixal3d.staged.types). `remesh`: False for a mesh that is a clean surface already (Hi3D's), which then
-    goes through to_glb's remesh=False branch (see the module's docstring).
+    goes through to_glb's remesh=False branch (see the module's docstring). `detail_path`: where a refined model's
+    detail surface is written beside the GLB (_Glb._write_detail; None, or a remeshed Pixal3D prop: none), its faces
+    then in the result's "detail_faces". `given`: for a refinement that kept the surface of the model it was given,
+    what reads that model - (points [V, 3], faces [F, 3], vertex normals [V, 3]), numpy, in the engine's frame -
+    when the steps come to it: its own triangles in the mesh stay as they are, with its normals (own_triangles).
 
     The mesh's tensors are copied to the CPU when they are not there (the reference pipeline's are on the card;
     its caller can let go of them once this returns). `native_mib` is left to the engine (parts.glb_reserve)."""
@@ -1153,10 +1565,13 @@ def finish_steps(px: Any, mesh: Any, attr_layout: dict, resolution: int, decimat
     textured = getattr(mesh, "attrs", None) is not None
     glb = _Glb(px, attr_layout, resolution, decimation_target, texture_size, out_path, multi, views, ss_retries,
                blocked, out_of_cube(rotation, getattr(mesh, "cube_scale", 1.0)), streak_warning, inline, types,
-               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh)
+               faces=int(mesh.faces.shape[0]), textured=textured, remesh=remesh, detail_path=detail_path)
     state = {"vertices": mesh.vertices.cpu(), "faces": mesh.faces.cpu(),
              "voxels": TextureVoxels(mesh.coords.cpu(), mesh.attrs.cpu(), work_folder) if textured else None}
-    known = {f.name for f in dataclasses.fields(types.FinishSteps)}
+    if given is not None and not remesh:
+        cube_scale = float(getattr(mesh, "cube_scale", 1.0))
+        state["given"] = lambda: in_cube(given(), cube_scale)
+    known ={f.name for f in dataclasses.fields(types.FinishSteps)}
     extra = {name: value for name, value in (("release", glb.release), ("holds_mib", glb.holds_mib)) if name in known}
     return types.FinishSteps(steps=[(kind, getattr(glb, name)) for kind, name in STEPS],
                              state=state, result=glb.result, **extra)

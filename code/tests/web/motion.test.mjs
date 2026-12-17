@@ -60,6 +60,28 @@ test('the choices of earlier versions read as full motion', async () => {
   }
 });
 
+test('a stage\'s own button pops: up and down again once in half a second, nothing else on it; with gentle motion not at all', async () => {
+  saved.clear();
+  const { POP_MS, scalePop, setMotionPref } = await freshAnim();
+  const played = [];
+  const button = {
+    animate(frames, timing) {
+      played.push([frames.map((f) => f.transform), frames.some((f) => f.boxShadow), timing.delay ?? 0, timing.duration,
+        timing.iterations ?? 1]);
+      return { finished: Promise.resolve(), playState: 'finished' };
+    },
+  };
+  await scalePop(button);
+  assert.equal(POP_MS, 500);
+  assert.deepEqual(played, [[['none', 'scale(1.18)', 'none'], false, 0, 500, 1]], 'one swell and back, no ring');
+  await scalePop(null);
+  assert.equal(played.length, 1, 'no button: nothing');
+  setMotionPref('reduced');
+  await scalePop(button);
+  assert.equal(played.length, 1, 'gentle motion: no pop, and no ring in its place');
+  setMotionPref('full');
+});
+
 test('a browser that keeps nothing still gets the choice for this page', async () => {
   saved.clear();
   storageWorks = false;

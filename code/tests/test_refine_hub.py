@@ -17,11 +17,12 @@ from typing import Any
 import pytest
 
 from spellcast import paths, projects
-from spellcast.adapters import pixal3d
+from spellcast.adapters import omnitexture, pixal3d
 from spellcast.adapters.base import StageError
 from spellcast.adapters.pixal3d import REFINE_NO_FRONT, REFINE_NO_MODEL, REFINE_OLDER_PICTURE, Pixal3DAdapter
-from spellcast.projects import (DEFAULT_REFINE, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER, DIRECT3D_STAGES, DIRECT3D_WAYS,
-                                MADE_AGAIN, REFINE_PASSES, REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
+from spellcast.projects import (DEFAULT_DETAIL, DEFAULT_REFINE, DEFAULT_REFINE_FACES, DEFAULT_REFINE_UNSEEN, DEFAULT_REFINER,
+                                DIRECT3D_STAGES, DIRECT3D_WAYS, MADE_AGAIN, REFINE_FACES_MAX, REFINE_FACES_MIN,
+                                REFINE_PASSES,REFINE_UNSEEN, REFINED_KEPT, UNREFINED, UNREFINED_UNSCULPTED,
                                 UNSCULPTED,
                                 ProjectError, ProjectStore, direct3d_stages, mesh_grid, mesh_source, parked,
                                 refine_choices, refine_passes, refined_by, refined_models, refined_unseen, refinements)
@@ -201,7 +202,8 @@ def test_the_refined_model_takes_the_models_place_and_the_models_before_it_are_k
     store, pid, folder = a_prop(tmp_path)
     store.apply_stage_patch("P", pid, "retopo", {"obj": "retopo/mesh.obj", "stats": {"vertices": 2000}})
     as_made = {"stats": {"seconds": 200.0, "seed": 77, "views": 1, "mode": "single"}, "geometry": "pixal3d",
-               "textured": True, "source": store.get_prop("P", pid)["images"]["chosen"], "unsculpted": None}
+               "textured": True, "source": store.get_prop("P", pid)["images"]["chosen"], "unsculpted": None,
+               "detail": None}
     mesh = refined_once(store, pid, folder)["mesh"]
     assert mesh["glb"] == MODEL and (folder / MODEL).read_bytes() == REFINED + b"\x01"
     assert (folder / "mesh" / UNREFINED).read_bytes() == MADE and mesh["unrefined"] == f"mesh/{UNREFINED}"
@@ -327,7 +329,8 @@ def test_a_model_kept_before_its_record_was_is_picked_as_one_without_a_texture_o
     (folder / "mesh" / UNREFINED).write_bytes(MADE)
     (folder / "mesh" / REFINED_KEPT(2)).write_bytes(REFINED + b"-2")
     was = store.get_prop("P", pid)["mesh"]
-    before = {"stats": was["stats"], "geometry": "pixal3d", "textured": True, "source": was["source"], "unsculpted": None}
+    before = {"stats": was["stats"], "geometry": "pixal3d", "textured": True, "source": was["source"], "unsculpted": None,
+              "detail": None}
     store.apply_stage_patch("P", pid, "mesh", {
         "glb": MODEL, "source": was["source"], "stats": {"seconds": 360.0, "seed": 77}, "unrefined": f"mesh/{UNREFINED}",
         "refined": {"passes": [1536] * 3, "sides": ["front", "back", "front"], "kept": [None, f"mesh/{REFINED_KEPT(2)}"],
@@ -516,6 +519,124 @@ def test_without_a_picture_of_its_back_a_model_is_refined_by_its_front_every_tim
     second = adapter._request(own.get_prop("P", opid), {"refine": True, "refiner": "hi3d"}, ofolder).body
     assert second["shape_back"] is True and Path(second["shape_picture"]).read_bytes() == PNG + b"its back"
     assert second["refine_imported"] is True
+
+
+def front_only_prop(tmp_path: Path, sliced: bool = False) -> tuple[ProjectStore, str, Path]:
+    """A prop with a Front and a Back view whose 3D model was made from the front view alone (the multi-view models
+    missing): the framed front it saw lies in mesh/views. sliced: both views are parts of one sheet, else each is a
+    picture of its own."""
+    store, pid, folder = a_prop(tmp_path)
+    front = store.get_prop("P", pid)["images"]["chosen"]
+    other = store.add_images("P", pid, [(PNG + b"other", "other.png")])["images"]["candidates"][-1]
+    if sliced:
+        store.select_image("P", pid, other)
+        views = [{"view": "front", "src": other, "rect": [0, 0, 32, 32]},
+                 {"view": "back", "src": other, "rect": [32, 0, 32, 32]}]
+    else:
+        store.select_image("P", pid, front)
+        views = [{"view": "front", "src": front, "rect": None}, {"view": "back", "src": other, "rect": None}]
+    store.set_views("P", pid, views)
+    (folder / "mesh" / "views").mkdir()
+    (folder / "mesh" / "views" / "0_front.png").write_bytes(PNG)
+    store.apply_stage_patch("P", pid, "mesh", {"source": mesh_source(store.get_prop("P", pid)["images"]),
+                                               "stats": {"seconds": 200.0, "seed": 77, "views": 1, "mode": "single"}})
+    assert projects.front_only(store.get_prop("P", pid))
+    return store, pid, folder
+
+
+def test_a_model_made_from_the_front_view_alone_is_refined_by_the_props_back_view_in_turn(tmp_path: Path) -> None:
+    """A model made from the front view alone (projects.front_only) still has the prop's other views as the pictures
+    of their sides: the Back slot shows the prop's back view, Hi3D reads the second refinement by it, and Omni-Texture
+    is shown it as well."""
+    store, pid, folder = front_only_prop(tmp_path)
+    adapter = Pixal3DAdapter()
+    back = next(v["src"] for v in store.get_prop("P", pid)["images"]["views"] if v["view"] == "back")
+    shown = lambda: [(e["side"], e["path"], e["given"], e.get("rect"))     # noqa: E731
+                     for e in omnitexture.examples_shown(folder, store.get_prop("P", pid))]
+    assert shown() == [("front", "mesh/views/0_front.png", False, None), ("back", back, False, None)]
+    assert omnitexture.pictures_of(folder, store.get_prop("P", pid)) == [("front", folder / "mesh" / "views" / "0_front.png"),
+                                                                        ("back", folder / back)]
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) == (folder / back, None)
+    shape = lambda: {key: value for key, value in adapter._request(      # noqa: E731
+        store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body.items() if key.startswith("shape_")}
+    assert shape() == {}, "the first refinement: by the prop's own front"
+    mesh = refined_once(store, pid, folder)["mesh"]
+    assert mesh["refined"]["sides"] == ["front"] and projects.refine_side(mesh, True) == "back"
+    assert shape() == {"shape_picture": str((folder / back).resolve()), "shape_rect": None, "shape_back": True}
+    assert refined_once(store, pid, folder)["mesh"]["refined"]["sides"] == ["front", "back"]
+    # a Back picture the artist gave wins over the prop's own
+    store.give_omnitexture_example("P", pid, "back", PNG + b"given")
+    given = store.get_prop("P", pid)["omnitexture"]["settings"]["examples"]["back"]
+    assert shown()[1] == ("back", given, True, None)
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) == (folder / given, None)
+
+
+def test_the_back_view_of_a_sheet_reaches_the_refiner_and_omnitexture_as_its_slice(tmp_path: Path) -> None:
+    """Views sliced out of one sheet: the Back slot shows the back's part of the sheet (its rect), Hi3D is sent the
+    sheet and that part, and Omni-Texture is shown a cut-out copy of it, which its job has the worker make once."""
+    store, pid, folder = front_only_prop(tmp_path, sliced=True)
+    prop = store.get_prop("P", pid)
+    sheet = prop["images"]["chosen"]
+    assert omnitexture.examples_shown(folder, prop) == [
+        {"side": "front", "path": "mesh/views/0_front.png", "given": False},
+        {"side": "back", "path": sheet, "given": False, "rect": [32, 0, 32, 32]}]
+    assert pixal3d.back_picture(prop, folder) == (folder / sheet, [32, 0, 32, 32])
+    cut_out = folder / omnitexture.SLICES / f"{Path(sheet).stem}-32_0_32_32.png"
+    assert omnitexture.pictures_of(folder, prop)[1] == ("back", cut_out)
+    refined_once(store, pid, folder)
+    body = Pixal3DAdapter()._request(store.get_prop("P", pid), {"refine": True, "refiner": "hi3d"}, folder).body
+    assert (body["shape_picture"], body["shape_rect"], body["shape_back"]) == (str((folder / sheet).resolve()),
+                                                                               [32, 0, 32, 32], True)
+
+    class Line:
+        def __init__(self) -> None:
+            self.asked: list[dict[str, Any]] = []
+
+        async def call(self, request: dict[str, Any]) -> dict[str, Any]:
+            self.asked.append(request)
+            Path(request["out"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(request["out"]).write_bytes(PNG)
+            return {"picture": request["out"]}
+
+    line = Line()
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert line.asked == [{"cmd": "cut", "picture": str((folder / sheet).resolve()), "rect": [32, 0, 32, 32],
+                           "out": str(cut_out)}]
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert len(line.asked) == 1, "made once: kept while the sheet is not written again"
+    os.utime(folder / sheet, ns=(cut_out.stat().st_mtime_ns + 10 ** 9,) * 2)
+    asyncio.run(omnitexture.cut_slices(line, folder, prop))     # type: ignore[arg-type]
+    assert len(line.asked) == 2, "the sheet written since: cut again"
+
+
+def test_views_that_are_not_the_models_are_never_shown_for_it(tmp_path: Path) -> None:
+    """Only the views a model made from the front alone was made from count: views changed since, a picture chosen
+    that is none of theirs, the views an earlier model left in mesh/views, and the views of the artist's own model
+    are never the pictures of its sides."""
+    sides = lambda store, pid, folder: [(e["side"], e["path"])       # noqa: E731
+                                        for e in omnitexture.examples_shown(folder, store.get_prop("P", pid))]
+    front = ("front", "mesh/views/0_front.png")
+    # an earlier model's back in mesh/views: the prop's own back view is shown, never that one
+    store, pid, folder = front_only_prop(tmp_path / "earlier")
+    (folder / "mesh" / "views" / "1_back.png").write_bytes(PNG + b"earlier")
+    back = next(v["src"] for v in store.get_prop("P", pid)["images"]["views"] if v["view"] == "back")
+    assert sides(store, pid, folder) == [front, ("back", back)]
+    # views changed since the model was made: none of them
+    store, pid, folder = front_only_prop(tmp_path / "changed")
+    views = store.get_prop("P", pid)["images"]["views"]
+    newer = store.add_images("P", pid, [(PNG + b"newer", "newer.png")])["images"]["candidates"][-1]
+    store.select_image("P", pid, views[0]["src"])
+    store.set_views("P", pid, [views[0], {"view": "back", "src": newer, "rect": None}])
+    assert not projects.front_only(store.get_prop("P", pid)) and sides(store, pid, folder) == [front]
+    # a picture chosen that is none of the views
+    store, pid, folder = front_only_prop(tmp_path / "chosen")
+    store.select_image("P", pid, store.add_images("P", pid, [(PNG + b"else", "else.png")])["images"]["candidates"][-1])
+    assert not projects.front_only(store.get_prop("P", pid)) and sides(store, pid, folder) == [front]
+    assert pixal3d.back_picture(store.get_prop("P", pid), folder) is None
+    # the artist's own model: its Front picture given alone, the views of its picture never
+    own, opid, ofolder = own_prop(tmp_path / "own")
+    assert [side for side, _path in sides(own, opid, ofolder)] == ["front"]
+    assert pixal3d.back_picture(own.get_prop("P", opid), ofolder) is None
 
 
 def test_api_the_front_and_back_pictures_stay_while_a_3d_job_of_the_prop_waits_or_runs(
@@ -983,6 +1104,63 @@ def test_the_launcher_reads_a_model_made_here_and_refuses_another(tmp_path: Path
         server.mesh_to_refine(str(big))
 
 
+def test_the_launcher_refines_the_models_detail_surface_where_it_can_read_it(tmp_path: Path) -> None:
+    """mesh_to_refine with the model's detail surface (detailfile.py): its triangles in the place of the GLB's; one
+    that cannot be read leaves the GLB's; a detail past the cube is refused as the GLB would be. validate refuses a
+    detail for the artist's own model or with nothing to refine, and a detail file of another kind."""
+    trimesh = pytest.importorskip("trimesh")
+    import numpy as np
+
+    server = launcher()
+    import detailfile
+
+    made = tmp_path / "made.glb"
+    trimesh.Trimesh(vertices=[[0.4, -0.4, 0.0], [-0.4, 0.3, 0.2], [0.0, 0.0, -0.45]], faces=[[0, 1, 2]],
+                    process=False).export(made)
+    detail = tmp_path / "made.detail.npz"
+    rng = np.random.default_rng(1)
+    detailfile.write(detail, rng.uniform(-0.4, 0.4, (50, 3)), np.array([[i, i + 1, i + 2] for i in range(48)]))
+    points, faces = server.mesh_to_refine(str(made), str(detail))
+    assert faces.shape == (48, 3) and points.shape == (50, 3) and faces.dtype.name == "int32"
+    detail.write_bytes(b"not one")
+    points, faces = server.mesh_to_refine(str(made), str(detail))
+    assert faces.shape == (1, 3), "the GLB's triangles where the detail cannot be read"
+    detailfile.write(detail, np.array([[3.0, 0, 0], [0, 2.0, 0], [0, 0, 1.0]]), np.array([[0, 1, 2]]))
+    with pytest.raises(ValueError, match="not a model made here"):
+        server.mesh_to_refine(str(made), str(detail))
+    asked = dict(image_path=str(made), out_path=str(tmp_path / "o.glb"), refine_from=str(made), geometry="direct3d",
+                 refine_stages=[1536], resolution=1536)
+    assert server.validate(server.GenerateRequest(**asked, refine_detail=str(detail))) is None
+    assert "detail surface" in (server.validate(server.GenerateRequest(**asked, refine_imported=True,
+                                                                       refine_detail=str(detail))) or "")
+    assert "detail" in (server.validate(server.GenerateRequest(**asked, detail_path=str(tmp_path / "o.glb"))) or "")
+
+
+def test_the_launcher_reads_the_given_model_with_the_normals_its_file_holds(tmp_path: Path) -> None:
+    """given_model, for the side of it a refinement kept: a model made here - its file's points as they are (the
+    engine's), its faces, and the normals the FILE holds, which are not the ones its faces give (a sculpted model's,
+    or one whose hidden copies were dropped after they were computed); the artist's own - fitted into the cube as
+    the engine was given it."""
+    trimesh = pytest.importorskip("trimesh")
+    import numpy as np
+    from types import SimpleNamespace
+
+    server = launcher()
+    made = tmp_path / "made.glb"
+    held = np.array([[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.6, 0.8]])
+    trimesh.Trimesh(vertices=[[0.4, -0.4, 0.0], [-0.4, 0.3, 0.2], [0.0, 0.0, -0.45], [0.2, 0.2, 0.2]],
+                    faces=[[0, 1, 2], [0, 2, 3]], vertex_normals=held, process=False).export(made)
+    points, faces, normals = server.given_model(SimpleNamespace(refine_from=str(made), refine_imported=False))
+    assert points.dtype.name == "float32" and np.allclose(points[1], [-0.4, 0.3, 0.2], atol=1e-7)
+    assert faces.tolist() == [[0, 1, 2], [0, 2, 3]] and np.allclose(normals, held, atol=1e-6)
+    own = tmp_path / "own.glb"
+    trimesh.Trimesh(vertices=[[3.0, 0, 0], [0, 2.0, 0], [0, 0, 1.0]], faces=[[0, 1, 2]], process=False).export(own)
+    points, faces, normals = server.given_model(SimpleNamespace(refine_from=str(own), refine_imported=True))
+    fitted = server.own_model.read(str(own))
+    assert np.array_equal(points, fitted.points) and float(np.abs(points).max()) <= 0.5
+    assert np.array_equal(faces, fitted.faces) and normals.shape == (3, 3)
+
+
 def test_the_refined_models_glb_goes_back_to_the_artists_place_and_names_the_sides_drawn(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """glb_steps: the GLB of the artist's own model is turned by own_model.back_in_place (out of the cube again), a
@@ -1030,7 +1208,7 @@ def test_the_front_picture_given_is_what_the_launcher_hands_hi3d_and_a_full_card
         pass
 
     monkeypatch.setattr(server, "staged_module", lambda: types.SimpleNamespace(Prepared=Prepared, PropFailed=PropFailed))
-    monkeypatch.setattr(server, "mesh_to_refine", lambda path: "ITS MESH")
+    monkeypatch.setattr(server, "mesh_to_refine", lambda path, detail=None: "ITS MESH")
     hooks = server.BatchHooks.__new__(server.BatchHooks)
     hooks.ahead = server.OpenAhead()
     hooks.still_there = lambda req: None
@@ -1145,17 +1323,17 @@ def test_the_refine_settings_are_the_projects_direct3d_at_first(tmp_path: Path) 
     store = ProjectStore(tmp_path / "projects")
     store.create_project("P")
     assert store.get_project("P")["refine"] == DEFAULT_REFINE == \
-        {"refiner": "direct3d", "way": "faithful", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "faithful", "unseen": "keep", "faces": 1_000_000}
     assert store.patch_project("P", {"refine": {"refiner": "hi3d"}})["refine"] == \
-        {"refiner": "hi3d", "way": "faithful", "unseen": "keep"}
+        {"refiner": "hi3d", "way": "faithful", "unseen": "keep", "faces": 1_000_000}
     assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["refiner"] == "hi3d", "Hi3D picked stays"
     assert store.patch_project("P", {"refine": {"refiner": "direct3d", "way": "bold"}})["refine"] == \
-        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
     for wrong in ({"refiner": "vecshape"}, {"way": "wild"}, {"seed": 1}):
         with pytest.raises(ProjectError):
             store.patch_project("P", {"refine": wrong})
     assert ProjectStore(tmp_path / "projects").get_project("P")["refine"] == \
-        {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
     file = tmp_path / "projects" / "P" / "project.json"
     data = json.loads(file.read_text(encoding="utf-8"))
     del data["refine"]
@@ -1177,7 +1355,7 @@ def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
     assert (REFINE_UNSEEN, DEFAULT_REFINE_UNSEEN, store.get_project("P")["refine"]["unseen"]) == \
         (("keep", "redraw"), "keep", "keep")
     assert store.patch_project("P", {"refine": {"unseen": "redraw"}})["refine"] == \
-        {"refiner": "direct3d", "way": "faithful", "unseen": "redraw"}
+        {"refiner": "direct3d", "way": "faithful", "unseen": "redraw", "faces": 1_000_000}
     for wrong in ("guess", True, None):
         with pytest.raises(ProjectError, match="unseen side"):
             store.patch_project("P", {"refine": {"unseen": wrong}})
@@ -1186,7 +1364,46 @@ def test_the_unseen_side_is_the_projects_kept_at_first(tmp_path: Path) -> None:
     data = json.loads(file.read_text(encoding="utf-8"))
     data["refine"] = {"refiner": "direct3d", "way": "bold"}
     file.write_text(json.dumps(data), encoding="utf-8")
-    assert store.get_project("P")["refine"] == {"refiner": "direct3d", "way": "bold", "unseen": "keep"}
+    assert store.get_project("P")["refine"] == \
+        {"refiner": "direct3d", "way": "bold", "unseen": "keep", "faces": 1_000_000}
+
+
+def test_a_refined_models_triangles_are_the_projects_and_not_the_3d_stages(tmp_path: Path) -> None:
+    """project.json "refine"."faces" (projects.refine_faces): a million for a new project and for one saved before
+    there was the figure, up to four million; PATCH changes it alone and refuses what is none. A refinement asks the
+    launcher for the job's "refine_faces" (a million where it names none: a job of a page from before), while a model the
+    3D stage makes keeps the prop's High-poly detail; check_settings refuses a figure out of range or without refine."""
+    store, pid, folder = a_prop(tmp_path)
+    assert (REFINE_FACES_MIN, DEFAULT_REFINE_FACES, REFINE_FACES_MAX) == (50_000, 1_000_000, 4_000_000)
+    assert store.get_project("P")["refine"]["faces"] == 1_000_000
+    assert store.patch_project("P", {"refine": {"faces": 4_000_000}})["refine"]["faces"] == 4_000_000
+    for wrong in (4_000_001, 49_999, 2.5e6, "1000000", True, None):
+        with pytest.raises(ProjectError, match="50,000 to 4,000,000 triangles"):
+            store.patch_project("P", {"refine": {"faces": wrong}})
+    assert ProjectStore(tmp_path / "projects").get_project("P")["refine"]["faces"] == 4_000_000
+    file = tmp_path / "projects" / "P" / "project.json"
+    data = json.loads(file.read_text(encoding="utf-8"))
+    for saved, read in ((None, 1_000_000), (12, 1_000_000), (500_000, 500_000)):
+        data["refine"] = {"refiner": "direct3d", "way": "faithful", "unseen": "keep",
+                          **({} if saved is None else {"faces": saved})}
+        file.write_text(json.dumps(data), encoding="utf-8")
+        assert store.get_project("P")["refine"]["faces"] == read, saved
+
+    adapter = Pixal3DAdapter()
+    prop = store.get_prop("P", pid)
+    assert prop["mesh"]["settings"]["decimation_target"] == DEFAULT_DETAIL
+
+    def asked(params: dict[str, Any]) -> int:
+        return adapter._request(prop, params, folder).body["decimation_target"]
+
+    assert asked({"refine": True, "refine_faces": 2_500_000}) == 2_500_000
+    assert asked({"refine": True}) == 1_000_000
+    assert asked({"decimation_target": 300_000}) == 300_000, "the 3D stage's own model: its High-poly detail"
+    adapter.check_settings("mesh", {"refine": True, "refine_faces": 4_000_000})
+    for wrong in ({"refine": True, "refine_faces": 5_000_000}, {"refine": True, "refine_faces": "lots"},
+                  {"refine_faces": 1_000_000}):
+        with pytest.raises(StageError, match="triangles"):
+            adapter.check_settings("mesh", wrong)
 
 
 def test_a_refinement_keeps_what_its_picture_does_not_show_unless_the_job_says_redraw(tmp_path: Path) -> None:

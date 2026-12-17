@@ -12,9 +12,11 @@
 // PRESET_GAP), past the lines an image generator likes to draw between the views. Only the slices lie over the picture,
 // which has the whole of its box (and, while slicing, a small line over its top edge: what the views lack).
 // Each slice has a chip with its view's name in its bottom-left corner: a click on it changes its view or
-// removes it. While slicing, a square button above the chip moves the slice (press and drag) and one to the
-// chip's right removes it. Ctrl+Z undoes (an import of several pictures too), Escape stops slicing (a move
-// in progress first). The views are the prop's images.views (rules.js),
+// removes it. While slicing, a square button above the chip moves the slice (press and drag), one to the
+// chip's right removes it, and a dot on each of its corners resizes it from there (press and drag: the opposite
+// corner stays) - whichever way the slice was made, drawn or by a preset. Ctrl+Z undoes (an import of several
+// pictures too), Escape stops slicing (a move or a resize in progress first). The views are the prop's
+// images.views (rules.js),
 // saved to the hub as they change (actions.queueViews); a picture shows the slices made of it. They are
 // used while the chosen picture is one of theirs (rules.effectiveViews): the slicer always shows the chosen
 // one, so a picture without slices makes the 3D model alone, until it gets a slice too.
@@ -131,6 +133,27 @@ export function dragRect(a, b, natural, square = false, least = 0) {
 export function moveRect(rect, dx, dy, natural) {
   const [x, y, w, hh] = rect;
   return [clamp(Math.round(x + dx), 0, Math.max(0, natural.w - w)), clamp(Math.round(y + dy), 0, Math.max(0, natural.h - hh)), w, hh];
+}
+
+/** The four corners of a slice, each by the edges it carries: [the name, its x edge, its y edge]. */
+export const CORNERS = [['nw', 'left', 'top'], ['ne', 'right', 'top'], ['sw', 'left', 'bottom'], ['se', 'right', 'bottom']];
+
+/**
+ * The slice `rect` ([x, y, w, h]) with its corner `corner` ('nw' | 'ne' | 'sw' | 'se') carried (dx, dy) of the
+ * picture's pixels away, the opposite corner staying where it is: in whole pixels, inside the picture, no side
+ * shorter than `least` (nor than it is now, where that is shorter still) - so a corner dragged past the opposite
+ * one stops short of it and the slice never turns inside out.
+ */
+export function resizeRect(rect, corner, dx, dy, natural, least = MIN_SIDE) {
+  const [x, y, w, hh] = rect;
+  const [, xEdge, yEdge] = CORNERS.find(([name]) => name === corner);
+  const span = (lo, hi, low, by, size) => {
+    const keep = Math.min(least, hi - lo);
+    return low ? [clamp(Math.round(lo + by), 0, hi - keep), hi] : [lo, clamp(Math.round(hi + by), lo + keep, size)];
+  };
+  const [x0, x1] = span(x, x + w, xEdge === 'left', dx, natural.w);
+  const [y0, y1] = span(y, y + hh, yEdge === 'top', dy, natural.h);
+  return [x0, y0, x1 - x0, y1 - y0];
 }
 
 /** The hub takes the slice: both sides at least MIN_SIDE pixels. */
@@ -337,7 +360,8 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
   let glowTimer = null;
   let regenerated = false;  // a generation just finished: its picture counts as a new one
   let drag = null;          // {id, a, b, x, y, far, square} while a slice is drawn
-  let moving = null;        // {id, x, y, rect, btn} while a slice is moved by its move button
+  let moving = null;        // {id, x, y, rect, btn} while a slice is moved by its move button, or resized by a dot
+  let dots = [];            // the corner dots of the slices on screen
   let drawn = null;
   let copiedTimer = null;
   const past = history();
@@ -528,31 +552,43 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
     if (now) change(dropView(views(), now.view));
   }
 
-  /** Where a slice's buttons and outline are: at `rect` ([x, y, w, h]). */
-  function place(shape, ctl, [x, y, w, hh]) {
+  /**
+   * Where a slice's outline, buttons and corner dots are: at `rect` ([x, y, w, h]). parts: {shape, ctl, corners:
+   * the dots in CORNERS' order (none for a slice that is the whole picture)}.
+   */
+  function place({ shape, ctl, corners }, [x, y, w, hh]) {
     Object.entries({ x, y, width: w, height: hh }).forEach(([k, v]) => shape.setAttribute(k, v));
-    ctl.style.setProperty('--x', `${(x / natural.w) * 100}%`);
-    ctl.style.setProperty('--y', `${((y + hh) / natural.h) * 100}%`);
+    const [left, right, top, bottom] = [x, x + w].map((px) => `${(px / natural.w) * 100}%`)
+      .concat([y, y + hh].map((px) => `${(px / natural.h) * 100}%`));
+    ctl.style.setProperty('--x', left);
+    ctl.style.setProperty('--y', bottom);
+    const at = { left, right, top, bottom };
+    corners.forEach((dot, i) => {
+      dot.style.setProperty('--x', at[CORNERS[i][1]]);
+      dot.style.setProperty('--y', at[CORNERS[i][2]]);
+    });
   }
 
   /**
-   * The move button of the slice `entry`: pressed and dragged, it carries the whole slice over the picture
-   * (moveRect: the same size, inside the picture); released, the slice is saved there, one step for Ctrl+Z.
+   * `btn` - the move button of the slice `entry`, or one of its corner dots - pressed and dragged changes the slice
+   * as carried(dx, dy) says (the picture's pixels since the press -> the slice's rect); released, the slice is saved
+   * so, one step for Ctrl+Z. meant(e): of the grips a press on this one may be for, the one that takes it. Returns
+   * `btn`.
    */
-  function moveButton(entry, shape, ctl) {
-    const btn = h('button', { type: 'button', class: 'sl-move', title: 'Move this slice: press and drag' }, ownIcon('move'));
-    btn.addEventListener('pointerdown', (e) => {
+  function carries(btn, entry, parts, carried, meant = () => btn) {
+    btn.take = (e) => {
       if (!natural || e.button !== 0 || moving || drag) return;
       e.preventDefault();
       btn.setPointerCapture(e.pointerId);
       moving = { id: e.pointerId, x: e.clientX, y: e.clientY, rect: entry.rect, btn };
       btn.classList.add('moving');
-    });
+    };
+    btn.addEventListener('pointerdown', (e) => meant(e).take(e));
     btn.addEventListener('pointermove', (e) => {
       if (moving?.id !== e.pointerId || moving.btn !== btn) return;
       const { scale } = fitRect(svg.getBoundingClientRect(), natural);
-      moving.rect = moveRect(entry.rect, (e.clientX - moving.x) / scale, (e.clientY - moving.y) / scale, natural);
-      place(shape, ctl, moving.rect);
+      moving.rect = carried((e.clientX - moving.x) / scale, (e.clientY - moving.y) / scale);
+      place(parts, moving.rect);
     });
     btn.addEventListener('pointerup', (e) => {
       if (moving?.id !== e.pointerId || moving.btn !== btn) return;
@@ -570,7 +606,32 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
     return btn;
   }
 
-  /** The move in progress is given up: the slices are drawn again where they are. */
+  /** The move button of the slice `entry`: it carries the whole slice over the picture (moveRect). */
+  const moveButton = (entry, parts) => carries(
+    h('button', { type: 'button', class: 'sl-move', title: 'Move this slice: press and drag' }, ownIcon('move')),
+    entry, parts, (dx, dy) => moveRect(entry.rect, dx, dy, natural));
+
+  /**
+   * The dots on the four corners of the slice `entry`, in its view's colour, in CORNERS' order: each carries its
+   * corner, the opposite one staying put (resizeRect: inside the picture, no side under what a drawn slice has).
+   */
+  const cornerDots = (entry, parts) => CORNERS.map(([corner]) => carries(
+    h('button', { type: 'button', class: `sl-corner ${corner}`, title: 'Resize this slice: press and drag' }),
+    entry, parts, (dx, dy) => resizeRect(entry.rect, corner, dx, dy, natural, least()), nearestDot));
+
+  /**
+   * Of every slice's corner dots, the one whose middle is nearest the pointer: where two slices' corners lie close (a
+   * preset's cells), a press takes the dot it is on, whichever of the two lies on top.
+   */
+  function nearestDot(e) {
+    const away = (dot) => {
+      const r = dot.getBoundingClientRect();
+      return Math.hypot(e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+    };
+    return dots.reduce((best, dot) => (away(dot) < away(best) ? dot : best));
+  }
+
+  /** The move or resize in progress is given up: the slices are drawn again where they are. */
   function stopMove() {
     if (!moving) return;
     moving = null;
@@ -632,6 +693,7 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
     drawn = key;
     closeMenuIn(chips);   // a chip's menu goes with its chip
     moving = null;        // and a move with its button
+    dots = [];
     shapes.replaceChildren();
     chips.replaceChildren();
     if (!natural) return;
@@ -654,9 +716,15 @@ export function createSlicer(propId, { toolbar = null, onSave = null, onSlice = 
       const del = h('button', {
         type: 'button', class: 'sl-del', title: 'Remove this slice', onclick: () => removeSlice(v),
       }, icon('trash'));
-      ctl.append(...[v.rect && moveButton(v, shape, ctl), chip, del].filter(Boolean));
-      place(shape, ctl, v.rect || [0, 0, natural.w, natural.h]);
-      chips.append(ctl);
+      // On its corners, while slicing: the dots that resize it (under its buttons where they meet: a press there is
+      // the button's).
+      const parts = { shape, ctl, corners: [] };
+      if (v.rect) parts.corners = cornerDots(v, parts);
+      for (const dot of parts.corners) dot.style.setProperty('--view', info.color);
+      dots.push(...parts.corners);
+      ctl.append(...[v.rect && moveButton(v, parts), chip, del].filter(Boolean));
+      place(parts, v.rect || [0, 0, natural.w, natural.h]);
+      chips.append(...parts.corners, ctl);
     }
   }
 

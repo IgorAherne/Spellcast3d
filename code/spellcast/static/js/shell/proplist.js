@@ -27,7 +27,7 @@ import { isNewest, isUndoKey, undoList, undoStamp } from '../undo.js';
 import { croppedPicture, propPicture } from '../cropped.js';
 import { VIEW_ORDER, effectiveViews, tileable } from '../stages/rules.js';
 import { VIEWS } from '../stages/slicer.js';
-import { SWIPE, fullMotion, pop, ring, ripple, settle, slideIn } from './anim.js';
+import { RIPPLE_MS, SWIPE, fullMotion, pop, ring, ripple, settle, slideIn } from './anim.js';
 import { hideTip, menuOpen, retip, showTip, tipShown } from './popups.js';
 
 // idle: nothing done here yet and nothing queued; waiting: queued (or waiting for its tool to install);
@@ -601,6 +601,7 @@ export function createPropList(handlers) {
   }
 
   const tileOf = (id) => tiles.get(id)?.el || null;
+  let ringingUntil = 0;       // (Date.now()) while the tiles' ring of beckonTiles goes on
 
   return {
     el,
@@ -614,15 +615,26 @@ export function createPropList(handlers) {
       ring(tileOf(id), 2);
     },
     /**
-     * "Look here": one ring out of the number boxes of every tile in view - the artist has just come to the stage
-     * that has them, and a size is set there, on the tiles, not in the stage's panel.
+     * "Look here": one ring out of what the stage sets on the tiles in view - Retopo's number boxes, 3D-Refine's and
+     * Omni-Texture's choice - the artist has just come to the stage that has them, and which props it works on is set
+     * there, on the tiles, not in the stage's panel (also when the pointer comes onto the stage's button that waits for
+     * them). A ring still going on is not doubled. -> how long the ring lasts from now (ms; 0: none rings).
      */
-    beckonSizes() {
+    beckonTiles() {
+      const now = Date.now();
+      if (now < ringingUntil) return ringingUntil - now;
       const view = scroller.getBoundingClientRect();
+      let rang = false;
       for (const t of tiles.values()) {
-        const box = t.sizes.getBoundingClientRect();
-        if (!t.sizes.hidden && box.bottom > view.top && box.top < view.bottom) ripple(t.sizes, { spread: 48, times: 1 });
+        const set = [t.sizes, t.choice].find((el) => !el.hidden);
+        const box = set?.getBoundingClientRect();
+        if (box && box.bottom > view.top && box.top < view.bottom) {
+          ripple(set, { spread: 48, times: 1 });
+          rang = true;
+        }
       }
+      if (rang) ringingUntil = now + RIPPLE_MS;
+      return rang ? RIPPLE_MS : 0;
     },
     /** Scrolls the list so the tile shows. */
     reveal(id, smooth = false) {

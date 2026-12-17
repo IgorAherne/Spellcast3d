@@ -1049,9 +1049,10 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
     @app.post("/api/projects/{project}/props/{prop_id}/export")
     async def export_prop(project: str, prop_id: str, request: Request,
                           body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """{"stage": "mesh" | "projection", "format": "glb" | "fbx" | "obj"}: save that file of the prop into
-        its own folder in the project's export folder, then show it in File Explorer (for a page on this
-        computer) -> {"folder", "folder_path", "files", "shown", "opened"}; the folder is the prop's."""
+        """{"stage": "mesh" | "high" | "projection", "format": "glb" | "fbx" | "obj"}: save that file of the prop
+        (its 3D model or its high poly as H_<prop>, its bake as L_<prop>) into its own folder in the project's
+        export folder, then show it in File Explorer (for a page on this computer) -> {"folder", "folder_path",
+        "files", "shown", "opened"}; the folder is the prop's."""
         saved = await saving(project, lambda: hub.exporter.save_prop(project, prop_id, body.get("stage"),
                                                                      body.get("format")))
         opened = await asyncio.to_thread(hub.explorer, request, saved.folder / str(saved.shown), True)
@@ -1078,10 +1079,11 @@ def create_app(adapters: dict[str, ToolAdapter] | None = None, *,
 
     @app.post("/api/projects/{project}/export-all")
     async def export_all(project: str, body: dict[str, Any] | None = Body(None)) -> dict[str, Any]:
-        """Every prop's best result (the bake, else the retopo, else the 3D model) into the project's export
-        folder, each prop in its own folder there - or {"props": [prop ids]} those alone (the Export page saves them
-        one by one, to say how far it is) -> {"folder", "folder_path", "files", "props", "opened": false,
-        "warnings"}. The folder is not opened: the Export page has the button that opens it."""
+        """Both versions of every prop - its low poly (the bake, else the retopo) as L_ files and its high poly as
+        H_ files - into the project's export folder, each prop in its own folder there - or {"props": [prop ids]}
+        those alone (the Export page saves them one by one, to say how far it is) -> {"folder", "folder_path",
+        "files", "props", "opened": false, "warnings"}. The folder is not opened: the Export page has the button
+        that opens it."""
         only = (body or {}).get("props")
         if only is not None and not (isinstance(only, list) and all(isinstance(i, str) for i in only)):
             raise ProjectError("Name the props to save by their ids.")

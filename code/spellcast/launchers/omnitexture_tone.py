@@ -28,7 +28,9 @@ AGREE_PAIRS = 2000           # texels two pictures must share, alike in both, to
 AGREE_SUPPORT = 300.0        # texels of a colour at which what was read for it counts half (fewer: the change of all)
 AGREE_ALIKE = 1.6            # a texel brighter by more than this in one picture than in the other, in any channel
                              # (past the change of all): not the same thing in both (an edge, a detail), left out
-AGREE_LIMIT = (0.6, 1.6)     # the most a colour is changed; pictures apart by more overall are not matched
+AGREE_LIMIT = (1 / 1.7, 1.7)  # the most a colour is changed, either way; pictures apart by more overall are not matched
+AGREE_WEAK = 1 / 16          # of the brightest channel's light on the surface compared: a channel with less in both
+                             # pictures is nearly dark there, and is not compared by itself (_comparable)
 # tone_by_place. In one tone overall, two pictures still differ from part to part of the model (each keeps what its
 # own lighting left there), and where they meet that shows as a border. The difference is read in patches of the
 # surface AGREE_PATCH of the model's longest side across: wide enough that no painted detail of one picture is laid
@@ -231,15 +233,34 @@ def _around(base: np.ndarray, along: list[tuple[np.ndarray, np.ndarray]], bins: 
                        along[0][i] * along[1][j] * along[2][k])
 
 
+def _comparable(a: np.ndarray, b: np.ndarray, lit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two pictures' light at the same texels (linear; n, 3) as the pictures are compared and matched. A channel
+    nearly dark in both over the surface compared (its middle level among the `lit` pairs under AGREE_WEAK of the
+    brightest channel's: the blue of a green model) holds no ratio between them: the few levels they differ by
+    there are a large ratio, which says nothing of whether the two show one thing, nor of how that channel is to
+    change. In its place stands the light of the other channels, in both pictures, so it is told apart and changed
+    as that light is. Pictures with light in every channel are given back as they are."""
+    level = np.maximum(np.median(a[lit], axis=0), np.median(b[lit], axis=0))
+    weak = level < AGREE_WEAK * level.max()
+    if not weak.any():
+        return a, b
+    light = np.where(weak, 0.0, LUMA)
+    light /= light.sum()
+    a, b = a.copy(), b.copy()
+    a[:, weak], b[:, weak] = (a @ light)[:, None], (b @ light)[:, None]
+    return a, b
+
+
 def _same_things(ours: np.ndarray, theirs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """The pairs that show one thing in both pictures -> (ours, theirs: linear, and which of the pairs given they
-    are), or None: too few (AGREE_PAIRS, or under half of those lit), or the pictures differ by more than a tone
-    (AGREE_LIMIT). Left out: pairs too dark to compare, and those whose two colours are not one thing
-    (AGREE_ALIKE)."""
+    """The pairs that show one thing in both pictures -> (ours, theirs: linear, as compared (_comparable), and
+    which of the pairs given they are), or None: too few (AGREE_PAIRS, or under half of those lit), or the
+    pictures differ by more than a tone (AGREE_LIMIT). Left out: pairs too dark to compare, and those whose two
+    colours are not one thing (AGREE_ALIKE)."""
     a, b = _linear(ours).astype(np.float64), _linear(theirs).astype(np.float64)
     lit = ((a @ LUMA) > DARK[1]) & ((b @ LUMA) > DARK[1])
     if np.count_nonzero(lit) < AGREE_PAIRS:
         return None
+    a, b = _comparable(a, b, lit)
     apart = np.log((a + AGREE_FLOOR) / (b + AGREE_FLOOR))
     overall = np.median(apart[lit], axis=0)
     if (np.abs(overall) > np.log(AGREE_LIMIT[1])).any():
@@ -255,7 +276,8 @@ def tone_table(theirs: np.ndarray, ours: np.ndarray) -> np.ndarray | None:
     picture, read from pairs of colours of the same texels - theirs (n, 3; bytes): the picture's, ours: the
     other's. Per cell of their colour the sum of ours over the sum of theirs, each pair counted in the cells
     around its colour and the cells smoothed with their neighbours, so the gain changes evenly from colour to
-    colour; a colour met in few pairs takes the change of all of them. None when the pictures cannot be matched
+    colour; a colour met in few pairs takes the change of all of them. A channel nearly dark on that surface
+    changes as the light of the others does (_comparable). None when the pictures cannot be matched
     (_same_things)."""
     pairs = _same_things(ours, theirs)
     if pairs is None:
@@ -272,7 +294,7 @@ def tone_table(theirs: np.ndarray, ours: np.ndarray) -> np.ndarray | None:
         padded = np.pad(sums, [(1, 1) if i == axis else (0, 0) for i in range(4)])
         sums = sum(part * np.take(padded, np.arange(i, i + bins), axis=axis) for i, part in enumerate((0.25, 0.5, 0.25)))
     ours, theirs = a.sum(axis=0), b.sum(axis=0)
-    everywhere = np.divide(ours, theirs, out=np.ones(3), where=theirs > 0)   # (no light in a channel: no change)
+    everywhere = np.divide(ours, theirs, out=np.ones(3), where=theirs > 0)   # (no light to divide by: no change)
     sure = sums[..., 6:] / (sums[..., 6:] + AGREE_SUPPORT)
     gain = sure * sums[..., :3] / np.maximum(sums[..., 3:6], 1e-12) + (1.0 - sure) * everywhere
     return np.clip(gain, *AGREE_LIMIT).astype(np.float32)
@@ -314,12 +336,13 @@ def tone_by_place(points: np.ndarray, theirs: np.ndarray, ours: np.ndarray, both
     over the sum of theirs, of the texels that differ as most of the patch's do; a patch with too few of those -
     the pictures share little of it, or show other things there - takes the larger one's around it, so a part this
     picture alone shows takes the change of the shared surface nearest to it, and the pictures meet in one tone.
-    None with too little lit surface in common (AGREE_PAIRS), or no patch the two show alike."""
+    The pairs are compared as tone_table's are (_comparable). None with too little lit surface in common
+    (AGREE_PAIRS), or no patch the two show alike."""
     a, b = _linear(ours[both]), _linear(theirs[both])
     lit = ((a @ LUMA) > DARK[1]) & ((b @ LUMA) > DARK[1])
     if np.count_nonzero(lit) < AGREE_PAIRS:
         return None
-    a, b = a[lit], b[lit]
+    a, b = (light[lit] for light in _comparable(a, b, lit))
     lo = points.min(axis=0)
     grain = float(np.ptp(points, axis=0).max()) * AGREE_PATCH
     grid = _grid(points, lo, grain)

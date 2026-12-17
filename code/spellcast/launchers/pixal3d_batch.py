@@ -77,6 +77,12 @@ D3D_LABELS = {"d3d_cond": "Reading the picture", "d3d_s512": "Reshaping the mode
               "mesh_encode": "Preparing the texture"}
 D3D_SECONDS = {"cutout": 3, "camera": 2, "features": 1, "d3d_cond": 6, "d3d_s512": 26, "d3d_s1024": 150,
                "d3d_s1536": 410, "d3d_r1024": 150, "mesh_encode": 10, "cond_hr": 3, "tex": 30, "finish": 45}
+# Each geometry's own count of the steps of the samplers that make its shape (the hub's projects.SAMPLER_STEPS
+# defaults) and the parts that run them (pixal3d_server.samplers_of): a request that names other steps gives these
+# parts a share of its bar that much larger or smaller.
+SAMPLER_STEPS = {"pixal3d": 12, "hi3d": 25, "direct3d": 15}
+SAMPLED = {"pixal3d": ("lr", "hr"), "hi3d": ("hi3d_p1", "hi3d_p2", "hi3d_p3"),
+           "direct3d": ("d3d_s512", "d3d_s1024", "d3d_s1536", "d3d_r1024")}
 # Every part of every geometry, in the engine's order (pixal3d.staged PARTS).
 ALL_KEYS = ("cutout", "camera", "features", "ss", "cond_lr", "lr", "upsample", *HI3D_ORDER[4:11], *D3D_ORDER[3:9],
             "cond_hr", "hr", "tex", "finish")
@@ -119,18 +125,26 @@ def _laid_out(keys: list[str], seconds: dict[str, int], labels: dict[str, str]) 
 
 
 def parts_of(geometry: str, resolution: int, textured: bool = True, refine: int = 0,
-             stages: tuple[int, ...] = ()) -> tuple[Part, ...]:
+             stages: tuple[int, ...] = (), steps: int | None = None) -> tuple[Part, ...]:
     """A prop's parts with their shares of its bar. Made without its texture (`textured` false) it has no "tex",
     and its mesh's share begins where the texture's would. `refine`: the passes of a prop Hi3D refines; `stages`:
-    those of a prop Direct3D-V3 refines."""
+    those of a prop Direct3D-V3 refines; `steps`: the steps of the samplers that make its shape where the request
+    names them (their parts' shares grow with them)."""
     if geometry == "hi3d":
-        return hi3d_parts(2 if resolution <= 1024 else 3, textured, refine)
-    if geometry == "direct3d":
-        return d3d_parts(stages, textured)
-    if textured:
-        return PARTS
-    return tuple(Part(part.key, part.label, PART["tex"].start, part.end) if part.key == FINISH.key else part
-                 for part in PARTS if part.key != "tex")
+        parts = hi3d_parts(2 if resolution <= 1024 else 3, textured, refine)
+    elif geometry == "direct3d":
+        parts = d3d_parts(stages, textured)
+    elif textured:
+        parts = PARTS
+    else:
+        parts = tuple(Part(part.key, part.label, PART["tex"].start, part.end) if part.key == FINISH.key else part
+                      for part in PARTS if part.key != "tex")
+    if steps is None or steps == SAMPLER_STEPS.get(geometry, steps):     # (an unknown geometry is refused)
+        return parts
+    scale = steps / SAMPLER_STEPS[geometry]
+    return _laid_out([part.key for part in parts],
+                     {part.key: (part.end - part.start) * (scale if part.key in SAMPLED[geometry] else 1)
+                      for part in parts}, {part.key: part.label for part in parts})
 
 
 def _moved(fraction: float, part: Part) -> float:
@@ -234,10 +248,10 @@ class Item:
 
     def __init__(self, prop_id: str, out_path: str = "", seed: int = 0, multi: bool = False, views: int = 1,
                  resolution: int = 1024, error: dict[str, str] | None = None, geometry: str = "pixal3d",
-                 textured: bool = True, refine: int = 0, stages: tuple[int, ...] = ()) -> None:
+                 textured: bool = True, refine: int = 0, stages: tuple[int, ...] = (), steps: int | None = None) -> None:
         self.id = prop_id
         # its parts, their words and shares of its bar
-        self.parts = parts_of(geometry, resolution, textured, refine, stages)
+        self.parts = parts_of(geometry, resolution, textured, refine, stages, steps)
         self.part_of = {part.key: part for part in self.parts}
         self.state = FAILED if error else WAITING
         self.part: str | None = None        # the last part begun
@@ -496,7 +510,7 @@ class Batch:
         self.part["position"] = position if isinstance(position, int) and position > 0 else len(self._begun)
         self.part["of"] = max(of if isinstance(of, int) else self.part["of"], self.part["position"])
         item.state, item.part, item.step, item.total = WORKING, key, 0, 0
-        item.message = part.label if part else key
+        item.message = part.label if part else self.labels.get(key, key)     # (a stage the plan gave way to)
         if part is not None:
             item.fraction = max(item.fraction, part.start)
         item.clock(True)
@@ -614,6 +628,10 @@ class Batch:
             "slow": list(result.get("slow") or item.slow), "resumed": bool(result.get("resumed") or item.resumed),
             # (said only of a model made without its texture: pixal3d_glb's result)
             **({"textured": False} if result.get("textured") is False else {}),
+            # (the faces of the detail surface written beside the GLB at the request's detail_path: pixal3d_glb's
+            # result; none where none was asked for or it could not be written)
+            **({"detail_faces": int(result["detail_faces"])} if isinstance(result.get("detail_faces"), int)
+               and not isinstance(result.get("detail_faces"), bool) else {}),
             # (said only of a refinement, for the hub's record of its pass: BatchHooks.finish's result - the unseen
             # side redrawn where it could not be kept, the stages Direct3D-V3 ran)
             **({"unseen": "redraw"} if result.get("unseen") == "redraw" else {}),

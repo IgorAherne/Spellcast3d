@@ -16,7 +16,7 @@ its pin). So this file names every change the wheel's sources carry, and the for
 The hunk ids are those of the wheels 0.0.1.post1-post3 (built from b84410e + cubvh ff89002 + these edits); hunks
 upstream made unnecessary are listed in DROPPED.
 
-Nine kinds of edit:
+Ten kinds of edit:
 
 1. Building on Windows with MSVC 2022 + CUDA 12.8: upstream's own Windows build (setup.py since f149d59: /O2
    /std:c++17 /EHsc /permissive- /Zc:__cplusplus, -allow-unsupported-compiler, --extended-lambda; atlas.cu's
@@ -102,6 +102,17 @@ Nine kinds of edit:
    props with the two wheels: the compute and pack 2.9 / 6.5 / 3.2 s -> 2.1 / 3.7 / 1.5 s, every output byte
    equal. The same patch is in Spellcast3D's xatlas wheel (code/release/wheels/xatlas).
 
+10. simplify's locked vertices (0.0.1.post8). `CuMesh.simplify(target, ..., locked_vertices=n)`: the mesh's first n
+   vertices stay as they are - none is moved or removed, so they keep their indices and every face of three of them
+   stays - so that a caller can hold a part of a mesh out of a reduction with no seam to mend. An edge is (its lower
+   vertex, its higher vertex) and a collapse keeps the first: an edge of two locked vertices costs INFINITY, an edge
+   of one collapses onto the locked vertex without moving it, and the compaction keeps the order, so the locked
+   vertices stay 0..n-1. With any vertex locked the collapse kernel refuses every edge of infinite cost (two locked
+   vertices, or a collapse that would turn a face over) even at an infinite threshold, so a target the unlocked faces
+   cannot give ends with the mesh whole; the Python loop ends when a step removes nothing past a float's largest
+   threshold. simplify_step takes the count as a fifth argument (default 0). With none locked every cost and every
+   collapse is upstream's, so the mesh is the same.
+
 Measurements and checks: code/logs/profiling/pixal3d-lowmem/round-g/cumesh/REPORT.md (5), round-h/anyhit/REPORT.md
 (6), cumesh-fork/ (the move to the fork, 0.0.1.post4), round-n/geometry/ (8) in Spellcast3D.
 """
@@ -122,13 +133,13 @@ from pathlib import Path
 # JeffreyXiang/CuMesh main that the fork's branch merges; cubvh = "wrap cubvh API with cumesh namespace to avoid
 # symbol conflicts", what that commit's third_party/cubvh points at; eigen = cubvh's submodule (headers only, MPL-2.0).
 PINS = {
-    "fork": ("https://github.com/IgorAherne/CuMesh.git", "189950a5f7b8024a1bd7db8870c07c2fb5f2fa2d"),
+    "fork": ("https://github.com/IgorAherne/CuMesh.git", "6d412a780fa894a832f62e8b6a92b5b7d57368c4"),
     "upstream": ("https://github.com/JeffreyXiang/CuMesh.git", "12289e1062f0603f2f0d0771b02e1395d247f26f"),
     "cubvh": ("https://github.com/JeffreyXiang/cubvh.git", "ce92267a24ef6ad7d2c8ccbc2ae2c021a6597e70"),
     "eigen": ("https://gitlab.com/libeigen/eigen", "e63d9f6ccb7f6f29f31241b87c542f3f0ab3112b"),
 }
 FORK_BRANCH = "spellcast3d"
-WHEEL_VERSION = "0.0.1.post7+cu128torch2.8"
+WHEEL_VERSION = "0.0.1.post8+cu128torch2.8"
 CUBVH_DIR = "third_party/cubvh"
 EIGEN_DIR = "third_party/cubvh/third_party/eigen"
 DOCS = ("README.md",)           # the fork's own build notes: not checked
@@ -156,6 +167,8 @@ DROPPED = {
 }
 
 XATLAS_COMMIT = "xatlas: a chart's boundary grid built once per edge set (only its used cells cleared, each cell's tail kept, the edges' cells kept for the self-check, piecewise parameterization's few-edge checks without the cell lists) and the task scheduler waking one worker a task and sleeping instead of spinning in wait(), the same atlas byte for byte; version 0.0.1.post7+cu128torch2.8"
+SIMPLIFY_COMMIT = "simplify: the mesh's first locked_vertices vertices stay as they are - none moved or removed, an edge of two of them never collapsed, an edge of one collapsed onto it - so that a caller can hold a part of a mesh out of a reduction with no seam to mend; the same mesh as before with none locked, and the loop ends where no edge is left that may collapse; version 0.0.1.post8+cu128torch2.8"
+SIMPLIFY_INFINITY_COMMIT = "simplify: beside locked vertices an edge of infinite cost - two locked vertices, or a collapse that would turn a face over - is not collapsed at an infinite threshold either, so a target the unlocked faces cannot give ends the loop with the mesh whole instead of with faces turned over"
 
 HUNKS: list[dict] = [
     # 1. The Windows wheel.
@@ -163,7 +176,7 @@ HUNKS: list[dict] = [
      "old": '    "torch>=2.4.0",\n',
      "new": ('    # we are manually installing torch, so comment this one out, else it tries to overwrite with another version\n'
              '    #"torch>=2.4.0",\n')},
-    {"id": "local-version", "file": "pyproject.toml", "commit": "xatlas: the chart growing and the task scheduler faster, the same atlas (post7; before it: the ray-stab's inside test for any subset of a call's points, post6)",
+    {"id": "local-version", "file": "pyproject.toml", "commit": "simplify: the mesh's first locked_vertices vertices stay as they are (post8; before it: xatlas's chart growing and task scheduler faster, post7)",
      "old": 'version = "0.0.1"\n',
      "new": f'version = "{WHEEL_VERSION}"\n'},
     {"id": "gitignore-vs", "file": ".gitignore", "commit": "the fork's b9ab99b (kept as it is)",
@@ -1030,6 +1043,88 @@ HUNKS: list[dict] = [
      "commit": XATLAS_COMMIT,
      "old": '\tVector2 m_gridOrigin;\n\tuint32_t m_gridWidth, m_gridHeight; // in cells\n\tArray<uint32_t> m_cellDataOffsets;\n\tArray<uint32_t> m_cellData;\n\tArray<uint32_t> m_potentialEdges;\n',
      "new": "\tVector2 m_gridOrigin;\n\tuint32_t m_gridWidth, m_gridHeight; // in cells\n\tbool m_gridCreated = false; // Cell lists are valid for the current edges.\n\tArray<uint32_t> m_cellDataOffsets; // Per cell: offset of its list's first node, UINT32_MAX if empty.\n\tArray<uint32_t> m_cellDataTails; // Per used cell: offset of its list's last node.\n\tArray<uint32_t> m_usedCells; // Cells with a list in the current grid.\n\tArray<uint32_t> m_edgeCells; // The cells each edge of the grid traverses, edge after edge.\n\tArray<uint32_t> m_edgeCellOffsets; // Per edge of the grid: where its cells start in m_edgeCells.\n\tbool m_edgeBoxesCreated = false; // Grid geometry and m_edgeBoxes are valid for the current edges.\n\tArray<uint32_t> m_edgeBoxes; // Per edge: the rectangle of cells its traversal stays in (x0, y0, x1, y1).\n\tArray<uint32_t> m_queryCells;\n\tArray<uint32_t> m_cellData;\n\tArray<uint32_t> m_potentialEdges;\n"},
+
+    # 10. simplify's locked vertices (post8): the mesh's first n vertices kept as they are; none locked, the same mesh.
+    {"id": 'simplify-locked-vertices-1', "file": 'cumesh/cumesh.py',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '        self.cu_mesh.unify_face_orientations()\n    \n    def simplify(self, target_num_faces: int, verbose: bool=False, options: dict={}):\n        """\n        Simplifies the mesh using a fast approximation algorithm with gpu acceleration.\n',
+     "new": '        self.cu_mesh.unify_face_orientations()\n    \n    def simplify(self, target_num_faces: int, verbose: bool=False, options: dict={}, locked_vertices: int=0):\n        """\n        Simplifies the mesh using a fast approximation algorithm with gpu acceleration.\n'},
+    {"id": 'simplify-locked-vertices-2', "file": 'cumesh/cumesh.py',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '            verbose: whether to print the progress of the simplification.\n            options: a dictionary of options for the simplification algorithm.\n        """\n        assert isinstance(target_num_faces, int) and target_num_faces > 0, "target_num_faces must be a positive integer"\n\n        num_face = self.cu_mesh.num_faces()\n',
+     "new": '            verbose: whether to print the progress of the simplification.\n            options: a dictionary of options for the simplification algorithm.\n            locked_vertices: the mesh\'s first `locked_vertices` vertices stay as they are: none is moved or removed,\n                so they keep their indices and every face of three of them stays. The simplification ends above the\n                target where the faces left to it run out.\n        """\n        assert isinstance(target_num_faces, int) and target_num_faces > 0, "target_num_faces must be a positive integer"\n        assert isinstance(locked_vertices, int) and 0 <= locked_vertices <= self.cu_mesh.num_vertices(), \\\n            "locked_vertices must count vertices of the mesh"\n\n        num_face = self.cu_mesh.num_faces()\n'},
+    {"id": 'simplify-locked-vertices-3', "file": 'cumesh/cumesh.py',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '                pbar.set_description(f"Simplifying [thres={thresh:.2e}]")\n            \n            new_num_vert, new_num_face = self.cu_mesh.simplify_step(lambda_edge_length, lambda_skinny, thresh, False)\n            \n            if verbose:\n                pbar.update(num_face - max(target_num_faces, new_num_face))\n',
+     "new": '                pbar.set_description(f"Simplifying [thres={thresh:.2e}]")\n            \n            new_num_vert, new_num_face = self.cu_mesh.simplify_step(lambda_edge_length, lambda_skinny, thresh, False,\n                                                                    locked_vertices)\n\n            if verbose:\n                pbar.update(num_face - max(target_num_faces, new_num_face))\n'},
+    {"id": 'simplify-locked-vertices-4', "file": 'cumesh/cumesh.py',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '            if new_num_face <= target_num_faces:\n                break\n            \n            del_num_face = num_face - new_num_face\n            if del_num_face / num_face < 1e-2:\n                thresh *= 10\n',
+     "new": "            if new_num_face <= target_num_faces:\n                break\n\n            del_num_face = num_face - new_num_face\n            if del_num_face == 0 and thresh > 3.4e38:\n                break       # past a float's largest cost: no edge is left that may collapse\n            if del_num_face / num_face < 1e-2:\n                thresh *= 10\n"},
+    {"id": 'simplify-locked-vertices-5', "file": 'src/cumesh.h',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '     * @param lambda_skinny The weight for skinny term.\n     * @param threshold The threshold for edge collapse cost.\n     * @return A tuple of the number of vertices and the number of faces after simplification.\n     */\n    std::tuple<int, int> simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing=false);\n\n\n',
+     "new": "     * @param lambda_skinny The weight for skinny term.\n     * @param threshold The threshold for edge collapse cost.\n     * @param locked The mesh's first `locked` vertices stay as they are: none is moved or removed, so they keep\n     *               their indices, and a face of three of them stays.\n     * @return A tuple of the number of vertices and the number of faces after simplification.\n     */\n    std::tuple<int, int> simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing=false, int locked=0);\n\n\n"},
+    {"id": 'simplify-locked-vertices-6', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": ' * @param F: the number of faces\n * @param E: the number of edges\n * @param edge_collapse_costs: the buffer for edge collapse costs, shape (E)\n */\n',
+     "new": " * @param F: the number of faces\n * @param E: the number of edges\n * @param locked: the mesh's first `locked` vertices stay as they are (an edge's first vertex is its lower one)\n * @param edge_collapse_costs: the buffer for edge collapse costs, shape (E)\n */\n"},
+    {"id": 'simplify-locked-vertices-7', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    const float lambda_edge_length,\n    const float lambda_skinny,\n    float* edge_collapse_costs\n) {\n',
+     "new": '    const float lambda_edge_length,\n    const float lambda_skinny,\n    const int locked,\n    float* edge_collapse_costs\n) {\n'},
+    {"id": 'simplify-locked-vertices-8', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    int e1 = int(e & 0xFFFFFFFF);\n\n    // get edge vertices\n    Vec3f v0(vertices[e0]);\n',
+     "new": '    int e1 = int(e & 0xFFFFFFFF);\n\n    // an edge of two locked vertices never collapses\n    if (e1 < locked) {\n        edge_collapse_costs[tid] = INFINITY;\n        return;\n    }\n\n    // get edge vertices\n    Vec3f v0(vertices[e0]);\n'},
+    {"id": 'simplify-locked-vertices-9', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    uint8_t v1_is_bound = vert_is_boundary[e1];\n    float w0 = 0.5;\n    if (v0_is_bound && !v1_is_bound) w0 = 1.0;\n    else if (!v0_is_bound &&  v1_is_bound) w0 = 0.0;\n    Vec3f v = v0 * w0 + v1 * (1.0f - w0);\n',
+     "new": '    uint8_t v1_is_bound = vert_is_boundary[e1];\n    float w0 = 0.5;\n    if (e0 < locked) w0 = 1.0;      // onto the locked vertex\n    else if (v0_is_bound && !v1_is_bound) w0 = 1.0;\n    else if (!v0_is_bound &&  v1_is_bound) w0 = 0.0;\n    Vec3f v = v0 * w0 + v1 * (1.0f - w0);\n'},
+    {"id": 'simplify-locked-vertices-10', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    float lambda_edge_length,\n    float lambda_skinny,\n    cudaStream_t stream\n) {\n',
+     "new": '    float lambda_edge_length,\n    float lambda_skinny,\n    int locked,\n    cudaStream_t stream\n) {\n'},
+    {"id": 'simplify-locked-vertices-11', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '        reinterpret_cast<const QEM*>(ctx.temp_storage.ptr),\n        V, F, E,\n        lambda_edge_length, lambda_skinny,\n        ctx.edge_collapse_costs.ptr\n    );\n',
+     "new": '        reinterpret_cast<const QEM*>(ctx.temp_storage.ptr),\n        V, F, E,\n        lambda_edge_length, lambda_skinny, locked,\n        ctx.edge_collapse_costs.ptr\n    );\n'},
+    {"id": 'simplify-locked-vertices-12', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": ' * @param E: the number of edges\n * @param collapse_thresh: the threshold for cost collapse\n * @param vertices_kept: the flag for vertices kept, shape (V)\n * @param faces_kept: the flag for faces kept, shape (F)\n',
+     "new": " * @param E: the number of edges\n * @param collapse_thresh: the threshold for cost collapse\n * @param locked: the mesh's first `locked` vertices stay as they are\n * @param vertices_kept: the flag for vertices kept, shape (V)\n * @param faces_kept: the flag for faces kept, shape (F)\n"},
+    {"id": 'simplify-locked-vertices-13', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    const int E,\n    const float collapse_thresh,\n    int* vertices_kept,\n    int* faces_kept\n',
+     "new": '    const int E,\n    const float collapse_thresh,\n    const int locked,\n    int* vertices_kept,\n    int* faces_kept\n'},
+    {"id": 'simplify-locked-vertices-14', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_INFINITY_COMMIT,
+     "old": '    float cost = edge_collapse_costs[tid];\n    if (cost > collapse_thresh) return;\n\n    // get edge\n',
+     "new": '    float cost = edge_collapse_costs[tid];\n    if (cost > collapse_thresh) return;\n    // beside locked vertices an infinite cost (an edge of two of them, a collapse that turns a face over) does not\n    // give way to an infinite threshold either: the mesh keeps the faces it cannot give\n    if (locked > 0 && cost == INFINITY) return;\n\n    // get edge\n'},
+    {"id": 'simplify-locked-vertices-15', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    uint8_t v0_is_bound = vert_is_boundary[e0];\n    uint8_t v1_is_bound = vert_is_boundary[e1];\n    float w0 = 0.5;\n    if (v0_is_bound && !v1_is_bound) w0 = 1.0;\n    else if (!v0_is_bound &&  v1_is_bound) w0 = 0.0;\n    Vec3f v_new = v0 * w0 + v1 * (1.0f - w0);\n    vertices[e0] = { v_new.x, v_new.y, v_new.z };\n    vertices_kept[e1] = 0;\n    // delete shared faces\n',
+     "new": "    uint8_t v0_is_bound = vert_is_boundary[e0];\n    uint8_t v1_is_bound = vert_is_boundary[e1];\n    if (e0 >= locked) {             // (a locked vertex is the edge's first: it takes the other in, unmoved)\n        float w0 = 0.5;\n        if (v0_is_bound && !v1_is_bound) w0 = 1.0;\n        else if (!v0_is_bound &&  v1_is_bound) w0 = 0.0;\n        Vec3f v_new = v0 * w0 + v1 * (1.0f - w0);\n        vertices[e0] = { v_new.x, v_new.y, v_new.z };\n    }\n    vertices_kept[e1] = 0;\n    // delete shared faces\n"},
+    {"id": 'simplify-locked-vertices-16', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '    CuMesh& ctx,\n    float collapse_thresh,\n    cudaStream_t stream\n) {\n',
+     "new": '    CuMesh& ctx,\n    float collapse_thresh,\n    int locked,\n    cudaStream_t stream\n) {\n'},
+    {"id": 'simplify-locked-vertices-17', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '        ctx.vert_is_boundary.ptr,\n        V, F, E,\n        collapse_thresh,\n        ctx.vertices_map.ptr,\n        ctx.faces_map.ptr\n',
+     "new": '        ctx.vert_is_boundary.ptr,\n        V, F, E,\n        collapse_thresh, locked,\n        ctx.vertices_map.ptr,\n        ctx.faces_map.ptr\n'},
+    {"id": 'simplify-locked-vertices-18', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '\n\nstd::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing) {\n    cudaStream_t stream = current_stream();\n    std::chrono::high_resolution_clock::time_point start, end;\n',
+     "new": '\n\nstd::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing, int locked) {\n    cudaStream_t stream = current_stream();\n    std::chrono::high_resolution_clock::time_point start, end;\n'},
+    {"id": 'simplify-locked-vertices-19', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '\n    if (timing) start = std::chrono::high_resolution_clock::now();\n    get_edge_collapse_cost(*this, lambda_edge_length, lambda_skinny, stream);\n    if (timing) {\n        CUDA_CHECK(cudaStreamSynchronize(stream));\n',
+     "new": '\n    if (timing) start = std::chrono::high_resolution_clock::now();\n    get_edge_collapse_cost(*this, lambda_edge_length, lambda_skinny, locked, stream);\n    if (timing) {\n        CUDA_CHECK(cudaStreamSynchronize(stream));\n'},
+    {"id": 'simplify-locked-vertices-20', "file": 'src/simplify.cu',
+     "commit": SIMPLIFY_COMMIT,
+     "old": '\n    if (timing) start = std::chrono::high_resolution_clock::now();\n    collapse_edges(*this, threshold, stream);\n    if (timing) {\n        CUDA_CHECK(cudaStreamSynchronize(stream));\n',
+     "new": '\n    if (timing) start = std::chrono::high_resolution_clock::now();\n    collapse_edges(*this, threshold, locked, stream);\n    if (timing) {\n        CUDA_CHECK(cudaStreamSynchronize(stream));\n'},
 ]
 
 

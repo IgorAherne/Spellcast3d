@@ -45,7 +45,8 @@ Update:
 -------------------------------------------------------------------------------
 Save:
 
-	Your work is in the 'projects' folder. Models you save go to the 'exports' folder.
+	Your work is in the 'projects' folder. Models you save go to the 'exports' folder,
+	one folder per prop: L_ files are the low poly, H_ files the high poly.
 	To use Forge Neo instead of the built-in image generator, open spellcast3d-config.ini.
 
 -------------------------------------------------------------------------------

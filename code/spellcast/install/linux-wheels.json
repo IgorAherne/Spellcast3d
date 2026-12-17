@@ -1,8 +1,8 @@
 {
  "cumesh": {
-  "file": "cumesh-0.0.1.post7+cu128torch2.8-cp311-cp311-linux_x86_64.whl",
-  "bytes": 14131647,
-  "sha256": "f9ea58d9f5715bb2c66f27df99533778b2b7b8dd0ba9cb5460b65311bf554bda"
+  "file": "cumesh-0.0.1.post8+cu128torch2.8-cp311-cp311-linux_x86_64.whl",
+  "bytes": 14133233,
+  "sha256": "c20699b739ca13dc565657078be7cf6f2b88e9c8f1593900cbcde677615883f1"
  },
  "flash_attn": {
   "file": "flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp311-cp311-linux_x86_64.whl",

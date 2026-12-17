@@ -207,8 +207,9 @@ def test_a_download_of_the_installers_own_stops_at_a_refused_certificate_and_say
                              said.append)
     assert len(tries) == 2 and str(failed.value) == certs.refused_words("github.com")
     # the installer's words for it: the certificate's own, not a connection's
-    assert components._download_error(failed.value, "Check your internet connection.").reason == str(failed.value)
-    assert components._download_error(OSError("timed out"), "Check your internet connection.").reason \
+    assert components._download_error(failed.value, "b's code", "Check your internet connection.").reason \
+        == str(failed.value)
+    assert components._download_error(OSError("timed out"), "b's code", "Check your internet connection.").reason \
         == "Check your internet connection."
     # anything else is tried again as before
     monkeypatch.setattr(certs.urllib.request, "urlopen",

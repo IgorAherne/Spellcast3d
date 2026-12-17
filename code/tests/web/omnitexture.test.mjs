@@ -237,6 +237,9 @@ async function mount(props = [prop()]) {
     stage_tools: { images: ['qwen'], omnitexture: ['qwen'] }, install: { running: false, components: {} },
   };
   store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  // ("Omni-Texture the chosen" was pressed since it was opened: the panel's buttons for one prop show - a test of
+  // before that press says so)
+  store.pressed = { omnitexture: true };
   store.bust = {};
   store.openStamp = ++opened;          // a model of its own for each test
   hub.calls = [];
@@ -500,18 +503,24 @@ test('"Skip | Include" on a tile chooses the prop for Omni-Texture; a click on t
   assert.equal(OMNI.tileCheck, undefined, 'no box beside the tile');
   assert.equal(OMNI.pickTile, undefined, 'a click on the tile only opens the prop');
   assert.equal(OMNI.tileMark, undefined, 'no golden outline');
-  // Include rings the button it is for, once ("Omni-Texture the chosen"); Skip rings nothing.
+  // Include pops the button it is for, once ("Omni-Texture the chosen"): up and down again, no ring on it; Skip pops
+  // nothing.
   const rung = [];
   const { animate } = FakeEl.prototype;
-  FakeEl.prototype.animate = function (frames, timing) { rung.push([this.classList.contains('ot-go'), timing?.iterations]); return animate.call(this); };
+  FakeEl.prototype.animate = function (frames, timing) {
+    rung.push([this.classList.contains('ot-go'), frames.map((f) => f.transform || f.boxShadow).join(' '), timing?.duration]);
+    return animate.call(this);
+  };
   OMNI.chooseTile('p_1', 'include');
+  await settle();
   assert.equal(store.project.props[0].omnitexture.settings.chosen, true);
   assert.deepEqual([choice().value, choice().chosen], ['include', true], 'its tile is outlined');
-  assert.deepEqual(rung, [[true, 1]]);
+  assert.deepEqual(rung, [[true, 'none scale(1.18) none', 500]]);
   // Arriving here asks for the image generator alone, and only while a chosen prop waits for it; it takes the card
   // from no tool, and the retopology tool is never asked for from here (Retopo asks as the artist arrives there).
   assert.deepEqual(OMNI.warmWish(), { tool: 'qwen', stage: 'omnitexture' });
   OMNI.chooseTile('p_1', 'skip');
+  await settle();
   assert.equal(OMNI.warmWish(), null);
   assert.equal(choice().value, 'skip');
   assert.equal(rung.length, 1);
@@ -1052,6 +1061,122 @@ test('beside "OmniTex it again": the prop\'s Detail given to the texture the 3D 
   own.click();
   await settle();
   assert.deepEqual(hub.job.params, { from_model: true }, 'the job takes the model\'s own texture as its painting');
+  OMNI.unmount();
+});
+
+test('a chosen prop\'s "OmniTex it again" and "Upscale its original" wait for a press of "Omni-Texture the chosen" since the project was opened, in a project with Omni-Textures too, and while that button waits for a pick on the tiles; a press answered "Cancel" is one; "Render Masked" waits for none; no file keeps the press', async () => {
+  const p = { ...waiting(), id: 'p_1', omnitexture: { settings: { chosen: true, detail: 'upscaled' } } };
+  const painted = (id) => ({ ...prop(RESULT, [RESULT]), id, omnitexture: { ...prop(RESULT, [RESULT]).omnitexture,
+    settings: { ...prop(RESULT, [RESULT]).omnitexture.settings, chosen: true, detail: 'upscaled' } } });
+  const buttons = (stage) => {
+    const [, again, own] = stage.host.byClass('ot-again')[0].children;
+    return [again, own];
+  };
+  const upscaler = (stage) => {
+    store.status.omnitexture_details = [{ kind: 'upscaled', ready: true }];
+    store.pressed = {};
+    stage.update();
+  };
+  // A project one of whose props was painted on an earlier day: that is no press.
+  let stage = await mount([p, painted('p_2')]);
+  upscaler(stage);
+  let [again, own] = buttons(stage);
+  const [go] = stage.host.byClass('ot-go');
+  assert.deepEqual([go.textContent, own.textContent, own.hidden], ['Omni-Texture the chosen1', 'Upscale its original', true],
+    'not before the button for the chosen props');
+  go.click();
+  await settle();
+  store.jobs = [];
+  stage.update();
+  assert.equal(own.hidden, false);
+  await new Promise((resolve) => realTimeout(resolve, 450));     // (longer than the pause before a project's ui is saved)
+  assert.equal(JSON.stringify([hub.asked, store.project.ui]).includes('pressed'), false, 'no file keeps the press');
+  // Every chosen prop painted: "... the chosen again" is on offer, so both of the panel's buttons still wait for it ...
+  stage = await mount([painted('p_1'), painted('p_2')]);
+  upscaler(stage);
+  [again, own] = buttons(stage);
+  assert.deepEqual([stage.host.byClass('ot-go')[0].textContent, again.textContent, again.hidden, own.hidden],
+    ['Omni-Texture the chosen again2', 'OmniTex it again', true, true]);
+  // ... but not "Render Masked", which paints what is masked and no prop anew: the same button, while a mask is there
+  stage.release();
+  stage.tool('Mask marker').click();
+  strokeAt(viewer, { x: 8, y: 8, w: 6, h: 6 });
+  await settle();
+  assert.deepEqual([again.textContent, again.hidden, own.hidden], ['Render Masked', false, true]);
+  stage.tool('Discard the mask (Ctrl+Z brings it back)').click();
+  await settle();
+  stage.tool('Orbit').click();
+  await settle();
+  assert.deepEqual([again.textContent, again.hidden], ['OmniTex it again', true], 'the mask discarded: it waits again');
+  // ... and pressed it is, also when the artist then says no to painting every chosen prop again.
+  stage.host.byClass('ot-go')[0].click();
+  await settle();
+  const dialog = document.body.byClass('modal').at(-1);
+  assert.match(dialog.textContent, /To paint only one of them again, press “OmniTex it again” in its panel on the right instead\./);
+  hub.job = null;
+  dialog.querySelectorAll('.btn').find((b) => b.textContent === 'Cancel').click();
+  await settle();
+  assert.deepEqual([hub.job, again.hidden, own.hidden], [null, false, false], 'nothing started; this prop alone can be');
+  // Nothing included: the button waits for a pick on the tiles, and a prop painted on an earlier day shows neither
+  // button.
+  const out = (id) => ({ ...painted(id), omnitexture: { ...painted(id).omnitexture, settings: { chosen: false, detail: 'upscaled' } } });
+  stage = await mount([out('p_1'), out('p_2')]);
+  upscaler(stage);
+  [again, own] = buttons(stage);
+  assert.deepEqual([stage.host.byClass('ot-go')[0].disabled, again.hidden, own.hidden], [true, true, true]);
+  OMNI.unmount();
+});
+
+test('the pointer on "Omni-Texture the chosen" while no tile includes a prop rings their "Skip | Include", once each time it comes; not while a job paints, nor once one is included', async () => {
+  const { on } = await load('store.js');
+  const asked = [];
+  const off = on('beckon-tiles', () => asked.push('ring'));
+  try {
+    const stage = await mount([plain(), { ...plain(), id: 'p_2', name: 'Crate' }]);
+    const go = () => stage.host.byClass('ot-go')[0];
+    const hover = () => {
+      go().fire('pointerenter');
+      go().fire('pointermove');
+    };
+    assert.equal(go().disabled, true);
+    hover();
+    go().fire('pointerleave');
+    hover();
+    assert.deepEqual(asked, ['ring', 'ring'], 'once for each time the pointer comes');
+    store.jobs = [hubJob({ id: 'j_1', stage: 'omnitexture', status: 'running', prop_ids: ['p_2'], progress: {}, errors: {} })];
+    stage.update();
+    hover();
+    store.jobs = [];
+    OMNI.chooseTile('p_1', 'include');
+    await settle();
+    hover();
+    assert.equal(asked.length, 2, 'a job at work, or a prop included: no ring');
+  } finally {
+    off();
+    OMNI.unmount();
+    await flushSettings();             // (the pick goes to the hub here, not into the next test's props)
+  }
+});
+
+test('arriving at Omni-Texture with nothing included: its first look\'s "Omni-Texture the chosen" pops as the tiles\' ring fades, disabled as it is', async () => {
+  const { popAfterCues } = await load('stages/common.js');
+  const stage = await mount([plain()]);
+  OMNI.update({ ...stage.ctx, selectedId: null });
+  const [go] = stage.host.byClass('ot-go');
+  assert.deepEqual([stage.host.byClass('ot-intro').length, go.disabled], [1, true]);
+  const played = [];
+  const { animate } = FakeEl.prototype;
+  FakeEl.prototype.animate = function (frames, timing) {
+    played.push([this === go, frames.map((f) => f.transform || f.boxShadow).join(' ')]);
+    return animate.call(this, frames, timing);
+  };
+  try {
+    popAfterCues([900], stage.host);
+    await new Promise((resolve) => realTimeout(resolve, 800));
+  } finally {
+    FakeEl.prototype.animate = animate;
+  }
+  assert.deepEqual(played, [[true, 'none scale(1.18) none']]);
   OMNI.unmount();
 });
 

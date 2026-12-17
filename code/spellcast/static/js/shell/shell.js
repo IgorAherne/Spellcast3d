@@ -9,6 +9,7 @@ import { h, isTyping } from '../dom.js';
 import { STAGES, boxesOf, draftOf, emit, on, stageTool, store, workStage } from '../store.js';
 import { updateUi, warmTool } from '../actions.js';
 import { warmAsk } from '../stages/rules.js';
+import { popAfterCues } from '../stages/common.js';
 import { spinner } from '../controls.js';
 import { ShellRefusal, dialogOpen, toast, toastError } from '../ui.js';
 import { syncThumbs } from '../stages/thumbs.js';
@@ -145,7 +146,18 @@ function enterProject() {
   mountView(state.stage);
   renderNow();
   arrive();
-  list.beckonSizes();
+  attend();
+}
+
+/**
+ * The artist has arrived at a stage (the page swiped there, or opened on it): once, a ring out of what is set on the
+ * tiles in view, where the stage has it there (proplist.beckonTiles: which props it works on is set there, not in its
+ * panel), and the stage's own cue where it has one (view.arrivalCue(ctx): it plays it, -> how long it lasts, ms);
+ * then the stage's own button pops, wherever it is shown (common.popAfterCues).
+ */
+function attend() {
+  const view = state.views[state.stage];
+  popAfterCues([list.beckonTiles(), guard(() => view.arrivalCue?.(makeCtx())) || 0], page);
 }
 
 // ---- the stage's tool, started early ----------------------------------------------------------------
@@ -259,7 +271,7 @@ async function goto(target, opts = {}) {
     arrive(!!opts.onward);
     if (state.selectedId) list.reveal(state.selectedId);
     await swipe(frozen, page, down);
-    list.beckonSizes();     // (Retopo's sizes are set on the tiles, where an artist new to the stage does not look)
+    attend();
   } catch (e) {
     console.error(e);
   } finally {
@@ -413,6 +425,8 @@ export async function mountShell(host) {
   on('models', refresh);
   on('export', refresh);        // (the Export page's saving went on to the next prop)
   // A stage changed what a prop is (Images: its picture picked, or a picture made a prop): its tile rings.
+  // A stage's own button waits for what is set on the tiles, and the pointer came onto it: those ring (common.stageButton).
+  on('beckon-tiles', () => list.beckonTiles());
   on('pulse-prop', ({ id } = {}) => {
     list.reveal(id, true);
     list.pulse(id);

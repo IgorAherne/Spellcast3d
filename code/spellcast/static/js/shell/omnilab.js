@@ -84,7 +84,7 @@ export function omniTextureLab({ close }) {
       + '{map} what the first picture is (“depthmap”, “normal map”, …).',
   });
   const status = h('span', { class: 'hint lab-status' });
-  const glyph = h('span', { class: 'ot-glyph' }, icon('sparkles'));
+  const glyph = h('span', { class: 'go-glyph' }, icon('sparkles'));
   const go = h('button', { type: 'button', class: 'btn primary', onclick: () => run() }, glyph, 'Omni-Texture it');
 
   const sync = () => {

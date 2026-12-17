@@ -163,6 +163,15 @@ export const REFINERS = ['hi3d', 'direct3d'];
 export const DEFAULT_REFINER = 'direct3d';
 export const DIRECT3D_WAYS = ['faithful', 'bold'];
 /**
+ * How finely a refined model's refined part is reduced, as a whole model's triangles (the project's refine.faces), its
+ * own figure beside the 3D stage's High-poly detail (projects.REFINE_FACES_MIN, REFINE_FACES_MAX, DEFAULT_REFINE_FACES).
+ */
+export const REFINE_FACES_MIN = 50_000;
+export const REFINE_FACES_MAX = 4_000_000;
+export const DEFAULT_REFINE_FACES = 1_000_000;
+/** The 3D stage's High-poly detail of a prop that has none saved (projects.DEFAULT_DETAIL). */
+export const DEFAULT_DETAIL = 500_000;
+/**
  * The stages Direct3D-V3 runs for a refinement at the tile's grid (1024 or 1536) in `way`: Faithful that grid's stage
  * alone (1024 where 1536 does not fit the card), Bold the stages from 512 up to that grid (projects.direct3d_stages).
  */
@@ -192,6 +201,36 @@ export function refinedUnseen(box) {
   const done = Array.isArray(refined?.unseen) ? refined.unseen.filter((u) => REFINE_UNSEEN.includes(u)) : [];
   return [...Array(Math.max(0, passes.length - done.length)).fill('redraw'), ...done];
 }
+
+// ---- the samplers' steps: the project's, for each model of the 3D stage and of 3D-Refine ---------------------------
+
+/**
+ * Each model's own count of steps, the least and the most the project may set (projects.SAMPLER_STEPS), and what
+ * the setting's hint tells the artist of them (as measured on the shape each model makes).
+ */
+export const STEPS = {
+  pixal3d: {
+    default: 12, min: 6, max: 32,
+    hint: 'More steps take proportionally longer and change small details, but come out no finer; fewer are quicker '
+      + 'and a little softer.',
+  },
+  hi3d: {
+    default: 25, min: 12, max: 50,
+    hint: 'More steps take proportionally longer for slightly crisper detail; half as many look nearly the same, '
+      + 'in half the time.',
+  },
+  direct3d: {
+    default: 15, min: 8, max: 40,
+    hint: 'More steps take proportionally longer and imagine a cleaner, crisper surface.',
+  },
+};
+/** What the setting is called wherever it shows: its field, the field's name for screen readers, a model's facts. */
+export const STEPS_TITLE = 'Think Steps';
+/**
+ * The steps `model` samples with in the project's `stage` ('mesh' or 'refine'): the project's count (project.steps;
+ * projects.steps_settings), else the model's own.
+ */
+export const stepsOf = (project, stage, model) => project?.steps?.[stage]?.[model] ?? STEPS[model].default;
 
 // ---- views: the sides of the object a prop's pictures show ------------------------------------------
 
@@ -298,7 +337,8 @@ export const tileable = (box) => box?.images?.settings?.tileable === true && box
 /**
  * The prop's 3D model was made from its front view alone although its views are several: Pixal3D's
  * multi-view models were not downloaded then (adapters/pixal3d.py makes it so, and says it in
- * mesh.stats.warning).
+ * mesh.stats.warning). Its other views stay the prop's pictures of their sides: the slots Omni-Texture and
+ * 3D-Refine share show them (the hub's adapters/omnitexture.py made_from).
  */
 export const frontOnly = (box) => !!box.mesh?.glb && !box.mesh.imported && box.mesh.stats?.mode === 'single'
   && effectiveViews(box.images).length >= 2 && box.mesh.source === meshSource(box.images);

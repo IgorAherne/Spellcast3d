@@ -3,8 +3,9 @@
 A venv's lock (constraints-<venv>.txt) names the exact version of every package it may hold. Every pip install into
 the venv takes it as constraints (Ctx.pip), so a new release of any package, however deep in the dependencies,
 changes nothing. After an install, check() compares the venv with it (pip inspect) and asks pip which requirements
-of the installed packages are unmet (pip check): the ones UNMET lists are left so on purpose and said nothing about;
-anything else is reported as a problem, and so is a listed one that no longer holds, so the list cannot rot.
+of the installed packages are unmet (pip check): the ones UNMET lists are left so on purpose, named in the log once
+with their reasons, as expected; anything else is reported as a problem, and so is a listed one that no longer holds,
+so the list cannot rot.
 A package the lock does not name is a hole in it only if a package of the lock requires it; one that none requires
 (left by an older install, or added by hand) cannot change what was tested, and is named in the log alone.
 """
@@ -163,6 +164,12 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
         else:
             met.add(entry)
     rotten = [e for e in on_purpose if e not in met]
+    expected = [e for e in on_purpose if e in met]
+    if expected:
+        ctx.out.log_only(f"{whose} packages leave these requirements unmet on purpose, as expected (nothing to fix; "
+                         f"pip check names them):")
+        for e in expected:
+            ctx.out.log_only(f"    {e.package} -> {e.requirement}: {e.why}")
     lock = paths.shown(lock_file(venv_id))
     if differ:
         ctx.out.line(f"Warning: {whose} packages are not the tested ones ({lock}):")
@@ -184,8 +191,7 @@ def check(ctx: Ctx, venv_id: str, title: str, pinned_here: dict[str, str], unmet
         ctx.out.log_only(f"{whose} venv also holds packages its lock does not name and none of its packages "
                          f"requires (left by an older install, or added by hand): {', '.join(leftovers)}.")
     if not (differ or problems or rotten):
-        ctx.out.log_only(f"{whose} {len(installed) - len(leftovers)} packages are the tested ones; "
-                         f"{len(on_purpose)} requirements left unmet on purpose.")
+        ctx.out.log_only(f"{whose} {len(installed) - len(leftovers)} packages are the tested ones.")
 
 
 _REQUIRES = re.compile(r"^(\S+) (\S+) requires (\S+), which is not installed\.$")
@@ -254,9 +260,9 @@ def _required_by(ctx: Ctx, venv_id: str, names: list[str]) -> dict[str, list[str
 
 
 def _pip_check(ctx: Ctx, venv_id: str) -> list[str]:
-    """pip check's lines: none when every requirement of every package is met (exit 0)."""
+    """pip check's lines: none when every requirement of every package is met (exit 0). Not logged here: check() says
+    which of them are left so on purpose, and prints the others."""
     res = _pip(ctx, venv_id, "check")
-    ctx.out.log_only(res.stdout.rstrip())
     if res.returncode == 0:
         return []
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]

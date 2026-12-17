@@ -244,9 +244,6 @@
 .sc-reset { display: inline-flex; align-items: center; justify-content: center; }
 .sc-reset .icon { width: 14px; height: 14px; }
 .sc-reset[hidden] { display: none; }
-.btn.ms-go {
-  height: 42px; padding: 0 14px 0 12px; gap: 8px; font-size: 14px; font-weight: 650; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-}
 /* "Textures:" and its switch in a box of the button's height (common.js texturesBox). */
 .ms-textures {
   height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 5px 0 12px; border-radius: 12px;
@@ -255,10 +252,6 @@
 }
 .ms-textures .seg-btn { height: 26px; min-width: 44px; font-weight: 650; }
 .sv-stagebox:has(> .ms-go-row:not([hidden])) > .btn.donate { bottom: 62px; }
-.ms-glyph { display: grid; place-items: center; }
-.ms-glyph .icon { width: 18px; height: 18px; }
-.ms-glyph .spinner { width: 16px; height: 16px; border-width: 2px; }
-.btn.ms-go.working:disabled { opacity: 0.85; cursor: progress; }
 
 /* ---- 3D-Refine (js/stages/refine.js): its corner button is the 3D stage's (.ms-go-row) ------------------------ */
 
@@ -283,15 +276,8 @@
 /* ---- Omni-Texture (js/stages/omnitexture.js) ------------------------------------------------------------------- */
 
 /* "Omni-Texture the chosen", in the viewport's lower-left corner, over the busy layer like Donate, which steps up. */
-.sv-stagebox > .ot-go {
-  position: absolute; left: 12px; bottom: 10px; z-index: 6; height: 42px; padding: 0 14px 0 12px; gap: 8px;
-  font-size: 14px; font-weight: 650; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-}
+.sv-stagebox > .ot-go { position: absolute; left: 12px; bottom: 10px; z-index: 6; }
 .sv-stagebox:has(> .ot-go:not([hidden])) > .btn.donate { bottom: 62px; }
-.ot-glyph { display: grid; place-items: center; }
-.ot-glyph .icon { width: 18px; height: 18px; }
-.ot-glyph .spinner { width: 16px; height: 16px; border-width: 2px; }
-.btn.ot-go.working:disabled { opacity: 0.85; cursor: progress; }
 /* Its first look: what to do, in the middle of the viewport. */
 .ot-intro { display: grid; place-items: center; width: 100%; height: 100%; padding-bottom: 60px; }
 .ot-what { max-width: 440px; margin: 0; }

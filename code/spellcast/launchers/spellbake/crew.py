@@ -10,8 +10,8 @@ too, and every worker reads it in place: a crew holds one copy of the high poly,
 has. A band is the same samples, summed in the same order, wherever it is shaded, so the files are the same
 as from one process.
 
-The workers are started as the bake begins - their interpreters and imports are up by the time the high
-poly is loaded - and take one line of JSON at a time on stdin. They end when it closes: none outlives the
+The workers are started once the bake holds the job, so that their number fits the RAM then free (bake._start_crew),
+and take one line of JSON at a time on stdin. They end when it closes: none outlives the
 bake that started it.
 """
 

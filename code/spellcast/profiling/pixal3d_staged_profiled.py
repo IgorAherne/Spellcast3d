@@ -515,7 +515,8 @@ def write_env(rec: Recorder) -> None:
            "store_ram_defaults_mib": store_defaults,
            "environment": {key: os.environ.get(key) for key in (
                "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND", "PYTORCH_CUDA_ALLOC_CONF",
-               "MIMALLOC_PURGE_DELAY", "HF_HUB_OFFLINE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH")}}
+               "MIMALLOC_PURGE_DELAY", "MIMALLOC_ARENA_RESERVE", "MIMALLOC_ABANDONED_RECLAIM_ON_FREE",
+               "HF_HUB_OFFLINE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH")}}
     rec.file("env.json").write_text(json.dumps(env, indent=1, default=str), encoding="utf-8")
 
 

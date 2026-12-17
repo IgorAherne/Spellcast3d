@@ -1,15 +1,15 @@
 {
-  "wheel": "cumesh-0.0.1.post7+cu128torch2.8-cp311-cp311-linux_x86_64.whl",
-  "sha256": "f9ea58d9f5715bb2c66f27df99533778b2b7b8dd0ba9cb5460b65311bf554bda",
-  "size_bytes": 14131647,
+  "wheel": "cumesh-0.0.1.post8+cu128torch2.8-cp311-cp311-linux_x86_64.whl",
+  "sha256": "c20699b739ca13dc565657078be7cf6f2b88e9c8f1593900cbcde677615883f1",
+  "size_bytes": 14133233,
   "tags": [
     "cp311-cp311-linux_x86_64"
   ],
-  "build_seconds": 5339,
+  "build_seconds": 1578,
   "sources": {
     "repo": "https://github.com/IgorAherne/CuMesh.git",
     "branch": "spellcast3d",
-    "commit": "189950a5f7b8024a1bd7db8870c07c2fb5f2fa2d",
+    "commit": "6d412a780fa894a832f62e8b6a92b5b7d57368c4",
     "submodules": {
       "third_party/cubvh/third_party/eigen": "e63d9f6ccb7f6f29f31241b87c542f3f0ab3112b"
     },
@@ -65,7 +65,7 @@
   "toolchain": {
     "os": "Ubuntu 22.04.5 LTS",
     "glibc": "ldd (Ubuntu GLIBC 2.35-0ubuntu3.10) 2.35",
-    "gcc": "gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0",
+    "gcc": "gcc (Ubuntu 11.4.0-1ubuntu1~22.04.4) 11.4.0",
     "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
     "cuda_toolkit": "/usr/local/cuda-12.8",
     "python": "3.11.18",
@@ -81,7 +81,7 @@
     "env": {
       "CUDA_HOME": "/usr/local/cuda-12.8",
       "FORCE_CUDA": "1",
-      "MAX_JOBS": "14",
+      "MAX_JOBS": "3",
       "CC": "gcc",
       "CXX": "g++",
       "CFLAGS": "-pthread -O3 -DNDEBUG -fwrapv",
@@ -91,11 +91,12 @@
       "TORCH_CUDA_ARCH_LIST": "6.1;7.0;7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"
     }
   },
-  "build_seconds_note": "wall time on a container held to 7.68 CPU cores and shared with another build at the time: not a figure to plan with",
+  "build_seconds_note": "wall time on a container held to 3.84 CPU cores and shared with an install at the time: not a figure to plan with",
+  "host_instructions_note": "counted from objdump -d -M intel of the executable sections (scalar float = the ss/sd forms; avx2 = AVX2-only mnemonics and VEX integer ops on ymm): the zero columns are what matters, the scalar counts are not comparable with an earlier record's to the instruction",
   "shared_objects": {
     "cumesh/_C.cpython-311-x86_64-linux-gnu.so": {
-      "size_bytes": 44156632,
-      "sha256": "d33a1f70f44ae7bc528f524b24eb4a7afeab71e1f64c8533491e9c3a4412439a",
+      "size_bytes": 44160744,
+      "sha256": "71870c8c019cc66c106f4a5ae78e14608fd978c93c90712542d5db402f28a30a",
       "needed": [
         "libc10.so",
         "libtorch_cpu.so",
@@ -115,7 +116,7 @@
         "GCC": "3.0"
       },
       "host_instructions": {
-        "total": 201901,
+        "total": 201946,
         "scalar_float_sse2": 86,
         "scalar_float_vex": 0,
         "other_vex": 0,
@@ -131,7 +132,7 @@
     },
     "cumesh/_cubvh.cpython-311-x86_64-linux-gnu.so": {
       "size_bytes": 10901368,
-      "sha256": "45132c1822de87e0f05d73a223d679a1a5e4842739020ccbed9c993a6793f294",
+      "sha256": "c36ebc9cf4186991eebb553ff1a3bb987f0de25c3460cc793ccb7f4630397b13",
       "needed": [
         "libc10.so",
         "libtorch_cpu.so",
@@ -154,7 +155,7 @@
       },
       "host_instructions": {
         "total": 113448,
-        "scalar_float_sse2": 2946,
+        "scalar_float_sse2": 2911,
         "scalar_float_vex": 0,
         "other_vex": 0,
         "avx2": 0,
@@ -169,7 +170,7 @@
     },
     "cumesh/_cumesh_xatlas.cpython-311-x86_64-linux-gnu.so": {
       "size_bytes": 480120,
-      "sha256": "86f0d5cdbd0c036e71069b2e414b658c6cea46092aec4be5bccb41830825369f",
+      "sha256": "c691ec13dfdd9bc694bd9bbaf68f1ea9e573151a100a35167f6ca450c5582dd1",
       "needed": [
         "libc10.so",
         "libtorch_cpu.so",
@@ -190,7 +191,7 @@
       },
       "host_instructions": {
         "total": 69062,
-        "scalar_float_sse2": 5114,
+        "scalar_float_sse2": 5066,
         "scalar_float_vex": 0,
         "other_vex": 0,
         "avx2": 0,
@@ -209,7 +210,7 @@
       "cumesh"
     ],
     "Version": [
-      "0.0.1.post7+cu128torch2.8"
+      "0.0.1.post8+cu128torch2.8"
     ],
     "Requires-Dist": [
       "tqdm"
@@ -219,183 +220,12 @@
     ]
   },
   "wheel_files": 13,
-  "smoke": {
-    "test128": {
-      "ok": true,
-      "result": {
-        "version": "0.0.1.post7+cu128torch2.8",
-        "bvh_on_device_before": false,
-        "bvh_on_device_after": true,
-        "udf_max_err": 0.0005687922239303589,
-        "udf_uvw_err": 8.940696716308594e-08,
-        "sdf_watertight_sign_agreement": 1.0,
-        "sdf_raystab_sign_agreement": 1.0,
-        "raystab_inside_agreement": 1.0,
-        "ray_hit_share": 1.0,
-        "ray_depth_min_max": [
-          0.49943113327026367,
-          0.49999797344207764
-        ],
-        "ray_hits_equal_ray_trace": true,
-        "bvh_on_device_released": false,
-        "counts": {
-          "vertices": 2562,
-          "faces": 5120,
-          "edges": 7680,
-          "boundaries": 0,
-          "components": 1
-        },
-        "face_normals_outward": 1.0,
-        "cut": {
-          "faces": 5116,
-          "boundary_edges": 12
-        },
-        "filled": {
-          "vertices": 2566,
-          "faces": 5128,
-          "boundary_edges": 0
-        },
-        "simplified_faces": 1188,
-        "simplified_radius_min_max": [
-          0.49838605523109436,
-          0.5
-        ],
-        "unwrap": {
-          "vertices": 2820,
-          "faces": 5120,
-          "uv_min_max": [
-            0.0004355400742497295,
-            0.9995644688606262
-          ]
-        },
-        "remesh": {
-          "vertices": 35152,
-          "faces": 70296,
-          "radius_min_max": [
-            0.4977904260158539,
-            0.5016307830810547
-          ]
-        },
-        "peak_card_mib": 35
-      }
-    },
-    "test126-plain": {
-      "ok": true,
-      "result": {
-        "version": "0.0.1.post7+cu128torch2.8",
-        "bvh_on_device_before": false,
-        "bvh_on_device_after": true,
-        "udf_max_err": 0.0005687922239303589,
-        "udf_uvw_err": 8.940696716308594e-08,
-        "sdf_watertight_sign_agreement": 1.0,
-        "sdf_raystab_sign_agreement": 1.0,
-        "raystab_inside_agreement": 1.0,
-        "ray_hit_share": 1.0,
-        "ray_depth_min_max": [
-          0.49943113327026367,
-          0.49999797344207764
-        ],
-        "ray_hits_equal_ray_trace": true,
-        "bvh_on_device_released": false,
-        "counts": {
-          "vertices": 2562,
-          "faces": 5120,
-          "edges": 7680,
-          "boundaries": 0,
-          "components": 1
-        },
-        "face_normals_outward": 1.0,
-        "cut": {
-          "faces": 5116,
-          "boundary_edges": 12
-        },
-        "filled": {
-          "vertices": 2566,
-          "faces": 5128,
-          "boundary_edges": 0
-        },
-        "simplified_faces": 1196,
-        "simplified_radius_min_max": [
-          0.49828317761421204,
-          0.5
-        ],
-        "unwrap": {
-          "vertices": 2820,
-          "faces": 5120,
-          "uv_min_max": [
-            0.0004355400742497295,
-            0.9995644688606262
-          ]
-        },
-        "remesh": {
-          "vertices": 35152,
-          "faces": 70296,
-          "radius_min_max": [
-            0.4977904260158539,
-            0.5016307830810547
-          ]
-        },
-        "peak_card_mib": 35
-      }
-    },
-    "test126-cuda128rt": {
-      "ok": true,
-      "result": {
-        "version": "0.0.1.post7+cu128torch2.8",
-        "bvh_on_device_before": false,
-        "bvh_on_device_after": true,
-        "udf_max_err": 0.0005687922239303589,
-        "udf_uvw_err": 8.940696716308594e-08,
-        "sdf_watertight_sign_agreement": 1.0,
-        "sdf_raystab_sign_agreement": 1.0,
-        "raystab_inside_agreement": 1.0,
-        "ray_hit_share": 1.0,
-        "ray_depth_min_max": [
-          0.49943113327026367,
-          0.49999797344207764
-        ],
-        "ray_hits_equal_ray_trace": true,
-        "bvh_on_device_released": false,
-        "counts": {
-          "vertices": 2562,
-          "faces": 5120,
-          "edges": 7680,
-          "boundaries": 0,
-          "components": 1
-        },
-        "face_normals_outward": 1.0,
-        "cut": {
-          "faces": 5116,
-          "boundary_edges": 12
-        },
-        "filled": {
-          "vertices": 2566,
-          "faces": 5128,
-          "boundary_edges": 0
-        },
-        "simplified_faces": 1190,
-        "simplified_radius_min_max": [
-          0.49828317761421204,
-          0.5
-        ],
-        "unwrap": {
-          "vertices": 2820,
-          "faces": 5120,
-          "uv_min_max": [
-            0.0004355400742497295,
-            0.9995644688606262
-          ]
-        },
-        "remesh": {
-          "vertices": 35152,
-          "faces": 70296,
-          "radius_min_max": [
-            0.4977904260158539,
-            0.5016307830810547
-          ]
-        },
-        "peak_card_mib": 35
-      }
-    }
+  "tests": {
+    "card": "RTX 3060 12 GB (sm_86), torch 2.8.0+cu128, the wheel unpacked with pip --target beside the 0.0.1.post7 wheel of the release, each build in its own process",
+    "meshes": "a ball (icosphere level 8: 655,362 vertices, 1,310,720 faces, 0.4 % radial noise, fixed seed) and a 4,000,000-face Pixal3D detail surface; locked: the vertices of the lowest quarter of the faces, put first",
+    "locked_none": "the same counts, card time and nvidia-smi card peak as post7 (ball 341 / 339 MB, detail 645 / 683 MB), targets 1/3 and 1/10, default options and lambda_skinny 1.0; not bit for bit: post7 itself gives another mesh run to run (vertex gap between two post7 runs = between post7 and post8)",
+    "locked_reachable": "target 1/3: reached; the locked vertices bit for bit; every face of three locked vertices kept with its indices and winding",
+    "locked_unreachable": "target 1/10: returns (ball 2.3 s, detail 5.9 s) with the locked vertices bit for bit and their faces kept, above the target",
+    "all_locked": "the mesh unchanged bit for bit; locked_vertices above the vertex count: AssertionError"
   }
 }

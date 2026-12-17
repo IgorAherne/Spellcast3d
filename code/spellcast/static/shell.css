@@ -632,9 +632,9 @@ pre.log {
 .plus-btn.current { border-style: solid; border-color: rgba(139, 125, 255, 0.75); background: var(--accent-soft); color: var(--text); }
 
 .btn.row-action { width: 100%; height: 38px; padding: 0 10px; font-size: 13px; border-radius: 11px; }
-.row-action-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.row-action-icon { display: grid; place-items: center; color: var(--accent-2); }
-.row-action-icon .icon { width: 17px; height: 17px; }
+.btn.row-action .go-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.btn.row-action .go-glyph { display: grid; place-items: center; color: var(--accent-2); }
+.btn.row-action .go-glyph .icon { width: 17px; height: 17px; }
 .btn.row-action.working { opacity: 0.7; cursor: progress; }
 
 /* The one big warm button: it goes down to the next stage with every prop. */

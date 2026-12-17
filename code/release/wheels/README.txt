@@ -32,7 +32,7 @@ touched, and nothing is built inside a clone.
         git. About a minute. smoke_pyfqmr_triflow.py simplifies a mesh the way TriFlow does.
 
     cumesh\build_cumesh_win.bat
-        cumesh 0.0.1.post7+cu128torch2.8 (MIT, Microsoft TRELLIS.2's mesh library) from the user's fork
+        cumesh 0.0.1.post8+cu128torch2.8 (MIT, Microsoft TRELLIS.2's mesh library) from the user's fork
         IgorAherne/CuMesh, branch spellcast3d, at the commit patch_cumesh_win.PINS["fork"] names: JeffreyXiang/CuMesh
         main @ 12289e1 merged (its CUDA stream handling for Blackwell, the M=0 guard, its own Windows build), cubvh @
         ce92267 vendored in third_party/cubvh (the commit upstream pins; three of our edits are cubvh's, and its
@@ -56,7 +56,9 @@ touched, and nothing is built inside a clone.
         any-hit ray query (post6, 2026-11-08: cuBVH.raystab_inside and cuBVH.ray_hits, the same verdicts bit for
         bit; code\devtools\pixal3d-lowmem\round-n\geometry\stab_identity.py), the vendored xatlas's chart
         growing and task scheduler faster (post7: the same atlas byte for byte, the UV unwrap's xatlas part of
-        three props in 2.1 / 3.7 / 1.5 s instead of 2.9 / 6.5 / 3.2 s), Pixal3D's
+        three props in 2.1 / 3.7 / 1.5 s instead of 2.9 / 6.5 / 3.2 s), simplify's locked vertices (post8:
+        CuMesh.simplify(..., locked_vertices=n) keeps the mesh's first n vertices as they are - none moved or
+        removed, every face of three of them kept - and gives the same mesh as before with none locked), Pixal3D's
         memory edits of remeshing.py - and `patch_cumesh_win.py check` (run by the build first; --no-check skips
         it) holds the fork's commit equal to upstream + cubvh + those hunks, file by file (README.md aside).
         --src: any clone of the fork that has the pinned commit (default: release\cache\wheels\src\cumesh,

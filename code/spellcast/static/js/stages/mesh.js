@@ -5,7 +5,8 @@
 // Omni-Texture once every prop that can have a 3D model has one.
 // The workbench shows the prop's model in the 3D viewer with its map bar (and a Wireframe toggle
 // at its right end, for the model's triangles), the Smooth and Sharpen brushes in the viewport's lower-right corner
-// (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D again" and the [.glb]
+// (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D model" / "Make 3D again"
+// for the one prop (only once "Generate 3D" was pressed since the project opened: common.forOneShows), and the [.glb]
 // [.fbx] [.obj] buttons that save it into the project folder; an imported prop
 // shows the texture maps its import found instead of the settings. "Import 3D model" (or a drop on the
 // workbench) brings the artist's own 3D model in as a new prop. Several views need Pixal3D's multi-view
@@ -14,21 +15,23 @@
 // "Powered by Hi3D 1.0" (a link to its site: Hi3D's licence asks for it) while Hi3D is picked (3D-Refine, Hi3D's
 // own stage, shows it always). Hi3D's AI models come with the installation (hi3d.js): picking Hi3D while they are not on this PC
 // asks first (agreeToHi3d), and the note under Shape follows their download for a prop set to Hi3D.
-// Under More: "Faster 3D generation" (faster.js), the hub's, on RTX 30xx and newer only.
+// Under More: the project's Think Steps for the prop's Shape (project.steps.mesh; every model it makes from then on), and
+// "Faster 3D generation" (faster.js), the hub's, on RTX 30xx and newer only.
 
 import { formatBytes, formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, getProp, jobFor, projectId, store } from '../store.js';
-import { downloadMultiview, queueSettings, startJob } from '../actions.js';
-import { progressBar, rowField, segmented, seedInput, sliderField, spinner } from '../controls.js';
+import { downloadMultiview, queueSettings, setSteps, startJob } from '../actions.js';
+import { countInput, progressBar, rowField, segmented, seedInput, sliderField, spinner } from '../controls.js';
 import { ShellRefusal, attempt, confirmDialog, toast } from '../ui.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox,
-  gateLine, gateOpen, jobState, liveDeps, modelHeld, stageJob, texturesBox, texturesOn, thumbUrl, toolGate,
+  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, forOneShows,
+  gateLine, gateOpen, jobState, liveDeps, modelHeld, pressStage, stageButton, stageJob, texturesBox,
+  texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
-  asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
-  planCount, planSummary, smallViewsHint, tileable,
+  DEFAULT_DETAIL, STEPS, STEPS_TITLE, asideHint, effectiveViews, frontOnly, meshFresh, meshGeometry, meshMissing, meshPlan, meshTextured,
+  planCount, planSummary, smallViewsHint, stepsOf, tileable,
 } from './rules.js';
 import { fasterSwitch } from './faster.js';
 import { agreeToHi3d, hi3dDownloadNote, hi3dNote, poweredByHi3d } from './hi3d.js';
@@ -48,10 +51,15 @@ const FRONT_ONLY = 'Used the front view only: the multi-view models aren’t dow
 const HELD = 'Its 3D model shows once all are made';
 // A model made without its texture (rules.meshTextured), on the model and in its numbers.
 const NO_TEXTURE = 'No texture';
-const NO_TEXTURE_HINT = 'Made without a texture: plain grey until Omni-Texture paints it. “Make 3D again” on the '
-  + 'right makes it with one.';
+const NO_TEXTURE_HINT = 'Made without a texture: plain grey until Omni-Texture paints it, or until it is made again '
+  + 'with “Textures now: YES”.';
 // Why the call to action waits (ctaEnabled).
 const MAKING = 'The 3D models are being made. Wait until they are done.';
+// In the viewport of a prop that can become 3D: the button that makes every prop's model (the panel's for this one
+// shows once that was pressed: common.forOneShows).
+const GO_HINT = 'Press “Generate 3D” at the lower left: every prop with a picture becomes a textured 3D model, in one go.';
+// In the question before every model is made again: the way to make one of them again.
+const ONE_AGAIN = 'To make only one of them again, press “Make 3D again” in its panel on the right instead.';
 const missingHint = (n) => `${plural(n, 'prop')} ${n === 1 ? 'has' : 'have'} no 3D model yet: press “Generate 3D” in `
   + 'the corner of the viewport first.';
 const DEFAULT_QUALITY = 1536;     // High: the voxel grid a new prop is made at (projects.STAGE_DEFAULTS)
@@ -155,14 +163,12 @@ async function dropped(files) {
 /**
  * The button that starts the job for every prop that lacks an up-to-date 3D model (rules.meshPlan), and to its right
  * whether they get their texture (common.texturesBox; OFF: the job's "textured": false). "… again" once no prop lacks
- * one (asked first: every 3D model made from a picture is made anew). Hidden where this computer makes no 3D models.
+ * one (asked first: every 3D model made from a picture is made anew; pressed it is, whatever the answer, so the
+ * panel's button for one prop shows). Hidden where this computer makes no 3D models.
  */
 function goButtons() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'ms-glyph' });
   let starting = false;
-  const whole = h('button', { type: 'button', class: 'btn primary ms-go', onclick: () => go() }, glyph, words, count);
+  const whole = stageButton('ms-go', () => go());
   const textures = texturesBox('mesh', () => sync());
   const el = h('div', { class: 'ms-go-row' }, whole, textures);
 
@@ -171,6 +177,7 @@ function goButtons() {
     const textured = texturesOn('mesh');
     const deps = liveDeps();
     let plan = meshPlan(boxesOf(), deps);
+    pressStage('mesh');
     if (!plan.length) {
       plan = meshPlan(boxesOf(), deps, { again: true });
       const n = planCount(plan, 'mesh');
@@ -178,8 +185,11 @@ function goButtons() {
         title: `Make ${n === 1 ? 'the 3D model' : `${n} 3D models`} again${textured ? '' : ', without textures'}?`,
         ok: 'Make them again',
         message: 'Every prop has its 3D model already. Making them again replaces them, refined ones too; their '
-          + 'clean meshes, Omni-Textures and bakes are then of the old models and need making again too.',
-      }))) return;
+          + `clean meshes, Omni-Textures and bakes are then of the old models and need making again too. ${ONE_AGAIN}`,
+      }))) {
+        render();
+        return;
+      }
     }
     starting = true;
     sync();
@@ -187,7 +197,7 @@ function goButtons() {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool, params: textured ? null : { textured: false } });
     });
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {
@@ -200,15 +210,8 @@ function goButtons() {
     const n = planCount(todo.length ? todo : again, 'mesh');
     whole.disabled = busy || !n;
     textures.sync();
-    whole.classList.toggle('working', busy);
-    words.textContent = busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate 3D' : 'Generate 3D again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'cube';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('cube'));
-    }
+    whole.show({ words: busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate 3D' : 'Generate 3D again',
+      icon: 'cube', count: n, busy });
     const does = todo.length ? planSummary(todo) : n ? `${planSummary(again)} Every one is made anew.` : '';
     whole.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
       : n ? `${does} ${texturesOn('mesh') ? 'Each gets its shape and its texture.'
@@ -217,6 +220,7 @@ function goButtons() {
           : 'Make some props in Images first.';
   }
   el.sync = sync;
+  el.offered = whole.offered;
   return el;
 }
 
@@ -288,9 +292,8 @@ function buildProp(prop) {
         h('button', { class: 'btn ghost', onclick: () => ctx?.goto('images') }, icon('image'), 'Go to Images'))
         : unsupported() ? emptyState('alert', 'This computer can’t make 3D models from pictures', toolGate('mesh').text,
           h('p', { class: 'hint' }, 'You can still use 3D models of your own: press “Import 3D model” on the left.'))
-          : emptyState('cube', 'Ready to become 3D', viewCount(p) >= 2
-            ? `Press “Make 3D model” to turn its ${viewCount(p)} views into a textured model.`
-            : 'Press “Make 3D model” to turn this picture into a textured model.')));
+          : emptyState('cube', 'Ready to become 3D', `${viewCount(p) >= 2 ? `Its ${viewCount(p)} views become one model. `
+            : ''}${GO_HINT}`)));
   }
 
   // ---- right: the prop, its settings or its imported maps ---------------------------------------
@@ -328,7 +331,7 @@ function buildProp(prop) {
     quality.set(settings().resolution ?? DEFAULT_QUALITY);
   }
   const detail = sliderField('High-poly detail', {
-    value: s.decimation_target ?? 300_000,
+    value: s.decimation_target ?? DEFAULT_DETAIL,
     toPos: (v) => Math.round((Math.log(v / DETAIL_MIN) / Math.log(DETAIL_MAX / DETAIL_MIN)) * 1000),
     fromPos: (pos) => Math.round((DETAIL_MIN * (DETAIL_MAX / DETAIL_MIN) ** (pos / 1000)) / 10_000) * 10_000,
     format: (v) => `${formatCount(v)} tris`,
@@ -341,7 +344,12 @@ function buildProp(prop) {
   ], s.texture_size ?? 4096, (v) => set({ texture_size: v }));
   const seed = seedInput(s.seed ?? 0, (v) => set({ seed: v }), { randomMeansMinusOne: false });
   const faster = fasterSwitch('mesh');     // the hub's, for every prop (faster.js)
-  const more = h('details', { class: 'fold' }, h('summary', null, 'More'), h('div', { class: 'sv-group' }, faster));
+  // The project's steps for the prop's Shape: every 3D model the project makes from now on (rules.stepsOf).
+  const steps = countInput((n) => attempt(() => setSteps('mesh', meshGeometry(cur()), n)));
+  steps.input.setAttribute('aria-label', STEPS_TITLE);
+  const stepsHint = h('span');
+  const more = h('details', { class: 'fold' }, h('summary', null, 'More'),
+    h('div', { class: 'sv-group' }, rowField(STEPS_TITLE, steps, stepsHint), faster));
   const settingsGroup = h('div', { class: 'sv-group' },
     shapeField,
     hi3dBox,
@@ -406,6 +414,7 @@ function buildProp(prop) {
       typeof st.seconds === 'number' ? `Made in ${duration(st.seconds)}` : '',
       !p.mesh?.imported && st.seed != null ? `Seed ${st.seed}` : '',
       !p.mesh?.imported && st.views >= 2 ? `${st.views} views` : '',
+      st.steps ? `${st.steps} ${STEPS_TITLE.toLowerCase()}` : '',
       p.mesh?.glb && !meshTextured(p) ? NO_TEXTURE : '',
     ].filter(Boolean).join(' · ');
   }
@@ -460,7 +469,8 @@ function buildProp(prop) {
     const begun = j?.phase === 'running' || j?.phase === 'resting';
     const canMake = !!p.images?.chosen && !unsupported() && !tileable(p);
     settingsGroup.hidden = !canMake;
-    makeBtn.hidden = !canMake;
+    go.sync();
+    makeBtn.hidden = !canMake || !forOneShows('mesh', go.offered());
     makeBtn.disabled = starting || !!j || !gateOpen(toolGate('mesh'));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (begun ? 'Making 3D…' : 'Waiting…')
@@ -475,10 +485,11 @@ function buildProp(prop) {
     gate.hidden ||= !p.images?.chosen;   // an imported prop needs no 3D generator
     error.sync(p);
     busy.sync(p, p.mesh?.glb ? HELD : '');
-    go.sync();
     syncShape(p);
     syncQuality();
-    more.hidden = !faster.applies();
+    steps.set(stepsOf(store.project, 'mesh', meshGeometry(p)), STEPS[meshGeometry(p)]);
+    stepsHint.textContent = STEPS[meshGeometry(p)].hint;
+    faster.hidden = !faster.applies();
     faster.sync();
     syncNotes(p);
     heading.set(p, p.mesh?.imported ? 'Your own 3D model' : statsLine(p),

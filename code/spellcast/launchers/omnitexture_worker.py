@@ -129,6 +129,8 @@ paints them in one go and they agree in colour. A view's camera then looks at it
     {"cmd": "fit", "picture": <path>, "out": <path>, "most": px, "step": px}   (needs no "load")
         -> the picture made ready for the lighting pass (fit(): a repaint's example, before its lighting is taken
            off) -> {"picture", "size": [width, height]}
+    {"cmd": "cut", "picture": <path>, "rect": [x, y, w, h], "out": <.png>}   (needs no "load")
+        -> that part of the picture saved as "out" (cut(): a view sliced out of a sheet) -> {"picture": out}
     {"cmd": "hand_paint", "model": <the step's glb as it was made>, "layer": <its paint layer .png>,
      "patch": <raw RGBA of the texture's size>, "width", "height", "out": <the step's glb>}   (needs no "load")
         -> what the page's hand painted since its last save (the patch: alpha 0 where nothing changed) into the
@@ -1212,6 +1214,26 @@ def fit(picture: Path, out: Path, most: int, step: int) -> dict[str, Any]:
     return {"picture": str(out), "size": [width, height]}
 
 
+def cut(picture: Path, rect: list[int], out: Path) -> str:
+    """The part `rect` ([x, y, w, h], clamped to the picture) of the picture, saved as `out` whole or not at all: a
+    view Images slices out of a sheet, as the 3D generator takes it (EXIF rotation applied)."""
+    from PIL import ImageOps
+
+    x, y, w, h = (int(n) for n in rect)
+    with Image.open(picture) as opened:
+        shown = ImageOps.exif_transpose(opened)
+        width, height = shown.size
+        box = (min(max(x, 0), width), min(max(y, 0), height), min(max(x + w, 0), width), min(max(y + h, 0), height))
+        if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+            raise ValueError(f"the slice {rect} lies outside {picture.name}")
+        part = shown.crop(box)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = out.with_name(f"{out.stem}.{os.getpid()}.tmp.png")
+    part.save(partial)
+    os.replace(partial, out)
+    return str(out)
+
+
 def _blur(request: dict[str, Any]) -> dict[str, Any]:
     return {"pictures": blur([Path(p) for p in request["pictures"]], int(request["side"]), Path(request["out"]),
                              int(request.get("size", 1024)))}
@@ -1232,7 +1254,9 @@ WITHOUT_LOAD = {"blur": _blur, "hand_paint": _hand_paint,
                                                                  Path(request["out"]))},
                 "mirror": lambda request: {"picture": mirror(Path(request["picture"]), Path(request["out"]))},
                 "fit": lambda request: fit(Path(request["picture"]), Path(request["out"]), int(request["most"]),
-                                           int(request["step"]))}
+                                           int(request["step"])),
+                "cut": lambda request: {"picture": cut(Path(request["picture"]), list(request["rect"]),
+                                                       Path(request["out"]))}}
 
 
 # What a loaded prop is asked (the module doc): command -> its answer.

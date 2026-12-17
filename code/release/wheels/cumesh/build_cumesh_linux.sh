@@ -1,5 +1,5 @@
 #!/bin/bash
-# cumesh 0.0.1.post7+cu128torch2.8 as a Linux wheel (cp311, x86_64) for torch 2.8.0+cu128: the source the Windows
+# cumesh 0.0.1.post8+cu128torch2.8 as a Linux wheel (cp311, x86_64) for torch 2.8.0+cu128: the source the Windows
 # wheel is built from (build_cumesh_win.py), CUDA kernels for sm_61..sm_120 + PTX, host code for any x86-64 CPU.
 #
 #   CUDA_HOME=/usr/local/cuda-12.8 PYTHON=/workspace/venv/bin/python \
@@ -13,8 +13,8 @@
 set -euo pipefail
 
 REPO=https://github.com/IgorAherne/CuMesh.git           # branch spellcast3d; eigen is its submodule
-REV=189950a5f7b8024a1bd7db8870c07c2fb5f2fa2d
-WHEEL=cumesh-0.0.1.post7+cu128torch2.8-cp311-cp311-linux_x86_64.whl
+REV=6d412a780fa894a832f62e8b6a92b5b7d57368c4
+WHEEL=cumesh-0.0.1.post8+cu128torch2.8-cp311-cp311-linux_x86_64.whl
 ARCH_LIST="6.1;7.0;7.5;8.0;8.6;8.9;9.0;10.0;12.0+PTX"   # the Windows wheel's
 
 OUT=$(mkdir -p "${1:?usage: $0 <output folder> [work folder]}" && cd "$1" && pwd)

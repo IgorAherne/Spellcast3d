@@ -2844,6 +2844,38 @@ test('Tileable sits under More; ticked, an offset slider stands to its right and
   IMAGES.unmount();
 });
 
+test('"More" opened in the Images panel: the list scrolls on until what it holds stands above its fading edge - smoothly, at once with reduced motion; closing it, or opening it with all of it in view, scrolls nothing', async () => {
+  const { setMotionPref } = await load('shell/anim.js');
+  reset(status('qwen'));
+  store.project.props = [{ id: 'p_1', name: 'Bricks', images: { chosen: 'images/0001.png', candidates: ['images/0001.png'], settings: { prompt: 'bricks' } } }];
+  const host = new FakeEl('div');
+  IMAGES.mount(host, { selectedId: 'p_1', select() {}, goto() {} });
+  const [more] = host.all((e) => e.tagName === 'DETAILS' && e.children[0].textContent === 'More');
+  const [list] = host.byClass('sv-side-scroll');
+  const scrolled = [];
+  list.getBoundingClientRect = () => ({ top: 122, bottom: 878 });
+  list.scrollBy = (how) => scrolled.push([how.top, how.behavior]);
+  const toggle = (open, bottom) => {
+    more.open = open;
+    more.getBoundingClientRect = () => ({ top: 840, bottom });
+    for (const fn of more.listeners.toggle) fn();
+  };
+  try {
+    toggle(true, 1240);
+    assert.deepEqual(scrolled, [[390, 'smooth']], 'it ends at 1240, plus 28 of fade and air, against the list ending at 878');
+    toggle(false, 862);
+    assert.equal(scrolled.length, 1, 'closed: nothing');
+    toggle(true, 850);
+    assert.equal(scrolled.length, 1, 'all of it in view: nothing');
+    setMotionPref('reduced');
+    toggle(true, 1240);
+    assert.deepEqual(scrolled.at(-1), [390, 'auto'], 'reduced motion: there at once');
+  } finally {
+    setMotionPref('full');
+    IMAGES.unmount();
+  }
+});
+
 test('a picture shifted for tiling is drawn four times, so that what leaves one side comes back at the other', () => {
   const drawn = [];
   const { createElement } = document;

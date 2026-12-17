@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
+import detailfile                       # launchers/ (beside this package; numpy alone)
 from instant_meshes_brush.assets import AssetError, load_source
 from instant_meshes_brush.materials import ImageError, MaterialSpec, TexRef
 
@@ -31,6 +32,8 @@ from .sampling import CLAMP_TO_EDGE, MIRRORED_REPEAT, REPEAT, MipPyramid, mip_le
 from .tangents import mikk_tangents, normalize
 
 _WRAPS = (REPEAT, CLAMP_TO_EDGE, MIRRORED_REPEAT)
+# A detail surface's smooth normal further than this from its triangle's own is a fold's (Shape.at).
+FOLD_DEGREES = 60.0
 # The ORM channels a texture may supply.
 _ORM = ("roughness", "metallic", "ao")
 
@@ -81,6 +84,61 @@ class HighMaterial:
 
 
 @dataclass(frozen=True)
+class ShapeHits:
+    """A surface's shape at a batch of hits, every normal facing the ray."""
+
+    position: np.ndarray        # (n, 3)
+    smooth_normal: np.ndarray   # (n, 3) unit interpolated vertex normal
+    geometric_normal: np.ndarray  # (n, 3) unit face normal
+
+
+def _shape_at(positions: np.ndarray, normals: np.ndarray, faces: np.ndarray, prim: np.ndarray, u: np.ndarray,
+              v: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """At hits on triangles ``prim`` (Embree's u, v weight corners 1 and 2) -> the barycentric weights, the position,
+    the interpolated vertex normal as it is, that normal made unit (the face normal where it vanishes: opposite normals
+    across a crease) and the unit face normal; none turned to the ray."""
+    bary = np.stack([1.0 - u - v, u, v], axis=1)
+    corners = faces[prim]
+    position = np.einsum("nk,nkd->nd", bary, positions[corners])
+    vertex_normal = np.einsum("nk,nkd->nd", bary, normals[corners])
+    p = positions[corners]
+    faces_normal = normalize(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]))
+    smooth = normalize(vertex_normal)
+    lost = np.linalg.norm(smooth, axis=1) == 0
+    smooth[lost] = faces_normal[lost]
+    return bary, position, vertex_normal, smooth, faces_normal
+
+
+@dataclass
+class Shape:
+    """The triangles a bake's rays meet, and whose smooth normals its normal map is baked from (where no normal map
+    of the high poly's says otherwise): the high poly's own (HighPoly.shape), or its model's detail surface
+    (load_detail)."""
+
+    positions: np.ndarray       # (nV, 3) float64
+    normals: np.ndarray         # (nV, 3) unit
+    faces: np.ndarray           # (nF, 3) int64
+    double_sided: np.ndarray | None   # (nF,) bool: a ray may meet the triangle from behind; None: none may
+
+    def at(self, prim: np.ndarray, u: np.ndarray, v: np.ndarray, back: np.ndarray) -> ShapeHits:
+        """The shape at hits on triangles ``prim``; ``back`` marks hits on the back of a double-sided triangle.
+
+        A corner whose smooth normal turns more than FOLD_DEGREES from the triangle's own counts with the triangle's
+        normal instead: a point where the surface folds over (a thin flap pinched onto it by the reduction) sums
+        triangles facing both ways, and its normal, nothing like its neighbours', would show as a bright or dark
+        speck all round it."""
+        bary, position, _, _, faces_normal = _shape_at(self.positions, self.normals, self.faces, prim, u, v)
+        corner = self.normals[self.faces[prim]]
+        folded = np.einsum("nkd,nd->nk", corner, faces_normal) < np.cos(np.radians(FOLD_DEGREES))
+        corner = np.where(folded[..., None], faces_normal[:, None, :], corner)
+        smooth = normalize(np.einsum("nk,nkd->nd", bary, corner))
+        lost = np.linalg.norm(smooth, axis=1) == 0
+        smooth[lost] = faces_normal[lost]
+        flip = np.where(back, -1.0, 1.0)[:, None]
+        return ShapeHits(position=position, smooth_normal=smooth * flip, geometric_normal=faces_normal * flip)
+
+
+@dataclass(frozen=True)
 class HitAttributes:
     """The high poly's surface at a batch of hits (L11, L12)."""
 
@@ -126,6 +184,11 @@ class HighPoly:
     def any_ao_map(self) -> bool:
         return any(m.has_ao_map for m in self.materials)
 
+    @property
+    def shape(self) -> Shape:
+        """Its own triangles, as the shape a bake's rays meet."""
+        return Shape(self.positions, self.normals, self.faces, self.double_sided)
+
     def attributes(self, prim: np.ndarray, u: np.ndarray, v: np.ndarray, back: np.ndarray,
                    footprint: np.ndarray) -> HitAttributes:
         """The surface at hits on triangles ``prim`` (Embree's u, v weight its corners 1 and 2).
@@ -134,16 +197,10 @@ class HighPoly:
         to face the ray. ``footprint`` is the world size of one bake sample (for the mip level).
         """
         count = len(prim)
-        bary = np.stack([1.0 - u - v, u, v], axis=1)
-        corners = self.faces[prim]
+        bary, position, vertex_normal, smooth, faces_normal = _shape_at(self.positions, self.normals, self.faces,
+                                                                        prim, u, v)
         flip = np.where(back, -1.0, 1.0)[:, None]
-        position = np.einsum("nk,nkd->nd", bary, self.positions[corners])
-        vertex_normal = np.einsum("nk,nkd->nd", bary, self.normals[corners])
-        faces_normal = self._face_normals(prim)
-        smooth = normalize(vertex_normal)
-        lost = np.linalg.norm(smooth, axis=1) == 0      # opposite normals across a crease
-        smooth[lost] = faces_normal[lost]
-        uv = np.einsum("nk,nkd->nd", bary, self.uv[corners])
+        uv = np.einsum("nk,nkd->nd", bary, self.uv[self.faces[prim]])
         jacobian = self.jacobians[prim]
 
         base = np.empty((count, 4))
@@ -200,10 +257,6 @@ class HighPoly:
                              normal=detail * flip, base=base, roughness=roughness, metallic=metallic, ao=ao,
                              emissive=emissive)
 
-    def _face_normals(self, prim: np.ndarray) -> np.ndarray:
-        p = self.positions[self.faces[prim]]
-        return normalize(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]))
-
 
 def _wrap(value: int) -> int:
     return value if value in _WRAPS else REPEAT
@@ -254,6 +307,48 @@ def _material(spec: MaterialSpec, warn: Callable[[str], None]) -> HighMaterial:
         )
     finally:
         spec.clear_cache()      # the pyramids hold what the bake needs
+
+
+def _area_weighted_normals(positions: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """(nV, 3) unit vertex normals, each the sum of its triangles' normals weighted by their areas (a point no
+    triangle has, or whose triangles cancel out, points up). A million triangles at a time."""
+    summed = np.zeros_like(positions)
+    for start in range(0, len(faces), 1 << 20):
+        part = faces[start:start + (1 << 20)]
+        corners = positions[part]
+        weighted = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])  # twice the area, normal
+        for axis in range(3):
+            for corner in range(3):
+                summed[:, axis] += np.bincount(part[:, corner], weights=weighted[:, axis], minlength=len(positions))
+    length = np.linalg.norm(summed, axis=1, keepdims=True)
+    flat = length[:, 0] <= 0.0
+    summed[flat], length[flat] = (0.0, 1.0, 0.0), 1.0
+    return summed / length
+
+
+def load_detail(path: str | Path, double_sided: bool,
+                progress: Callable[[float, str], None] | None = None) -> Shape:
+    """The model's detail surface at ``path`` (launchers/detailfile.py; in the frame of the model's GLB, as the high
+    poly is read, and wound outward, as its writer makes it): its triangles with area-weighted vertex normals,
+    double-sided or not as the model's material is. Raises BakeError when the file is missing or cannot be read as
+    one."""
+    report = progress or (lambda fraction, message: None)
+    path = Path(path)
+    report(0.0, "Reading the detail surface…")
+    try:
+        points, triangles = detailfile.read(path)
+    except FileNotFoundError as exc:
+        raise BakeError(f"The detail surface {path.name} is missing.") from exc
+    except (OSError, detailfile.DetailError) as exc:
+        raise BakeError(f"The detail surface {path.name} could not be read ({exc}).") from exc
+    if len(triangles) == 0:
+        raise BakeError(f"The detail surface {path.name} has no triangles.")
+    report(0.5, "Preparing the detail surface…")
+    positions = points.astype(np.float64)
+    faces = triangles.astype(np.int64)
+    del points, triangles
+    return Shape(positions=positions, normals=_area_weighted_normals(positions, faces), faces=faces,
+                 double_sided=np.ones(len(faces), dtype=bool) if double_sided else None)
 
 
 def load(path: str | Path, progress: Callable[[float, str], None] | None = None) -> HighPoly:

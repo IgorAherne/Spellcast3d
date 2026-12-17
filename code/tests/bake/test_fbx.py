@@ -26,8 +26,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from spellbake.fbx import (CM_PER_METRE, FBX_VERSION, TEXTURE_SLOTS, _file_bytes, parse_fbx, replace_embedded_map,
-                           set_embedded_map, write_fbx, write_fbx_materials)
+from spellbake.fbx import (CM_PER_METRE, FBX_VERSION, TEXTURE_SLOTS, _file_bytes, parse_fbx, renamed,
+                           replace_embedded_map, set_embedded_map, write_fbx, write_fbx_materials)
 
 BLENDER_CHECK = Path(__file__).parent / "blender" / "check_fbx.py"
 HARD_BOX_EDGES = 12
@@ -345,6 +345,34 @@ def test_the_base_colour_map_is_swapped(fbx: Path, tmp_path: Path, material: dic
     data = path.read_bytes()
     assert _file_bytes(parse_fbx(data)) == data
     assert set_embedded_map(data, material["base_color_png"]) == fbx.read_bytes()     # the first picture back
+
+
+def test_a_bake_saved_under_another_name_names_its_maps_so(fbx: Path, tmp_path: Path) -> None:
+    """renamed: a bake saved for the artist as L_Crate.fbx beside L_Crate_<map>.png names those files, itself and its
+    model so; a map file it is not told about keeps its name; the embedded maps and the rest stay as they were."""
+    files = {f"maps/{key}.png": f"L_Crate_{key}.png" for key in ("basecolor", "normal", "roughness", "metallic")}
+    path = tmp_path / "L_Crate.fbx"
+    path.write_bytes(renamed(fbx.read_bytes(), "L_Crate", files))
+    nodes = {node[0]: node for node in _parse(path)}
+    objects = nodes["Objects"][2]
+    for obj in (obj for obj in objects if obj[0] in ("Video", "Texture")):
+        key = obj[1][1].split("\x00")[0].removesuffix("_alpha")
+        named = [child[1][0] for child in obj[2] if child[0] in ("Filename", "FileName", "RelativeFilename")]
+        if obj[0] == "Video":
+            named += _props70(obj)["Path"]
+        assert named and set(named) == {"maps/emissive.png" if key == "emissive" else f"L_Crate_{key}.png"}, key
+    info = _child(nodes["FBXHeaderExtension"], "SceneInfo")
+    assert {key: _props70(info)[key] for key in ("DocumentUrl", "SrcDocumentUrl", "Original|FileName")} == {
+        key: ["L_Crate.fbx"] for key in ("DocumentUrl", "SrcDocumentUrl", "Original|FileName")}
+    assert {obj[0]: obj[1][1] for obj in objects if obj[0] in ("Model", "Geometry")} == {
+        "Model": "L_Crate\x00\x01Model", "Geometry": "L_Crate\x00\x01Geometry"}
+    assert _contents(path) == _contents(fbx)
+    before = {node[0]: node for node in _parse(fbx)}
+    assert nodes["Connections"] == before["Connections"] and nodes["Definitions"] == before["Definitions"]
+    assimp = pytest.importorskip("assimp_py")
+    textures = assimp.import_file(str(path), assimp.Process_Triangulate).materials[0]["TEXTURES"]
+    assert textures == {1: ["L_Crate_basecolor.png"], 4: ["maps/emissive.png"], 6: ["L_Crate_normal.png"],
+                        7: ["L_Crate_roughness.png"], 8: ["L_Crate_basecolor.png"], 15: ["L_Crate_metallic.png"]}
 
 
 def test_maps_that_are_not_embedded_are_left_alone(tmp_path: Path, mesh: dict[str, np.ndarray],

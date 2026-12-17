@@ -23,8 +23,9 @@ import { field, segmented, seedInput, sliderField, spinner } from '../controls.j
 import { attempt, confirmDialog, toast } from '../ui.js';
 import { licenseChip, licenseLine } from '../licenses.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine,
-  gateOpen, jobState, liveDeps, stageJob, thumbUrl, toolGate,
+  afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn,
+  focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, pressStage, stageButton, stageJob, thumbUrl,
+  toolGate,
 } from './common.js';
 import { modelPane, rememberWireframe, wireframeOn } from './preview.js';
 import {
@@ -55,6 +56,8 @@ const TRIFLOW_QUADS = 0.95;
 // TriFlow's peak video memory is about 4 GB on the biggest props (3.6 GB of tensors measured, plus the card's own
 // share); below this (a 4 GB card) the page says it may not fit. An 8 GB card runs it at full speed.
 const TRIFLOW_VRAM_MB = 5500;
+// In the question before every clean mesh is made again: the way to make one prop's again.
+const ONE_AGAIN = 'To make only one prop’s again, press “Make it again” in its panel on the right instead.';
 const SIZES_TITLE = 'How many thousand vertices its clean meshes get (0.25 is 250): one for each number, then you '
   + 'pick one. Leave a box empty for fewer.';
 
@@ -231,27 +234,39 @@ function methodBar(id, ...extra) {
 
 /**
  * The button that starts the jobs for every prop that lacks a clean mesh of one of its sizes (rules.retopoPlan, one
- * job per method); "… again" once none does (asked first: every clean mesh is made anew).
+ * job per method); "… again" once none does (asked first: every clean mesh is made anew; pressed it is, whatever the
+ * answer, so the panel's button for one prop shows).
  */
 function goButton() {
-  const words = h('span');
-  const count = h('span', { class: 'go-count' });
-  const glyph = h('span', { class: 'rt-glyph' });
   let starting = false;
-  const btn = h('button', { type: 'button', class: 'btn primary rt-go', onclick: () => go() }, glyph, words, count);
+  const btn = stageButton('rt-go', () => go(), { waitsForTiles: () => !starting && !working() && noSizes() });
+
+  /**
+   * The props it could retopologize - a 3D model, its method's tool able to take work, no job of it - have no size in
+   * the boxes on their tiles: that is all it waits for.
+   */
+  function noSizes() {
+    const could = boxesOf().filter((p) => !!p.mesh?.glb && !tileable(p) && !jobFor('retopo', p.id)
+      && gateOpen(toolGate('retopo', retopoMethod(p))));
+    return could.length > 0 && could.every((p) => !retopoSizes(p).length);
+  }
 
   async function go() {
     if (starting) return;
     const deps = liveDeps();
     let plan = retopoPlan(boxesOf(), deps);
+    pressStage('retopo');
     if (!plan.length) {
       plan = retopoPlan(boxesOf(), deps, { again: true });
       const n = planCount(plan, 'retopo');
       if (!n || !(await confirmDialog({
         title: `Retopologize ${plural(n, 'prop')} again?`, ok: 'Make them again',
         message: 'Every prop has its clean meshes already. Making them again replaces them; a prop with several '
-          + 'sizes then needs a pick again.',
-      }))) return;
+          + `sizes then needs a pick again. ${ONE_AGAIN}`,
+      }))) {
+        render();
+        return;
+      }
     }
     starting = true;
     sync();
@@ -259,7 +274,7 @@ function goButton() {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool });
     });
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {
@@ -269,15 +284,8 @@ function goButton() {
     const busy = starting || (!todo.length && working());
     const n = planCount(todo.length ? todo : again, 'retopo');
     btn.disabled = busy || !n;
-    btn.classList.toggle('working', busy);
-    words.textContent = busy ? 'Retopologizing…' : todo.length || !again.length ? 'Retopo All' : 'Retopo All again';
-    count.textContent = n && !busy ? String(n) : '';
-    count.hidden = !count.textContent;
-    const shown = busy ? 'working' : 'grid';
-    if (glyph.dataset.icon !== shown) {
-      glyph.dataset.icon = shown;
-      glyph.replaceChildren(busy ? spinner() : icon('grid'));
-    }
+    btn.show({ words: busy ? 'Retopologizing…' : todo.length || !again.length ? 'Retopo All' : 'Retopo All again',
+      icon: 'grid', count: n, busy });
     btn.title = busy ? 'The props are being retopologized. Their tiles say how far each one is.'
       : todo.length ? `${planSummary(todo, toolName)} Each gets a clean mesh of every size in the boxes on its `
         + 'tile that it lacks.'
@@ -543,7 +551,8 @@ function buildProp(prop) {
     bounds.textContent = boundsLine(method, sizes);
     bounds.hidden = !bounds.textContent;
     sizesNote.hidden = sizes.length > 0;
-    makeBtn.hidden = !p.mesh?.glb;
+    go.sync();
+    makeBtn.hidden = !p.mesh?.glb || !forOneShows('retopo', go.offered());
     makeBtn.disabled = starting || !!j || !sizes.length || !gateOpen(toolGate('retopo', method));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (j.phase === 'running' ? 'Making the clean meshes…' : 'Waiting…')
@@ -571,7 +580,6 @@ function buildProp(prop) {
     }
     error.sync(p);
     busy.sync(p, HELD);
-    go.sync();
     // What the tool said about the clean mesh on screen, or that it has no UVs (it can't be baked then).
     const st = mesh?.stats || {};
     const warning = [st.has_uv === false ? 'The clean mesh has no UVs, so it can’t be baked. Make it again.' : '',
@@ -877,8 +885,8 @@ export function settingsChanged(prop) {
 export default {
   id: 'retopo',
   title: 'Retopo',
-  // The call to action that leads here: it makes the missing 3D models, then retopologizes every prop. Never an
-  // Omni-Texture: that is its own button's.
+  // The call to action that leads here makes the missing 3D models and no more: the clean meshes are "Retopo All"'s,
+  // an Omni-Texture its own button's.
   enter: {
     label: 'Retopo',
     hover: 'Goes on to Retopo, where every 3D model gets clean polygons and UVs in the sizes you ask for. Nothing '

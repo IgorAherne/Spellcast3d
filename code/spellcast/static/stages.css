@@ -50,6 +50,9 @@
 .switch-title { font-weight: 600; font-size: 13.5px; }
 
 .seed { display: flex; gap: 6px; }
+.count-input { display: flex; align-items: center; gap: 8px; }
+.count-input .input.count { width: 72px; }
+.count-input .count-note { margin: 0; white-space: nowrap; }
 
 .range {
   -webkit-appearance: none; appearance: none; width: 100%; height: 22px; background: transparent; cursor: pointer; margin: 0;
@@ -197,6 +200,15 @@
 .sv-stats { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; margin: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); font-size: 13px; }
 .sv-stats dt { color: var(--text-3); }
 .sv-stats dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Two lists in one box (statsBlock's `beside`): side by side where both fit, else one list, their labels in one column. */
+.sv-stats-pair { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); font-size: 13px; }
+.sv-stats-wrap:has(> .sv-stats-pair) { container-type: inline-size; }
+.sv-stats-pair > .sv-stats { display: contents; }
+.sv-stats-pair dd { overflow-wrap: anywhere; }     /* (a long value wraps in its own column) */
+@container (min-width: 310px) {
+  .sv-stats-pair { grid-template-columns: minmax(0, max-content) minmax(0, max-content); justify-content: space-between; column-gap: 16px; }
+  .sv-stats-pair > .sv-stats { display: grid; align-content: start; column-gap: 10px; padding: 0; border: 0; border-radius: 0; }
+}
 
 /* While a prop's job is queued or running: over its picture / model. */
 .sv-busy {
@@ -243,8 +255,17 @@
 .sv-place-gap { height: 6px; }
 .sv-place-hint { margin: 10px 0 0; }
 .sv-badges { position: absolute; top: 10px; left: 10px; z-index: 3; display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 64px); }
-/* The number on a stage's own button in the viewport's corner ("Retopo All", "Omni-Texture the chosen"): how many
-   props it works on - white on the button's violet. */
+/* A stage's own button in the viewport's lower-left corner (common.js stageButton: "Generate 3D", "3D-Refine the
+   chosen", "Omni-Texture the chosen", "Retopo All"): its icon, its words, how many props it works on. Where it stands is its
+   stage's. */
+.btn.go-corner {
+  height: 42px; padding: 0 14px 0 12px; gap: 8px; font-size: 14px; font-weight: 650; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+.btn.go-corner.working:disabled { opacity: 0.85; cursor: progress; }
+.go-glyph { display: grid; place-items: center; }
+.go-glyph .icon { width: 18px; height: 18px; }
+.go-glyph .spinner { width: 16px; height: 16px; border-width: 2px; }
+/* The number on it: how many props it works on - white on the button's violet. */
 .go-count {
   min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px; display: grid; place-items: center;
   font-size: 12.5px; font-variant-numeric: tabular-nums; background: #fff; color: var(--accent-deep);

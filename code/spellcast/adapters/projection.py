@@ -1,5 +1,7 @@
 """The Projection stage: bake the high-poly mesh's surface onto the low poly's UVs. The high poly is the prop's 3D
-model, or its Omni-Texture while the prop is chosen for one and has a fresh one (projects.high_poly).
+model, or its Omni-Texture while the prop is chosen for one and has a fresh one (projects.high_poly); where the model
+has a detail surface (projects.model_detail), the bake takes the shape and normals from it and the paint from the high
+poly.
 
 The bake runs in the Instant Meshes tool: its launcher's task API (/spellcast/bake) starts
 launchers/bake_worker.py in the imesh venv, a child process per bake. This module is the hub
@@ -19,7 +21,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ..projects import DEFAULT_STAGE_SETTINGS, high_poly, omnitexture_used
+from ..projects import DEFAULT_STAGE_SETTINGS, high_poly, model_detail, omnitexture_used
 from .base import StageContext, StageError
 
 # Keep in sync with launchers/spellbake/settings.py (the worker checks them again).
@@ -88,11 +90,15 @@ async def run(ctx: StageContext, prop: Mapping[str, Any], params: Mapping[str, A
     """Bake one prop -> the patch for prop["projection"] (paths relative to the prop folder)."""
     settings = bake_settings(params)
     high_rel, low_rel = _inputs(ctx, prop)
+    detail_rel = model_detail(prop.get("mesh") or {})
     high, low = ctx.prop_dir / high_rel, ctx.prop_dir / low_rel
-    inputs_before = _signature(high, low)
+    detail = ctx.prop_dir / detail_rel if detail_rel else None
+    inputs = [high, low, *([detail] if detail is not None else [])]
+    inputs_before = _signature(*inputs)
     out_root = ctx.prop_dir / "projection"
     out_root.mkdir(parents=True, exist_ok=True)
-    body = {"high": str(high.resolve()), "low": str(low.resolve()), "out_root": str(out_root.resolve()),
+    body = {"high": str(high.resolve()), "low": str(low.resolve()),
+            "detail": str(detail.resolve()) if detail is not None else None, "out_root": str(out_root.resolve()),
             "settings": settings, "threads": int((ctx.settings.get("imesh") or {}).get("threads", -1))}
 
     ctx.report(0.0, "Starting the bake…")
@@ -119,10 +125,11 @@ async def run(ctx: StageContext, prop: Mapping[str, Any], params: Mapping[str, A
             "maps": [{"id": m["id"], "label": m["label"], "path": _rel(ctx, m["path"]),
                       "colorspace": m["colorspace"]} for m in result.get("maps") or []],
             "source_mesh": high_rel,
+            "source_detail": detail_rel,
             "source_retopo": low_rel,
             "stats": result.get("stats") or {},
-            # The mesh or the low poly may have been replaced while the bake ran.
-            "stale": _signature(high, low) != inputs_before,
+            # The mesh, its detail surface or the low poly may have been replaced while the bake ran.
+            "stale": _signature(*inputs) != inputs_before,
         }
     except (KeyError, TypeError) as e:
         raise StageError("Instant Meshes returned an incomplete bake result. Bake again; if it keeps "

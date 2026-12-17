@@ -503,9 +503,10 @@ def check_ram_budget(ctx: Context) -> None:
             pump()
         return resting
 
-    # The first run is not measured: it takes the process past what happens once (torch's CPU allocator keeps the
-    # first eight blocks of 60 MiB or more that are given back to it; the driver sets up its buffers for copies
-    # to and from pageable memory). The second, identical run must leave the private bytes where they were.
+    # The first run is not measured: it takes the process past what happens once (under a launcher without the
+    # allocator's reserve setting torch's CPU allocator keeps the first blocks of 64 MiB or more that are given
+    # back to it; the driver sets up its buffers for copies to and from pageable memory). The second, identical
+    # run must leave the private bytes where they were.
     fresh = rested()
     run()
     start = rested()

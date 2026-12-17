@@ -42,7 +42,7 @@ from PIL import Image
 from instant_meshes_brush.assets import AssetError, load_source
 from instant_meshes_brush.materials import ImageError, MaterialSpec
 
-from . import BakeError, glb
+from . import BakeError, fbx, glb
 from .fbx import FbxMaterial, write_fbx_materials
 from .objexport import MtlMaps, MtlMaterial, write_obj_materials
 from .sampling import linear_to_srgb8, srgb_to_linear, unorm8
@@ -230,11 +230,32 @@ def placement_of(value: Any) -> tuple[np.ndarray, np.ndarray] | None:
     return rotation, move
 
 
+def _renamed_fbx(src: Path, outputs: Mapping[str, str | Path], name: str, files: Mapping[str, str],
+                 placement: tuple[np.ndarray, np.ndarray] | None, report: Progress, started: float) -> dict[str, Any]:
+    """convert's answer for an FBX of ours (a bake's): the same file as <name>.fbx, its map files named as `files`
+    says (fbx.renamed)."""
+    if set(outputs) != {"fbx"} or placement is not None:
+        raise ValueError("an FBX is only saved again as an FBX under another name, as it is")
+    report(0.0, "Saving the FBX…")
+    folder = Path(outputs["fbx"])
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        data = fbx.renamed(src.read_bytes(), name, files)
+    except (OSError, ValueError) as exc:
+        raise BakeError(f"The FBX {src.name} could not be read: {exc}.") from exc
+    (folder / f"{name}.fbx").write_bytes(data)
+    report(1.0, "Saved.")
+    return {"fbx": {"files": [f"{name}.fbx"]}, "stats": {"seconds": round(time.perf_counter() - started, 2)},
+            "warnings": []}
+
+
 def convert(src: str | Path, outputs: Mapping[str, str | Path], *, name: str,
-            progress: Progress | None = None, placement: tuple[np.ndarray, np.ndarray] | None = None
-            ) -> dict[str, Any]:
+            progress: Progress | None = None, placement: tuple[np.ndarray, np.ndarray] | None = None,
+            files: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Save the model ``src`` as each of ``outputs`` ({"fbx" | "obj": folder}), named ``name``:
     <name>.fbx (maps embedded), <name>.obj + <name>.mtl + <name>_<map>.png. The folders are created.
+    ``src`` may also be an FBX written by spellbake.fbx (a bake's): it is saved as <name>.fbx alone, the map files it
+    names renamed as ``files`` says ({"maps/basecolor.png": "<name>_basecolor.png"}: fbx.renamed).
 
     ``placement`` (placement_of): the model is turned and moved by it in every file, vertices and normals alike -
     and ``outputs`` may then ask for "glb" too, the model's own GLB with the same done to it (glb.placed).
@@ -248,6 +269,8 @@ def convert(src: str | Path, outputs: Mapping[str, str | Path], *, name: str,
     if unknown or not outputs:
         raise ValueError(f"outputs must be some of {FORMATS}, not {sorted(outputs)}")
     src = Path(src)
+    if src.suffix.lower() == ".fbx":
+        return _renamed_fbx(src, outputs, name, files or {}, placement, report, started)
     result: dict[str, Any] = {}
     if "glb" in outputs:
         report(0.0, "Placing the 3D model…")

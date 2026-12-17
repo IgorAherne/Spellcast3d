@@ -12,6 +12,7 @@ import { icon } from '../icons.js';
 import { spinner } from '../controls.js';
 import { fadeIn, nudge, shake } from './anim.js';
 import { STAGE_INFO, prevStage } from './stages.js';
+import { stageButton } from '../stages/common.js';
 import { hideTip, showTip, tipShown } from './popups.js';
 
 const PLUS = {
@@ -37,9 +38,8 @@ export function createColumn(parts, handlers) {
   const plusText = h('span');
   const plusBtn = h('button', { type: 'button', class: 'plus-btn', onclick: () => handlers.plus() }, icon('plus'), plusText);
   parts.list.tail.append(plusBtn);
-  const rowIcon = h('span', { class: 'row-action-icon' });
-  const rowText = h('span', { class: 'row-action-text' });
-  const rowBtn = h('button', { type: 'button', class: 'btn ghost row-action', hidden: true, onclick: () => handlers.row() }, rowIcon, rowText);
+  const rowBtn = stageButton('row-action', () => handlers.row(), { corner: false });
+  rowBtn.hidden = true;
   const ctaText = h('span', { class: 'cta-text' });
   const ctaIcon = h('span', { class: 'cta-icon' });
   const about = h('span', { class: 'sr-only', id: 'cta-about' });
@@ -151,12 +151,8 @@ export function createColumn(parts, handlers) {
     }
     rowBtn.hidden = !row;
     if (row) {
-      rowText.textContent = row.label;
+      rowBtn.show({ words: row.label, icon: row.icon });
       rowBtn.title = row.hint || row.label;
-      if (rowIcon.dataset.icon !== (row.icon || '')) {
-        rowIcon.dataset.icon = row.icon || '';
-        rowIcon.replaceChildren(row.icon ? icon(row.icon) : '');
-      }
     }
     ctaSlot.hidden = !callTo;   // the last stage has none: only the way back up
     if (callTo) {

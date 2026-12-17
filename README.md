@@ -33,7 +33,7 @@ So - the more 3D assets you create at once, the more time you save.
 | Retopo | clean low-poly mesh with UVs | [TriFlow](https://github.com/IgorAherne/triflow), [LATO.2](https://github.com/IgorAherne/LATO2-stableprojectorz) or [Instant Meshes](https://github.com/IgorAherne/instant-meshes-py) |
 | Projection | bakes the detailed textures onto the clean mesh | Spellcast3D's own baker |
 | All Pivots | optional: stands each model on the floor, or moves and turns it, as its saved files will have it | |
-| Export | saves every prop: GLB, FBX, OBJ + PBR maps | |
+| Export | saves every prop's low poly and high poly: GLB, FBX, OBJ + PBR maps | |
 
 ## Requirements
 
@@ -112,7 +112,7 @@ Already have neural nets? Put them there first to skip download (see [`models/RE
 | `models\lato2` | LATO.2 | 4.8 GB |
 | `models\triflow` | TriFlow | 1.3 GB |
 
-Finished assets are saved into the `exports` folder, one folder per asset.
+Finished assets are saved into the `exports` folder, one folder per asset. Files starting with `L_` are the low poly (the clean mesh with its baked textures), files starting with `H_` the high poly (the detailed 3D model), so sorting by name keeps each version together.
 
 ## Updating
 
