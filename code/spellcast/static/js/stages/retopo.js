@@ -274,7 +274,7 @@ function goButton() {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool });
     });
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {

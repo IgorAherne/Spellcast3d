@@ -6,7 +6,7 @@
 // The workbench shows the prop's model in the 3D viewer with its map bar (and a Wireframe toggle
 // at its right end, for the model's triangles), the Smooth and Sharpen brushes in the viewport's lower-right corner
 // (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D model" / "Make 3D again"
-// for the one prop (only once "Generate 3D" was pressed since the project was opened: common.forOneShows), and the [.glb]
+// for the one prop (only once "Generate 3D" was pressed since the project opened: common.forOneShows), and the [.glb]
 // [.fbx] [.obj] buttons that save it into the project folder; an imported prop
 // shows the texture maps its import found instead of the settings. "Import 3D model" (or a drop on the
 // workbench) brings the artist's own 3D model in as a new prop. Several views need Pixal3D's multi-view
@@ -197,7 +197,7 @@ function goButtons() {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool, params: textured ? null : { textured: false } });
     });
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {

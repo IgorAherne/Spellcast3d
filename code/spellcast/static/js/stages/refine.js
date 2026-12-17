@@ -253,7 +253,7 @@ function goButtons() {
     sync();
     await attempt(() => refine(ids, texturesOn('refine')));
     starting = false;
-    sync();
+    render();             // (the panel too: its button for this prop shows from the press on, started or not)
   }
 
   function sync() {

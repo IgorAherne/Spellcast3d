@@ -339,7 +339,7 @@ function goButton({ before = null } = {}) {
     await before?.();
     await attempt(() => startJob('omnitexture', ids));
     starting = false;
-    sync();
+    render();             // (the panel too: its buttons for this prop show from the press on, started or not)
   }
 
   function sync() {

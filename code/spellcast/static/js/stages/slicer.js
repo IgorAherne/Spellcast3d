@@ -15,7 +15,8 @@
 // removes it. While slicing, a square button above the chip moves the slice (press and drag), one to the
 // chip's right removes it, and a dot on each of its corners resizes it from there (press and drag: the opposite
 // corner stays) - whichever way the slice was made, drawn or by a preset. Ctrl+Z undoes (an import of several
-// pictures too), Escape stops slicing (a move or a resize in progress first). The views are the prop's images.views (rules.js),
+// pictures too), Escape stops slicing (a move or a resize in progress first). The views are the prop's
+// images.views (rules.js),
 // saved to the hub as they change (actions.queueViews); a picture shows the slices made of it. They are
 // used while the chosen picture is one of theirs (rules.effectiveViews): the slicer always shows the chosen
 // one, so a picture without slices makes the 3D model alone, until it gets a slice too.
