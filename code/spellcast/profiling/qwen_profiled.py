@@ -19,7 +19,7 @@ more, so nothing ever raises into the server or into stable-diffusion.cpp's call
   thread. The switches are read from the config file at every request, so switching one off while Qwen-Image runs
   stops the profiling from the next picture. The reports are written after work() returned, so the answer's
   "seconds" (timed inside work()) never include them. Anything else (the CUDA check after a failure) passes through.
-- QwenEngine.generate(req, seed, references[, init, mask]): the request's settings, for request.txt.
+- QwenEngine.generate(req, seed, references[, init, mask, around]): the request's settings, for request.txt.
 - Progress._enter / on_log / on_step: the server already turns sd.cpp's log lines and progress callbacks into the
   phases of its progress bar; these follow them to name the parts of the profile: "references" (the example
   pictures), "prompt" (the text encoder), "prepare" (after it, until drawing starts: the diffusion model's weights

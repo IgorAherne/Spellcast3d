@@ -593,7 +593,8 @@ class GenerateRequest(BaseModel):
     # Qwen-Image 2.1 only: a picture that repeats without a seam, side by side and one above the other. The engine
     # then pads its convolutions round the picture's edges and makes the transformer's positions periodic over the
     # picture (sd.cpp's circular axes); it keeps no example pictures' latents from one such request to the next.
-    # A masked change of such a picture (changed_image) is drawn without them: see to_the_middle.
+    # A masked change of such a picture (changed_image) is drawn without them, but for the way its mask goes all
+    # the way round the picture: see to_the_middle, went_round.
     tileable: bool = False
     # The picture these are made from was shown slid this far right and down (a share of its size; the page's offset
     # slider for tileable pictures): they are slid back as far, so that they lie where it lies (slid).
@@ -1836,9 +1837,10 @@ class QwenEngine:
 
     # -- one request
     def generate(self, req: GenerateRequest, seed: int, references: list[Any], init: Any = None,
-                 mask: Any = None) -> list[Any]:
+                 mask: Any = None, around: tuple[bool, bool] = (False, False)) -> list[Any]:
         """The request's pictures as PIL images (RGBA), in seed order. references: PIL RGBA images, in order; init
-        (RGB) and mask (L): img2img's start picture and what of it is drawn anew (start_pictures).
+        (RGB) and mask (L): img2img's start picture and what of it is drawn anew (start_pictures); around: whether
+        that mask goes all the way round a tileable picture, across and down (Kept.around).
         Cancelled: the pictures sd.cpp finished before it stopped (it decodes all of them at the end, so only a
         cancel during that last phase leaves some), or Cancelled when there are none."""
         from PIL import Image
@@ -1855,9 +1857,12 @@ class QwenEngine:
         # sd.cpp reads it only with guidance (the Turbo and FLUX.3 have none: never sent)
         g.negative_prompt = (req.negative_prompt.strip() if req.model == "full" else "").encode("utf-8")
         g.width, g.height = req.width, req.height
-        # never while a mask holds the drawing to a picture: wrapped round, the model draws a poor change and lays
-        # the picture some pixels off (to_the_middle is what a tileable picture gets then)
-        g.circular_x = g.circular_y = req.tileable and req.model in QWEN_MODELS and mask is None
+        # A mask that holds the drawing to a picture: wrapped round, the model draws a poor change and lays the
+        # picture some pixels off, so the change is moved to the picture's middle instead (to_the_middle) - but for
+        # the way a mask goes all the way round the picture. Such a drawing has no ends, and with ends at the
+        # picture's sides the model leaves a brush that crosses the whole picture as a flat band of colour.
+        wraps = req.tileable and req.model in QWEN_MODELS
+        g.circular_x, g.circular_y = [wraps and (mask is None or way) for way in around]
         g.sample_params.sample_method = method
         g.sample_params.sample_steps = plan["steps"]
         g.sample_params.guidance.txt_cfg = plan["cfg_scale"]                # exactly 1.0: one condition per step
@@ -2263,7 +2268,8 @@ def in_place(picture: Any, source: Any) -> Any:
 #   and with it whatever it clearly CHANGED beside the brush - the new thing where it is larger than the stroke,
 #   its shadow, its reflection, as far as the room goes. The picture itself is laid back everywhere else, its own
 #   pixels (kept_outside). A tileable picture is moved for this so that what was brushed lies in its middle
-#   (to_the_middle).
+#   (to_the_middle); a room that goes all the way round it - a seam brushed from side to side - has no middle and
+#   no ends, and is drawn wrapped round that way (went_round).
 # Lengths are shares of the picture's longer side - the whole picture's, where a window of it is drawn; but
 # CHANGE_BLUR of what the model draws, SIZE at the most: a ground drawn anew differs at the scale of the model's
 # own pixels, and blurred by more a thing a few hundred pixels large goes all but untold.
@@ -2685,8 +2691,9 @@ def laid_onto(rest: Any, picture: Any, where: Any) -> Any:
 def to_the_middle(brush: Any) -> tuple[int, int]:
     """How far a tileable picture is moved for a masked change - px right and down, what leaves one side coming
     back at the other - so that what was brushed (L, white) lies in its middle: across and down, the longest stretch
-    nothing was brushed in, round the picture's edge too, comes to lie half at either side. The room then never ends
-    at the picture's edge, and what is drawn across that edge goes on at the other side, as the picture does."""
+    nothing was brushed in, round the picture's edge too, comes to lie half at either side. What is drawn across
+    that edge then goes on at the other side, as the picture does. A brush that leaves no such stretch has no
+    middle (went_round)."""
     def move(brushed_at: list[bool]) -> int:
         length = len(brushed_at)
         longest = begins = run = 0
@@ -2696,10 +2703,24 @@ def to_the_middle(brush: Any) -> tuple[int, int]:
                 longest, begins = run, at - run + 1
         return -(begins + longest // 2) % length if 0 < longest < length else 0
 
-    width, height = brush.size
-    data = brush.tobytes()
-    return (move([255 in data[x::width] for x in range(width)]),
-            move([255 in data[y * width:(y + 1) * width] for y in range(height)]))
+    columns, rows = white_along(brush)
+    return move(columns), move(rows)
+
+
+def white_along(mask: Any) -> tuple[list[bool], list[bool]]:
+    """Which columns and which rows of `mask` (L) hold white."""
+    width, height = mask.size
+    data = mask.tobytes()
+    return ([255 in data[x::width] for x in range(width)],
+            [255 in data[y * width:(y + 1) * width] for y in range(height)])
+
+
+def went_round(room: Any, size: tuple[int, int]) -> tuple[bool, bool]:
+    """Whether `room` (L, white: where a held change may be drawn), a window of a tileable picture of `size`, goes
+    all the way round that picture - across, down: it leaves no column, no row of it out. Nothing holds the drawing
+    along such a way, and it meets itself at the picture's sides: the engine draws it wrapped round that way."""
+    columns, rows = white_along(room)
+    return room.width == size[0] and all(columns), room.height == size[1] and all(rows)
 
 
 def window_of(brushed: tuple[int, int, int, int], size: tuple[int, int]) -> tuple[int, int, int, int] | None:
@@ -2729,13 +2750,14 @@ class Kept(NamedTuple):
     """A masked change as it is drawn: the window of its picture it is drawn in (window_of), to be kept (RGBA), what
     was brushed there and its room (L, white); and the whole picture that window is laid back into (RGBA), with
     the window's corner in it. The picture slid as the page showed it and, a tileable one, moved `moved` px right
-    and down, wrapping round (to_the_middle)."""
+    and down, wrapping round (to_the_middle); `around`: whether its room goes all the way round it (went_round)."""
     rest: Any
     brush: Any
     room: Any
     moved: tuple[int, int]
     whole: Any
     at: tuple[int, int]
+    around: tuple[bool, bool] = (False, False)
 
 
 def kept_from(req: GenerateRequest, change: tuple[Any, Any]) -> Kept:
@@ -2749,8 +2771,9 @@ def kept_from(req: GenerateRequest, change: tuple[Any, Any]) -> Kept:
     # the whole picture where nothing was brushed, or more than a window holds
     box = (window_of(brushed_box, brush.size) if brushed_box else None) or (0, 0, *brush.size)
     rest, brush = whole.crop(box), brush.crop(box)
-    room = with_room(brush, brush.size, max(whole.size))
-    return Kept(rest, brush, ImageChops.multiply(room, within_rim(box, whole.size)), moved, whole, box[:2])
+    room = ImageChops.multiply(with_room(brush, brush.size, max(whole.size)), within_rim(box, whole.size))
+    around = went_round(room, whole.size) if req.tileable else (False, False)
+    return Kept(rest, brush, room, moved, whole, box[:2], around)
 
 
 def fractions(box: list[int] | None, size: tuple[int, int]) -> list[float] | None:
@@ -2803,17 +2826,23 @@ def held_to(keep: Kept, req: GenerateRequest, references: list[Any],
 def kept_outside(picture: Any, keep: Kept) -> tuple[Any, bool]:
     """Of `picture`, drawn for `keep`'s window, what the model drew for what was brushed (reached_from), in the tone
     of the picture it was made from (in_tone); and everywhere else that picture, to the pixel - the whole of it,
-    laid as the page showed it (RGBA); and whether the model clearly changed anything at the brush."""
-    from PIL import ImageChops, ImageFilter
+    laid as the page showed it (RGBA); and whether the model clearly changed anything at the brush. Where the
+    picture shows through an answer that came back see-through unasked, the picture stays: its own pixels, no change."""
+    from PIL import Image, ImageChops, ImageFilter
 
-    rest, brush, room, moved, whole, at = keep
+    rest, brush, room, moved, whole, at, _around = keep
     picture = picture.convert("RGBA")
+    shows_through = not has_transparency(rest)
+
+    def on_its_picture(answer: Any) -> Any:
+        return Image.alpha_composite(rest, answer) if shows_through else answer
+
     side = max(whole.size)
     clearly = False
     if brush.getbbox() is not None:
-        changed = changed_in(room, picture, rest)
+        changed = changed_in(room, on_its_picture(picture), rest)
         part = reached_from(brush, changed, room, side)
-        picture = toned(picture, rest, room, ImageChops.lighter(part, changed))
+        picture = on_its_picture(toned(picture, rest, room, ImageChops.lighter(part, changed)))
         clearly = ImageChops.multiply(changed, part).getbbox() is not None
         whole = whole.copy()
         whole.paste(laid_onto(rest, picture, part.filter(ImageFilter.GaussianBlur(KEEP_EDGE * side))), at)
@@ -3273,6 +3302,8 @@ def build_app(engine: Any, gpu: GpuWorker, progress: Progress, projects_root: Pa
                         init = mask = None
                         patch = change and patch_of(change[1].getbbox(), change[1].size)
                 start = {"init": init, "mask": mask} if init is not None else {}     # img2img's, when asked
+                if keep is not None and any(keep.around):
+                    start["around"] = keep.around
                 progress.box = fractions(window_place(keep), (req.width, req.height)) if keep is not None else None
                 made = engine.generate(drawn, seed, references, **start)
                 if req.given_dir:

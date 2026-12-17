@@ -271,7 +271,7 @@ class _Refitting(server.QwenEngine):
         return []
 
     def generate(self, req: server.GenerateRequest, seed: int, references: list[Any], init: Any = None,
-                 mask: Any = None) -> list[Any]:
+                 mask: Any = None, around: tuple[bool, bool] = (False, False)) -> list[Any]:
         return [FakePicture(False)]
 
     def albedo(self, picture: Any) -> Any:
@@ -794,7 +794,8 @@ def test_a_decode_in_one_piece_leaves_room_for_what_the_sampling_held(monkeypatc
 
 def test_a_tileable_picture_asks_the_engine_for_both_circular_axes(monkeypatch: pytest.MonkeyPatch) -> None:
     """tileable: sd.cpp's circular_x and circular_y for that request - Qwen-Image's two models only, off unless
-    asked for, and never while a mask holds the drawing to a picture (a masked change)."""
+    asked for; while a mask holds the drawing to a picture (a masked change), only the way that mask goes all the
+    way round the picture (around)."""
     lib = _RecordingLib()
     engine = _fake_engine(monkeypatch, lib)
     for model, tileable in (("turbo", True), ("full", True), ("flux3", True), ("turbo", False)):
@@ -807,6 +808,12 @@ def test_a_tileable_picture_asks_the_engine_for_both_circular_axes(monkeypatch: 
         with pytest.raises(server.GenerationFailed):
             engine.generate(req, 7, [], **start)
     assert [g["circular"] for g in lib.given[-2:]] == [(True, True), (False, False)]
+    held = {"init": _FakeReference(), "mask": _FakeReference()}
+    plain = server.GenerateRequest(prompt="bricks", out_dir="C:/x", transparent=False)
+    for asked, around in ((req, (True, False)), (req, (False, True)), (req, (True, True)), (plain, (True, True))):
+        with pytest.raises(server.GenerationFailed):
+            engine.generate(asked, 7, [], **held, around=around)
+    assert [g["circular"] for g in lib.given[-4:]] == [(True, False), (False, True), (True, True), (False, False)]
     assert server.GenerateRequest(prompt="bricks", out_dir="C:/x").tileable is False
 
 
@@ -2165,7 +2172,7 @@ def test_a_held_masked_change_keeps_the_rest_of_the_picture_to_the_pixel(root: P
         return ImageChops.offset(drawn(*things).resize((1024, 768)), *tiled.moved)
 
     engine = _Redrawing()
-    engine.placement = {"budget_mb": 3_000, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 3_000, "picture_mb": 3_000, "prefix_cache": "auto"}
     assert server.copy_cap(engine.placement, _request(root, width=1024, height=768, **held), 1) is not None
     engine.made, engine.box = made(fruit, shadow), there
     client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
@@ -2261,9 +2268,79 @@ def test_a_held_change_of_a_tileable_picture_is_drawn_with_the_brush_in_its_midd
     assert _near(picture.getpixel((1000, 384)), GOLD) and _near(picture.getpixel((20, 384)), GOLD), "across the edge, and on at the other side"
     assert _same(picture, base, (160, 0, 800, 768)) and _same(picture, base, (0, 0, 1024, 180)), "the rest: the picture's own pixels"
     # Not tileable, also on a card that shows the picture smaller: drawn whole, nothing held or moved.
-    engine.placement = {"budget_mb": 3_000, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 3_000, "picture_mb": 3_000, "prefix_cache": "auto"}
     _answer(client, root, **held)
     assert engine.starts[-1] == {} and _same(engine.shown[-1][0], base, (0, 0, 1024, 768))
+
+
+@needs_pil
+def test_a_held_change_that_goes_round_a_tileable_picture_is_drawn_wrapped_round(root: Path) -> None:
+    """A tileable picture brushed from side to side - along a seam, say. Such a brush has no middle the picture
+    could be moved to, and the room round it meets itself at the picture's sides: the engine is told which way the
+    room goes all the way round (went_round), and draws wrapped round that way alone. A room with ends is drawn as
+    ever, and so is any room of a picture that is not tileable."""
+    from PIL import Image, ImageDraw
+
+    size = (1024, 768)
+
+    def at(*boxes: tuple[int, int, int, int]) -> Any:
+        mask = Image.new("L", size, 0)
+        for box in boxes:
+            ImageDraw.Draw(mask).rectangle(box, fill=255)
+        return mask
+
+    across, down = (0, 352, 1023, 415), (480, 0, 543, 767)
+    assert server.went_round(at(across), size) == (True, False) and server.went_round(at(down), size) == (False, True)
+    assert server.went_round(at(across, down), size) == (True, True)
+    assert server.went_round(at((1, 352, 1023, 415)), size) == (False, False), "one column left out: it has ends"
+    assert server.went_round(at(across).crop((0, 0, 768, 768)), size) == (False, False), "a window narrower than the picture"
+
+    def kept_of(*boxes: tuple[int, int, int, int], **changes: Any) -> server.Kept:
+        return server.kept_from(_request(root, width=1024, height=768, **changes), (Image.new("RGBA", size), at(*boxes)))
+
+    cross = kept_of(across, down, tileable=True)
+    assert (cross.around, cross.moved, cross.rest.size) == ((True, True), (0, 0), size)
+    # nearly from top to bottom: the brush has a middle, its room goes all the way round
+    stroke = kept_of((480, 60, 543, 707), tileable=True)
+    assert (stroke.around, stroke.rest.size) == ((False, True), (768, 768)) and stroke.moved[0] == 0
+    assert kept_of((448, 320, 575, 447), tileable=True).around == (False, False), "a room with ends"
+    assert kept_of(across, down).around == (False, False), "not tileable: its sides are its ends"
+
+    # Through the launcher: the engine hears of it only where the room goes round.
+    base, _brush, kept, where = _brushed_picture(root, size, across)
+    engine = _Redrawing()
+    engine.made = base
+    client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
+    held = {"changed_image": str(kept), "changed_mask": str(where), "init_image": str(kept), "mask_image": str(where),
+            "strength": 1.0, "ref_images": [str(kept)], "tileable": True}
+    _answer(client, root, **held)
+    assert engine.starts[-1]["around"] == (True, False) and engine.starts[-1]["init"].size == size
+    at((448, 320, 575, 447)).save(where)
+    window = kept_of((448, 320, 575, 447), tileable=True)
+    engine.box = (*window.at, window.at[0] + window.rest.width, window.at[1] + window.rest.height)
+    _answer(client, root, **held)
+    assert set(engine.starts[-1]) == {"init", "mask"}
+
+
+@needs_pil
+def test_a_held_change_the_model_answers_see_through_unasked_leaves_the_picture_there(root: Path) -> None:
+    """The model cuts its answer out for some requests without being asked. Where a held change's answer is
+    see-through over a picture that is not, the picture stays: nothing see-through is laid into it."""
+    from PIL import Image, ImageDraw
+
+    size = (512, 384)
+    base, brush, _kept, _where = _brushed_picture(root)
+    rest = base.convert("RGBA")
+    room = server.with_room(brush, size)
+    keep = server.Kept(rest, brush, room, (0, 0), rest, (0, 0))
+    answer = _redrawn(base, room).convert("RGBA")
+    ImageDraw.Draw(answer).rectangle((232, 168, 280, 216), fill=(*GOLD, 255))       # the new thing, under the brush
+    answer.paste((230, 230, 40, 0), (282, 150, 330, 234))                           # cut out beside it, a colour left under
+    out, changed = server.kept_outside(answer, keep)
+    assert changed and _near(out.getpixel((256, 192)), (*GOLD, 255), 12), "what the model drew is kept, in the picture's tone"
+    assert out.getchannel("A").getextrema() == (255, 255), "nothing see-through in a picture that had none"
+    assert _same(out, base, (300, 160, 330, 224)), "where the answer was see-through: the picture"
+    assert _same(out, base, (0, 0, 512, 100)), "outside the room: the picture, as ever"
 
 
 @needs_pil
@@ -2295,7 +2372,8 @@ def test_a_held_change_of_a_see_through_picture_stays_see_through(root: Path) ->
 
     assert server.changed_in(room, drawn(), rest).getbbox() is None, "the colour under a see-through part is no change"
     out, changed = server.kept_outside(drawn(((240, 176, 300, 208), GOLD)), keep)
-    assert changed and _near(out.getpixel((290, 192)), (*GOLD, 255), 12), "a thing drawn onto the see-through part is kept"
+    # (its darkest channel moves with the tone's low end, which the noise of the picture sets: some 13 levels)
+    assert changed and _near(out.getpixel((290, 192)), (*GOLD, 255), 18), "a thing drawn onto the see-through part is kept"
     assert out.getpixel((280, 216))[3] == 0 and out.getpixel((280, 166))[3] == 0, "beside it, under the brush: see-through still"
     assert out.crop((330, 0, 512, 384)).tobytes() == rest.crop((330, 0, 512, 384)).tobytes(), "outside: the picture's own, to the bit"
     wood = [out.getpixel((x, 192))[1] - base.getpixel((x, 192))[1] for x in range(226, 238)]
@@ -3436,7 +3514,7 @@ def test_of_a_large_pictures_whole_redraw_a_patch_is_laid_onto_the_picture(root:
 
     engine, progress = Whole(), server.Progress()
     engine.made = made
-    engine.placement = {"budget_mb": 12 * GiB, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 12 * GiB, "picture_mb": 12 * GiB, "prefix_cache": "auto"}
     client = TestClient(server.build_app(engine, server.GpuWorker(), progress, root, {}))
     record = root / "p1" / "images" / ".incoming" / "given"
     asked = {"changed_image": str(kept), "changed_mask": str(mask), "init_image": str(kept), "mask_image": str(mask),
@@ -3471,7 +3549,7 @@ def test_what_the_model_was_given_is_kept_for_the_artist_to_look_at(root: Path) 
     base, _brush, kept, where = _brushed_picture(root)
     engine = _Redrawing()
     engine.made = _redrawn(base).resize((1024, 768))
-    engine.placement = {"budget_mb": 10 * GiB, "prefix_cache": "auto"}
+    engine.placement = {"budget_mb": 10 * GiB, "picture_mb": 10 * GiB, "prefix_cache": "auto"}
     client = TestClient(server.build_app(engine, server.GpuWorker(), server.Progress(), root, {}))
 
     def record_of(name: str, **changes: Any) -> dict[str, Any]:
