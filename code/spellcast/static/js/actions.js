@@ -16,7 +16,8 @@ function setProject(project) {
   store.project = project;
   store.jobs = [];
   store.jobErrors = {};
-  store.pressed = {};
+  store.completed = {};
+  runsForAll = [];
   // New file URLs after every open: a result replaced while another project was open is never shown
   // from the 3D viewer's cache or an old snapshot (the cache drops old entries by itself).
   store.bust = {};
@@ -495,6 +496,7 @@ function handleJobs(project, jobs) {
     seen.set(job.id, { status: job.status, states, shown, polled: true });
   }
   store.jobs = jobs;
+  completeStages();
   emit('jobs');
   if (reload) reloadProject().catch((e) => console.warn(e));
 }
@@ -600,6 +602,33 @@ export async function startJob(stage, propIds, { tool = null, params = null } = 
   emit('jobs');
   pollJobsNow();
   return job;
+}
+
+let runsForAll = [];   // [{stage, ids}]: the jobs of each press of a stage's own button, until they have ended
+
+/**
+ * The work of `stage`'s own button, the one for every prop: queues `plan` ([[the hub's stage, prop ids, tool], ...])
+ * and remembers its jobs, which complete the stage once they have run to their end (completeStages).
+ */
+export async function startForAll(stage, plan, params = null) {
+  const ids = [];
+  for (const [work, propIds, tool] of plan) ids.push((await startJob(work, propIds, { tool, params })).id);
+  if (ids.length) runsForAll.push({ stage, ids });
+}
+
+/**
+ * Completes the stages whose own button's jobs have all ended (store.completed): none of them stopped, and something
+ * made. A prop that failed does not hold its stage back: it is the one to make again by itself.
+ */
+export function completeStages() {
+  runsForAll = runsForAll.filter(({ stage, ids }) => {
+    const jobs = ids.map((id) => store.jobs.find((j) => j.id === id));
+    if (jobs.some((j) => !j || ACTIVE_JOB.has(j.status))) return true;
+    if (jobs.every((j) => j.status !== 'cancelled') && jobs.some((j) => Object.values(statesOf(j)).includes('done'))) {
+      store.completed[stage] = true;
+    }
+    return false;
+  });
 }
 
 export async function cancelJob(job) {

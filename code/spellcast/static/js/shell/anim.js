@@ -153,6 +153,23 @@ export function scalePop(el) {
     { duration: POP_MS, easing: 'ease-in-out' })], POP_MS + 400);
 }
 
+const SCROLL_MS = 200;
+
+/**
+ * `list` scrolls on by `by` px, quick at first and slowing down; at once with gentle motion. In the page's own frames:
+ * the browser's behavior 'smooth' jumps where Windows' animation effects are off.
+ */
+export function scrollOn(list, by) {
+  const from = list.scrollTop;
+  const start = performance.now();
+  const step = (now) => {
+    const left = fullMotion() ? Math.max(0, 1 - Math.max(0, now - start) / SCROLL_MS) : 0;
+    list.scrollTop = from + by * (1 - left ** 3);
+    if (left) requestAnimationFrame(step);
+  };
+  step(start);
+}
+
 /** "No": 3 x 6 px sideways in 300 ms (a red flash with gentle motion). */
 export function shake(el) {
   if (!el) return Promise.resolve();

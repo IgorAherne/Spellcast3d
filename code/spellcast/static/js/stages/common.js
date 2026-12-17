@@ -14,7 +14,7 @@ import {
   jobLoading, jobStopping, projectId, stageNoun, stepTime, store, thumbOf, toolName, toolStatus,
 } from '../store.js';
 import { croppedPicture, propPicture } from '../cropped.js';
-import { cancelJob, startJob, updateUi } from '../actions.js';
+import { cancelJob, startForAll, startJob, updateUi } from '../actions.js';
 import { attempt } from '../ui.js';
 import { progressBar, segmented, spinner } from '../controls.js';
 import { FASTER, fasterOn } from './faster.js';
@@ -71,45 +71,43 @@ export const canCarry = (upTo) => reaches(upTo, boxesOf(), liveDeps());
 
 // ---- the button for every prop first, then the one for the prop shown -------------------------
 
-/** `stage`'s own button was pressed since the project was opened in this page (store.pressed). */
-const stagePressed = (stage) => store.pressed[stage] === true;
-
-/** `stage`'s own button is pressed: the page keeps that while the project stays open. No file does. */
-export function pressStage(stage) {
-  store.pressed[stage] = true;
+/** `stage`'s own button is pressed with nothing left to make there: its work is complete (store.completed). */
+export function completeStage(stage) {
+  store.completed[stage] = true;
 }
 
 /**
  * The panel's button for the one prop on the workbench ("Make 3D model", "Refine this model", "Make clean mesh",
- * "Bake textures"...) shows: once the stage's own button - the one for every prop - was pressed since the project was
- * opened in this page, so that each time the work starts for the props together. `offered`: that button is on offer
- * now (one made by stageButton says so: its offered(); the one over the call to action: rowOffered). Where it is not,
- * the panel's button shows without a press: nothing else there could do this prop again.
+ * "Bake textures"...) shows: once the stage's own button - the one for every prop - did its work to the end since the
+ * project was opened in this page (store.completed; a job that was stopped does not count), so that each time the work
+ * is done for the props together first. `forAll`: that button could do this prop too. Where it could not, the panel's
+ * button does not wait: nothing else there could make this prop.
  */
-export const forOneShows = (stage, offered) => stagePressed(stage) || !offered;
+export const forOneShows = (stage, forAll = true) => store.completed[stage] === true || !forAll;
 
-/** `stage`'s button over the call to action (rowAction) is on offer: some prop's work there is still to do. */
-export const rowOffered = (stage) => planCount(rowPlan(stage, boxesOf(), liveDeps()), stage) > 0;
+/** Some prop's work in `stage` is still to do, or being done, by its button over the call to action (rowAction). */
+export function rowUnfinished(stage) {
+  const deps = liveDeps();
+  const pendingBefore = (s, box) => s !== stage && deps.pending(s, box);
+  return planCount(rowPlan(stage, boxesOf(), { ...deps, pending: pendingBefore }), stage) > 0;
+}
 
 /**
  * The stage's own button over its call to action (view.rowAction), which works on the props right in
  * this stage, without going on: every prop ready for `stage` that lacks a fresh result there
  * (rules.rowPlan). null when there is none, or when it is only the prop on the workbench, whose own
- * button does it - once it shows (stagePressed). words: the start of its label ("Bake" -> "Bake 3 props"); icon: its icon.
+ * button does it - once it shows (forOneShows). words: the start of its label ("Bake" -> "Bake 3 props"); icon: its icon.
  */
 export function rowAction(stage, shownId, words, iconName) {
   const work = () => rowPlan(stage, boxesOf(), liveDeps());
   const plan = work();
   const count = planCount(plan, stage);
-  if (!count || (count === 1 && plan[0][1][0] === shownId && stagePressed(stage))) return null;
+  if (!count || (count === 1 && plan[0][1][0] === shownId && forOneShows(stage))) return null;
   return {
     label: `${words} ${plural(count, 'prop')}`,
     icon: iconName,
     hint: planSummary(plan, toolName),
-    async run() {
-      pressStage(stage);
-      for (const [s, now, tool] of work()) await startJob(s, now, { tool });   // what is still missing when pressed
-    },
+    run: () => startForAll(stage, work()),   // what is still missing when pressed
   };
 }
 
@@ -126,7 +124,7 @@ const shown = (el) => {
 };
 
 /**
- * A stage's own button, the one for every prop at once: "Generate 3D", "3D-Refine the chosen", "Omni-Texture the
+ * A stage's own button, the one for every prop at once: "Generate All 3D", "3D-Refine the chosen", "Omni-Texture the
  * chosen", "Retopo All" in the viewport's lower-left corner (`corner`: the violet look), "Bake 3 props" over the call
  * to action (ghost). `className`: its own place in the page. Made here it pops on arriving at its stage, after the cues
  * on the tiles (popAfterCues), and a stage pops it with popStageButton: a stage added later gets both by making its
@@ -139,7 +137,7 @@ const shown = (el) => {
  * arrival's ring, in view), once each time it comes; the button itself never rings. (A disabled button still hears the
  * pointer come in Chromium-based browsers; it takes no keyboard focus, so there is none to hear.)
  * offered(): it is on offer - it shows, and can be pressed, is at work, or waits for the tiles. Not while it is hidden
- * or has nothing it could do: then the panel's button for one prop needs no press of this one (forOneShows).
+ * or has nothing it could do (forOneShows).
  */
 export function stageButton(className, onclick, { corner = true, waitsForTiles = null } = {}) {
   const glyph = h('span', { class: 'go-glyph' });

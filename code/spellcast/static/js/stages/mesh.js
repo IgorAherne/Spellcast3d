@@ -1,12 +1,12 @@
 // Stage 2, 3D: each prop's picture (or the views sliced from its pictures) becomes a textured 3D model
-// (Pixal3D). Nothing is made by arriving here: "Generate 3D" in the viewport's lower-left corner makes the model
+// (Pixal3D). Nothing is made by arriving here: "Generate All 3D" in the viewport's lower-left corner makes the model
 // of every prop that lacks one, with its texture or - "Textures now: NO" to its right - without (the shape and its UVs,
 // plain grey maps on them: quicker, for props Omni-Texture paints anyway). The call to action goes on to
 // Omni-Texture once every prop that can have a 3D model has one.
 // The workbench shows the prop's model in the 3D viewer with its map bar (and a Wireframe toggle
 // at its right end, for the model's triangles), the Smooth and Sharpen brushes in the viewport's lower-right corner
 // (sculptbar.js: they change the model's shape, saved into its file), its settings, "Make 3D model" / "Make 3D again"
-// for the one prop (only once "Generate 3D" was pressed since the project opened: common.forOneShows), and the [.glb]
+// for the one prop (only once "Generate All 3D" did its work since the project opened: common.forOneShows), and the [.glb]
 // [.fbx] [.obj] buttons that save it into the project folder; an imported prop
 // shows the texture maps its import found instead of the settings. "Import 3D model" (or a drop on the
 // workbench) brings the artist's own 3D model in as a new prop. Several views need Pixal3D's multi-view
@@ -21,12 +21,12 @@
 import { formatBytes, formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, getProp, jobFor, projectId, store } from '../store.js';
-import { downloadMultiview, queueSettings, setSteps, startJob } from '../actions.js';
+import { downloadMultiview, queueSettings, setSteps, startForAll, startJob } from '../actions.js';
 import { countInput, progressBar, rowField, segmented, seedInput, sliderField, spinner } from '../controls.js';
 import { ShellRefusal, attempt, confirmDialog, toast } from '../ui.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, forOneShows,
-  gateLine, gateOpen, jobState, liveDeps, modelHeld, pressStage, stageButton, stageJob, texturesBox,
+  afterMove, boxFile, boxHeading, busyLayer, completeStage, donateCorner, emptyState, errorLine, fadeIn, focusBox,
+  forOneShows, gateLine, gateOpen, jobState, liveDeps, modelHeld, stageButton, stageJob, texturesBox,
   texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import {
@@ -56,11 +56,11 @@ const NO_TEXTURE_HINT = 'Made without a texture: plain grey until Omni-Texture p
 // Why the call to action waits (ctaEnabled).
 const MAKING = 'The 3D models are being made. Wait until they are done.';
 // In the viewport of a prop that can become 3D: the button that makes every prop's model (the panel's for this one
-// shows once that was pressed: common.forOneShows).
-const GO_HINT = 'Press “Generate 3D” at the lower left: every prop with a picture becomes a textured 3D model, in one go.';
+// shows once that did its work: common.forOneShows).
+const GO_HINT = 'Press “Generate All 3D” at the lower left: every prop with a picture becomes a textured 3D model, in one go.';
 // In the question before every model is made again: the way to make one of them again.
 const ONE_AGAIN = 'To make only one of them again, press “Make 3D again” in its panel on the right instead.';
-const missingHint = (n) => `${plural(n, 'prop')} ${n === 1 ? 'has' : 'have'} no 3D model yet: press “Generate 3D” in `
+const missingHint = (n) => `${plural(n, 'prop')} ${n === 1 ? 'has' : 'have'} no 3D model yet: press “Generate All 3D” in `
   + 'the corner of the viewport first.';
 const DEFAULT_QUALITY = 1536;     // High: the voxel grid a new prop is made at (projects.STAGE_DEFAULTS)
 
@@ -158,13 +158,13 @@ async function dropped(files) {
   }
 }
 
-// ---- "Generate 3D" and "Textures now: YES | NO", in the viewport's lower-left corner ----------------------
+// ---- "Generate All 3D" and "Textures now: YES | NO", in the viewport's lower-left corner ----------------------
 
 /**
  * The button that starts the job for every prop that lacks an up-to-date 3D model (rules.meshPlan), and to its right
  * whether they get their texture (common.texturesBox; OFF: the job's "textured": false). "… again" once no prop lacks
- * one (asked first: every 3D model made from a picture is made anew; pressed it is, whatever the answer, so the
- * panel's button for one prop shows). Hidden where this computer makes no 3D models.
+ * one (asked first: every 3D model made from a picture is made anew; the stage is complete whatever the answer, so
+ * the panel's button for one prop shows). Hidden where this computer makes no 3D models.
  */
 function goButtons() {
   let starting = false;
@@ -177,8 +177,8 @@ function goButtons() {
     const textured = texturesOn('mesh');
     const deps = liveDeps();
     let plan = meshPlan(boxesOf(), deps);
-    pressStage('mesh');
     if (!plan.length) {
+      completeStage('mesh');
       plan = meshPlan(boxesOf(), deps, { again: true });
       const n = planCount(plan, 'mesh');
       if (!n || !(await confirmDialog({
@@ -193,11 +193,9 @@ function goButtons() {
     }
     starting = true;
     sync();
-    await attempt(async () => {
-      for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool, params: textured ? null : { textured: false } });
-    });
+    await attempt(() => startForAll('mesh', plan, textured ? null : { textured: false }));
     starting = false;
-    render();             // (the panel too: its button for this prop shows from the press on, started or not)
+    render();
   }
 
   function sync() {
@@ -210,7 +208,7 @@ function goButtons() {
     const n = planCount(todo.length ? todo : again, 'mesh');
     whole.disabled = busy || !n;
     textures.sync();
-    whole.show({ words: busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate 3D' : 'Generate 3D again',
+    whole.show({ words: busy ? 'Generating 3D…' : todo.length || !again.length ? 'Generate All 3D' : 'Generate All 3D again',
       icon: 'cube', count: n, busy });
     const does = todo.length ? planSummary(todo) : n ? `${planSummary(again)} Every one is made anew.` : '';
     whole.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
@@ -220,7 +218,7 @@ function goButtons() {
           : 'Make some props in Images first.';
   }
   el.sync = sync;
-  el.offered = whole.offered;
+  el.offered = () => whole.offered() || !gateOpen(toolGate('mesh'));   // (its tool missing: on offer once that is there)
   return el;
 }
 
@@ -287,7 +285,7 @@ function buildProp(prop) {
     pane.message(h('div', { class: 'sv-pic-note' }, picture,
       !chosen ? emptyState('image', 'No picture yet', 'This prop needs a picture before it can become 3D.',
         h('button', { class: 'btn ghost', onclick: () => ctx?.goto('images') }, icon('image'), 'Go to Images'))
-        : tileable(p) ? emptyState('image', 'A tileable texture', 'It gets no 3D model: “Generate 3D” passes it by. '
+        : tileable(p) ? emptyState('image', 'A tileable texture', 'It gets no 3D model: “Generate All 3D” passes it by. '
           + 'To make one from this picture, untick Tileable in Images.',
         h('button', { class: 'btn ghost', onclick: () => ctx?.goto('images') }, icon('image'), 'Go to Images'))
         : unsupported() ? emptyState('alert', 'This computer can’t make 3D models from pictures', toolGate('mesh').text,
@@ -520,7 +518,7 @@ function buildEmpty() {
   };
   const el = h('div', { class: 'sv sv-mesh sv-single' },
     h('div', { class: 'sv-stagebox sv-dropspace' }, emptyState('cube', 'No props here yet',
-      'Make some props in Images and press “Generate 3D”. Or bring a 3D model of your own: press “Import 3D model”, '
+      'Make some props in Images and press “Generate All 3D”. Or bring a 3D model of your own: press “Import 3D model”, '
       + 'or drop its files (FBX, OBJ, GLB or glTF with its textures, a folder or a .zip) here.',
       h('button', { class: 'btn ghost', onclick: () => ctx?.goto('images') }, icon('image'), 'Go to Images'),
       h('button', { class: 'btn ghost', onclick: () => choose(false) }, icon('upload'), 'Import a 3D model…'),

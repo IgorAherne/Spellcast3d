@@ -28,12 +28,12 @@ import { api, propApi } from '../api.js';
 import { formatCount, h, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { boxesOf, bump, getProp, jobFor, projectId, store } from '../store.js';
-import { downloadHi3d, queueSettings, replaceProp, setRefine, setSteps, startJob } from '../actions.js';
+import { downloadHi3d, queueSettings, replaceProp, setRefine, setSteps, startForAll, startJob } from '../actions.js';
 import { countInput, rowField, segmented, sliderField } from '../controls.js';
 import { attempt } from '../ui.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, forOneShows,
-  gateLine, gateOpen, jobState, modelHeld, popStageButton, pressStage, stageButton, stageJob, statsBlock,
+  gateLine, gateOpen, jobState, modelHeld, popStageButton, stageButton, stageJob, statsBlock,
   texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
@@ -177,15 +177,17 @@ const goWords = (also = null) => ([...refineBatch(boxesOf()), also].some((p) => 
  * Asks the 3D generator to refine these props' models, each in its own passes (a 3D job with the parameter
  * `refine`), by the project's refiner (and Direct3D-V3's way), the unseen side kept or redrawn as the project says.
  * textured false: their shapes alone, no texture made on them (the job's "textured": false: "Textures now: NO").
+ * forAll: asked by the stage's own button (actions.js startForAll), not for one prop.
  */
-export async function refine(ids, textured = true) {
+export async function refine(ids, textured = true, forAll = false) {
   const refiner = refinerOf();
   if (!ids.length || !(await (refiner === 'direct3d' ? direct3dHere(boldOf()) : hi3dHere()))) return;
-  await startJob('mesh', ids, { params: { refine: true, refiner,
+  const params = { refine: true, refiner,
     ...(refiner === 'direct3d' ? { refine_way: boldOf() ? 'bold' : 'faithful' } : {}),
     ...(unseenOf() ? { refine_unseen: unseenOf() } : {}),
     ...(facesOf() ? { refine_faces: facesOf() } : {}),
-    ...(textured ? {} : { textured: false }) } });
+    ...(textured ? {} : { textured: false }) };
+  await (forAll ? startForAll('refine', [['mesh', ids]], params) : startJob('mesh', ids, { params }));
 }
 
 /** What the refiner does to a prop's model at `grid`, by the picture of `side` (a button's title). */
@@ -249,11 +251,10 @@ function goButtons() {
     const ids = refineBatch(boxesOf()).map((p) => p.id);
     if (starting || !ids.length) return;
     starting = true;
-    pressStage('refine');
     sync();
-    await attempt(() => refine(ids, texturesOn('refine')));
+    await attempt(() => refine(ids, texturesOn('refine'), true));
     starting = false;
-    render();             // (the panel too: its button for this prop shows from the press on, started or not)
+    render();
   }
 
   function sync() {
@@ -272,7 +273,6 @@ function goButtons() {
         : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : pickHint(goWords());
   }
   el.sync = sync;
-  el.offered = btn.offered;
   return el;
 }
 
@@ -494,7 +494,7 @@ function buildProp(prop) {
       hi3dCredit.hidden = by !== 'hi3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));
-      one.hidden = unsupported() || !forOneShows('refine', go.offered());
+      one.hidden = unsupported() || !forOneShows('refine');
       one.disabled = !!cannot || working || !gateOpen(toolGate('mesh'));
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';
