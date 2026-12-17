@@ -212,8 +212,9 @@ async function mount(props, hi3d = { available: true, code: true }, examples = [
     stage_tools: { mesh: ['pixal3d'] }, install: { running: false, components: {} }, hi3d,
   };
   // (Hi3D refines in most tests here; a new project's own refiner, Direct3D-V3, has tests of its own below. "3D-Refine
-  // more" was pressed in it before: the panel's "Refine this model" shows - a test of before that press says so.)
-  store.project = { id: 'Props', name: 'Props', props, ui: { pressed: { refine: true } }, refine: { refiner: 'hi3d' } };
+  // the chosen" was pressed since it was opened: the panel's "Refine this model" shows - a test of before that press says so.)
+  store.project = { id: 'Props', name: 'Props', props, ui: {}, refine: { refiner: 'hi3d' } };
+  store.pressed = { refine: true };
   store.bust = {};
   store.openStamp = ++opened;          // a model of its own for each test
   hub.calls = [];
@@ -279,7 +280,13 @@ test('which models can be refined, what a tile says, and its Skip | 1024 | 1536 
   // leaves it out again.
   REFINE.chooseTile('p_1', '1536');
   assert.equal(value(store.project.props[0]), '1536');
-  assert.deepEqual(REFINE.status(store.project.props[0]), { state: 'idle', message: 'Chosen: waits for “3D-Refine more”' });
+  assert.deepEqual(REFINE.status(store.project.props[0]), { state: 'idle', message: 'Chosen: waits for “3D-Refine the chosen more”' },
+    'the button\'s words now: a refined prop is among the chosen');
+  // The texts on a tile name the button as it reads once that prop is chosen: "... more" for one refined before.
+  assert.deepEqual([REFINE.tileChoice(props[1]).title, REFINE.tileChoice(props[1]).options.map((o) => o.title)], [
+    'Whether “3D-Refine the chosen more” refines this 3D model, and at which grid',
+    ['Left out: “3D-Refine the chosen more” does not refine it.',
+      'Refined at the 1536 grid by “3D-Refine the chosen more”: finer, two to four times as long as at 1024.']]);
   await flushSettings();
   assert.deepEqual([changes(), hub.bodies], [['PATCH /api/projects/Props/props/p_1'],
     [{ mesh: { settings: { refine_chosen: true, refine_passes: [1536] } } }]]);
@@ -291,14 +298,27 @@ test('which models can be refined, what a tile says, and its Skip | 1024 | 1536 
   assert.deepEqual([REFINE.enter.label, typeof REFINE.enter.run], ['3D-Refine', 'undefined'], 'the way in queues nothing');
 });
 
-test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they are now: a refined one is refined once more', async () => {
+test('"3D-Refine the chosen" asks the 3D stage for a job of the chosen props as they are now: a refined one is refined once more, and the button then says "... the chosen more"', async () => {
   const props = [prop(1), prop(2, { chosen: true }), prop(3, { refined: 1, chosen: true }), prop(4, { made: false, chosen: true })];
   const v = await mount(props);
   assert.deepEqual(refineBatch(props).map((p) => p.id), ['p_2', 'p_3'], 'the chosen models, refined or not');
-  assert.deepEqual([v.go.textContent, v.go.disabled], ['3D-Refine more2', false]);
+  assert.deepEqual([v.go.textContent, v.go.disabled], ['3D-Refine the chosen more2', false], 'one of them was refined before');
   REFINE.chooseTile('p_1', '1536');
   await settle();
-  assert.equal(v.go.textContent, '3D-Refine more3');
+  assert.equal(v.go.textContent, '3D-Refine the chosen more3');
+  REFINE.chooseTile('p_3', 'skip');
+  await settle();
+  assert.equal(v.go.textContent, '3D-Refine the chosen2', 'none of the chosen was refined before');
+  assert.deepEqual([REFINE.status(store.project.props[0]).message, v.chip()],
+    ['Chosen: waits for “3D-Refine the chosen”', 'Chosen: waits for “3D-Refine the chosen”']);
+  assert.deepEqual([REFINE.tileChoice(props[0]).title, REFINE.tileChoice(props[0]).options.map((o) => o.title)], [
+    'Whether “3D-Refine the chosen” refines this 3D model, and at which grid',
+    ['Left out: “3D-Refine the chosen” does not refine it.',
+      'Refined at the 1536 grid by “3D-Refine the chosen”: finer, two to four times as long as at 1024.']]);
+  assert.equal(REFINE.tileChoice(store.project.props[2]).title, 'Whether “3D-Refine the chosen more” refines this 3D model, and at which grid',
+    'on the tile of a refined prop: the button as it reads once that prop is chosen');
+  REFINE.chooseTile('p_3', '1536');
+  await settle();
   v.go.click();
   await settle();
   assert.equal(dialog(), undefined, 'nothing asked first');
@@ -338,36 +358,49 @@ test('"3D-Refine more" asks the 3D stage for a job of the chosen props as they a
   await settle();
   assert.deepEqual(hub.bodies.at(-1), { stage: 'mesh', project: 'Props', prop_ids: ['p_1'], params: { refine: true, refiner: 'hi3d', textured: false } });
   await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's saved, after its pause)
-  assert.deepEqual(hub.bodies.at(-1), { ui: { pressed: { refine: true }, textures: { mesh: false, refine: false } } });
+  assert.deepEqual(hub.bodies.at(-1), { ui: { textures: { mesh: false, refine: false } } });
   // Nothing chosen: the button says what to do.
   const none = await mount([prop(1), prop(2)]);
   assert.deepEqual([none.go.textContent, none.go.disabled, none.go.title],
-    ['3D-Refine more', true, 'Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “3D-Refine more”.']);
+    ['3D-Refine the chosen', true, 'Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “3D-Refine the chosen”.']);
   assert.equal(none.host.byClass('seg-btn').find((b) => b.textContent === 'YES').classList.contains('on'), true,
     'another project: textures YES');
 });
 
-test('until "3D-Refine more" is pressed in the project, the panel offers no "Refine this model"; pressed once - or in a project with a refined model - it does', async () => {
-  const v = await mount([prop(1, { chosen: true }), prop(2)]);
-  store.project.ui = {};
+test('the panel\'s "Refine this model" waits for a press of "3D-Refine the chosen" since the project was opened, in a project with refined models too, and while that button waits for a pick on the tiles; no file keeps the press', async () => {
+  // A project whose models were refined on an earlier day, one of them chosen: that is no press.
+  const v = await mount([prop(1, { refined: 1, chosen: true }), prop(2)]);
+  store.pressed = {};
   await v.update();
-  assert.equal(v.side('Refine this model').hidden, true, 'not before the button for the chosen props');
+  assert.deepEqual([v.go.textContent, v.go.disabled, v.side('Refine it once more').hidden],
+    ['3D-Refine the chosen more1', false, true], 'not before the button for the chosen props');
   v.go.click();
   await settle();
-  assert.deepEqual(store.project.ui.pressed, { refine: true }, 'the project keeps the press');
   store.jobs = [];
   await v.update();
-  assert.equal(v.side('Refine this model').hidden, false);
-  await new Promise((resolve) => realTimeout(resolve, 450));          // (the project's saved, after its pause)
-  assert.deepEqual(hub.bodies.at(-1), { ui: { pressed: { refine: true } } });
-  // A project kept before the press was recorded, one of its models refined: offered too.
-  const older = await mount([prop(1, { refined: 1 }), prop(2)]);
-  store.project.ui = {};
-  await older.update();
-  assert.equal(older.side('Refine it once more').hidden, false);
+  assert.equal(v.side('Refine it once more').hidden, false);
+  await new Promise((resolve) => realTimeout(resolve, 450));          // (longer than the pause before a project's ui is saved)
+  assert.equal(JSON.stringify([hub.bodies, store.project.ui]).includes('pressed'), false, 'no file keeps the press');
+  // Opened anew, nothing chosen: the button waits for a pick on the tiles, and the panel's button for it.
+  const none = await mount([prop(1, { refined: 1 }), prop(2)]);
+  store.pressed = {};
+  await none.update();
+  assert.deepEqual([none.go.disabled, none.side('Refine it once more').hidden], [true, true]);
+  // ... also while the one chosen prop cannot be refined (its model is of an older picture) and another could be picked.
+  const older = prop(2, { chosen: true, images: { chosen: 'images/0002.png', candidates: ['images/0001.png', 'images/0002.png'] } });
+  const held = await mount([prop(1), older]);
+  store.pressed = {};
+  await held.update();
+  assert.deepEqual([held.go.disabled, held.side('Refine this model').hidden], [true, true]);
+  // Where no model can be refined at all, nothing could be picked: the panel's button shows, off, and says nothing new.
+  const stuck = await mount([{ ...older, id: 'p_1' }]);
+  store.pressed = {};
+  await stuck.update();
+  assert.deepEqual([stuck.go.disabled, stuck.side('Refine this model').hidden, stuck.side('Refine this model').disabled],
+    [true, false, true]);
 });
 
-test('"3D-Refine more" pops - on arriving, as the tiles\' ring fades, also while nothing is chosen yet, and on a pick that chooses a prop - and never rings', async () => {
+test('"3D-Refine the chosen" pops - on arriving, as the tiles\' ring fades, also while nothing is chosen yet, and on a pick that chooses a prop - and never rings', async () => {
   const { popAfterCues } = await load('stages/common.js');
   const v = await mount([prop(1), prop(2)]);
   const played = [];
@@ -394,7 +427,7 @@ test('"3D-Refine more" pops - on arriving, as the tiles\' ring fades, also while
   }
 });
 
-test('the pointer on "3D-Refine more" while it waits for a pick on the tiles rings their choices, once each time it comes; not while it waits for anything else, nor once it can act', async () => {
+test('the pointer on "3D-Refine the chosen" while it waits for a pick on the tiles rings their choices, once each time it comes; not while it waits for anything else, nor once it can act', async () => {
   const { on } = await load('store.js');
   const asked = [];
   const off = on('beckon-tiles', () => asked.push('ring'));

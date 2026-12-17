@@ -16,6 +16,7 @@ function setProject(project) {
   store.project = project;
   store.jobs = [];
   store.jobErrors = {};
+  store.pressed = {};
   // New file URLs after every open: a result replaced while another project was open is never shown
   // from the 3D viewer's cache or an old snapshot (the cache drops old entries by itself).
   store.bust = {};

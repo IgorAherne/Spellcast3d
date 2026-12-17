@@ -31,8 +31,8 @@ import { field, segmented } from '../controls.js';
 import { attempt, confirmDialog, modal, toastError } from '../ui.js';
 import {
   INPUTS_KEY, afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn,
-  figure, focusBox, gateLine, gateOpen, jobState, liveDeps, popStageButton, pressStage, showConfigFile, stageButton,
-  stageJob, stagePressed, statsBlock, thumbUrl, toolGate,
+  figure, focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, popStageButton, pressStage, showConfigFile,
+  stageButton, stageJob, statsBlock, thumbUrl, toolGate,
 } from './common.js';
 import {
   OMNI_BOLDNESS, TAKEN_OFF, meshTextured, omniBatch, omniBoldness, omniChosen, omniDetailAsked, omniDetailMade, omniDetailPair, omniFront, omniOwn, omniRepaints, omniStatus, omniTakeOff,
@@ -59,6 +59,8 @@ const VIEWS_EYE = {
   show: 'Show the painted views on the model again',
 };
 const REPAINT_EYE = { hide: 'Hide this repaint: the model shows what is under it', show: 'Show this repaint on the model again' };
+// In the question before every chosen prop is painted again: the way to paint one of them again.
+const ONE_AGAIN = 'To paint only one of them again, press “OmniTex it again” in its panel on the right instead.';
 // The side panel's button: the whole Omni-Texture anew, or - while something is masked - the mask alone.
 const AGAIN = {
   words: 'OmniTex it again',
@@ -303,30 +305,36 @@ async function showInputs(prop, shown) {
 
 /**
  * The button that starts the job for the chosen props (rules.omniBatch); "… again" once every chosen prop has a fresh
- * Omni-Texture (asked first: they are painted anew). Hidden while Omni-Texture can't run here (the viewport says why).
+ * Omni-Texture (asked first: they are painted anew; pressed it is, whatever the answer, so the panel's buttons for one
+ * prop show). Hidden while Omni-Texture can't run here (the viewport says why).
  * before(): waited for just before the job is asked for (the hand paint of the prop shown goes into its files).
  */
 function goButton({ before = null } = {}) {
   let starting = false;
   const btn = stageButton('ot-go', () => go(), {
-    // Nothing included on the tiles, and nothing else holds it (a job at work): the pointer on it rings them.
-    waitsForTiles: () => !starting && !working() && canRun() && !boxesOf().some(omniChosen) && boxesOf().some(canChoose),
+    // None of the included can be painted, a tile still offers "Include", and nothing else holds it (a job at work):
+    // the pointer on it rings the tiles.
+    waitsForTiles: () => !starting && !working() && canRun() && !omniBatch(boxesOf(), liveDeps(), { again: true }).length
+      && boxesOf().some((b) => canChoose(b) && !omniChosen(b)),
   });
 
   async function go() {
     if (starting) return;
     const deps = liveDeps();
     let ids = omniBatch(boxesOf(), deps).map((b) => b.id);
+    pressStage('omnitexture');
     if (!ids.length) {
       ids = omniBatch(boxesOf(), deps, { again: true }).map((b) => b.id);
       if (!ids.length || !(await confirmDialog({
         title: `Omni-Texture ${plural(ids.length, 'prop')} again?`, ok: 'Paint them again',
         message: 'Every chosen prop has its Omni-Texture already. Painting them again replaces it with a new one; '
-          + 'what you painted or had painted again on them stays on top.',
-      }))) return;
+          + `what you painted or had painted again on them stays on top. ${ONE_AGAIN}`,
+      }))) {
+        render();
+        return;
+      }
     }
     starting = true;
-    pressStage('omnitexture');
     sync();
     await before?.();
     await attempt(() => startJob('omnitexture', ids));
@@ -744,15 +752,16 @@ function buildProp(prop) {
       againBtn.classList.toggle('ghost', !masking);
     }
     // "Render Masked" for whatever is masked - on a prop's own 3D model too -, else the whole Omni-Texture anew
-    // for a chosen prop that has one.
+    // for a chosen prop that has one; that and the button beside it are for this prop alone, so they wait for a
+    // press of "Omni-Texture the chosen" (common.forOneShows).
     const idle = !jobFor('omnitexture', id) && canRun();
-    const chosen = omniChosen(p);
-    againBtn.hidden = !idle || !(masking || (chosen && omniTextured(p)));
+    const forOne = omniChosen(p) && forOneShows('omnitexture', go.offered());
+    againBtn.hidden = !idle || !(masking || (forOne && omniTextured(p)));
     againBtn.disabled = starting || (masking ? mask.working() : !omniFront(p));
     const kind = omniDetailAsked(p);
     const own = OWN[kind];
-    // (no texture of its own: nothing to make finer; before "Omni-Texture the chosen" was pressed: the prop alone, no)
-    ownBtn.hidden = !idle || masking || !chosen || !own || !meshTextured(p) || !stagePressed('omnitexture');
+    // (no texture of its own: nothing to make finer)
+    ownBtn.hidden = !idle || masking || !forOne || !own || !meshTextured(p);
     if (own) {
       const ready = detailReady(kind);
       ownWords.textContent = own.words;
@@ -951,11 +960,11 @@ function buildProp(prop) {
     heading.set(p, !canRun() ? '' : chosen ? 'Chosen for Omni-Texture' : 'Not chosen: keeps its own texture',
       thumbUrl(p, 'omnitexture') || thumbUrl(p, 'mesh')
       || (p.images?.chosen ? thumbUrl(p, 'images') || boxFile(p, p.images.chosen, 'images') : null));
+    go.sync();
     syncAgain();
     gate.sync();
     error.sync(p);
     busy.sync(p, wholeJob() ? HELD : '');
-    go.sync();
     syncMask(p);
     given.el.hidden = !canRun();
     given.update(p);

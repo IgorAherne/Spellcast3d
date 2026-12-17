@@ -237,6 +237,9 @@ async function mount(props = [prop()]) {
     stage_tools: { images: ['qwen'], omnitexture: ['qwen'] }, install: { running: false, components: {} },
   };
   store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  // ("Omni-Texture the chosen" was pressed since it was opened: the panel's buttons for one prop show - a test of
+  // before that press says so)
+  store.pressed = { omnitexture: true };
   store.bust = {};
   store.openStamp = ++opened;          // a model of its own for each test
   hub.calls = [];
@@ -882,7 +885,6 @@ test('"OmniTex it again" and "Omni-Texture the chosen" wait until the hand paint
   OMNI.unmount();
 
   stage = await mount([prop(), waiting()]);
-  store.project.ui.pressed = { omnitexture: true };     // (pressed before: the project has nothing new to keep of it)
   paintBase(stage);
   stage.host.byClass('ot-go')[0].click();
   await waitsForThePaint(stage, ['POST /api/jobs']);
@@ -1062,26 +1064,67 @@ test('beside "OmniTex it again": the prop\'s Detail given to the texture the 3D 
   OMNI.unmount();
 });
 
-test('until "Omni-Texture the chosen" is pressed in the project, a chosen prop\'s panel offers no "Upscale its original"; pressed once - or in a project with an Omni-Texture - it does', async () => {
+test('a chosen prop\'s "OmniTex it again" and "Upscale its original" wait for a press of "Omni-Texture the chosen" since the project was opened, in a project with Omni-Textures too, and while that button waits for a pick on the tiles; a press answered "Cancel" is one; "Render Masked" waits for none; no file keeps the press', async () => {
   const p = { ...waiting(), id: 'p_1', omnitexture: { settings: { chosen: true, detail: 'upscaled' } } };
-  const stage = await mount([p]);
-  store.status.omnitexture_details = [{ kind: 'upscaled', ready: true }];
-  stage.update();
-  const [, , own] = stage.host.byClass('ot-again')[0].children;
-  assert.deepEqual([own.textContent, own.hidden], ['Upscale its original', true], 'not before the button for the chosen props');
-  stage.host.byClass('ot-go')[0].click();
+  const painted = (id) => ({ ...prop(RESULT, [RESULT]), id, omnitexture: { ...prop(RESULT, [RESULT]).omnitexture,
+    settings: { ...prop(RESULT, [RESULT]).omnitexture.settings, chosen: true, detail: 'upscaled' } } });
+  const buttons = (stage) => {
+    const [, again, own] = stage.host.byClass('ot-again')[0].children;
+    return [again, own];
+  };
+  const upscaler = (stage) => {
+    store.status.omnitexture_details = [{ kind: 'upscaled', ready: true }];
+    store.pressed = {};
+    stage.update();
+  };
+  // A project one of whose props was painted on an earlier day: that is no press.
+  let stage = await mount([p, painted('p_2')]);
+  upscaler(stage);
+  let [again, own] = buttons(stage);
+  const [go] = stage.host.byClass('ot-go');
+  assert.deepEqual([go.textContent, own.textContent, own.hidden], ['Omni-Texture the chosen1', 'Upscale its original', true],
+    'not before the button for the chosen props');
+  go.click();
   await settle();
-  assert.deepEqual(store.project.ui.pressed, { omnitexture: true }, 'the project keeps the press');
   store.jobs = [];
   stage.update();
   assert.equal(own.hidden, false);
-  // A project kept before the press was recorded, a prop with its Omni-Texture: offered too.
-  store.project.ui = {};
-  store.project.props = [store.project.props[0], { ...prop(RESULT, [RESULT]), id: 'p_2' }];
-  stage.update();
-  assert.equal(own.hidden, false);
+  await new Promise((resolve) => realTimeout(resolve, 450));     // (longer than the pause before a project's ui is saved)
+  assert.equal(JSON.stringify([hub.asked, store.project.ui]).includes('pressed'), false, 'no file keeps the press');
+  // Every chosen prop painted: "... the chosen again" is on offer, so both of the panel's buttons still wait for it ...
+  stage = await mount([painted('p_1'), painted('p_2')]);
+  upscaler(stage);
+  [again, own] = buttons(stage);
+  assert.deepEqual([stage.host.byClass('ot-go')[0].textContent, again.textContent, again.hidden, own.hidden],
+    ['Omni-Texture the chosen again2', 'OmniTex it again', true, true]);
+  // ... but not "Render Masked", which paints what is masked and no prop anew: the same button, while a mask is there
+  stage.release();
+  stage.tool('Mask marker').click();
+  strokeAt(viewer, { x: 8, y: 8, w: 6, h: 6 });
+  await settle();
+  assert.deepEqual([again.textContent, again.hidden, own.hidden], ['Render Masked', false, true]);
+  stage.tool('Discard the mask (Ctrl+Z brings it back)').click();
+  await settle();
+  stage.tool('Orbit').click();
+  await settle();
+  assert.deepEqual([again.textContent, again.hidden], ['OmniTex it again', true], 'the mask discarded: it waits again');
+  // ... and pressed it is, also when the artist then says no to painting every chosen prop again.
+  stage.host.byClass('ot-go')[0].click();
+  await settle();
+  const dialog = document.body.byClass('modal').at(-1);
+  assert.match(dialog.textContent, /To paint only one of them again, press “OmniTex it again” in its panel on the right instead\./);
+  hub.job = null;
+  dialog.querySelectorAll('.btn').find((b) => b.textContent === 'Cancel').click();
+  await settle();
+  assert.deepEqual([hub.job, again.hidden, own.hidden], [null, false, false], 'nothing started; this prop alone can be');
+  // Nothing included: the button waits for a pick on the tiles, and a prop painted on an earlier day shows neither
+  // button.
+  const out = (id) => ({ ...painted(id), omnitexture: { ...painted(id).omnitexture, settings: { chosen: false, detail: 'upscaled' } } });
+  stage = await mount([out('p_1'), out('p_2')]);
+  upscaler(stage);
+  [again, own] = buttons(stage);
+  assert.deepEqual([stage.host.byClass('ot-go')[0].disabled, again.hidden, own.hidden], [true, true, true]);
   OMNI.unmount();
-  await new Promise((resolve) => realTimeout(resolve, 450));     // (the project's ui saved after its pause, in this test)
 });
 
 test('the pointer on "Omni-Texture the chosen" while no tile includes a prop rings their "Skip | Include", once each time it comes; not while a job paints, nor once one is included', async () => {

@@ -175,6 +175,25 @@ def test_projects_saved_before_props_open_unchanged(tmp_path: Path) -> None:
     assert [p["id"] for p in store.get_project("E2E Props")["props"]] == ["p_025d38", draft["id"]]
 
 
+def test_a_project_keeps_no_record_of_its_stages_buttons_pressed(tmp_path: Path) -> None:
+    """Which stages' own buttons were pressed is the open page's to know: a file that names them ("pressed", from a
+    version that kept it) opens without them, a page of that version still open cannot put them back, and the
+    project's next write leaves them out of the file."""
+    root = tmp_path / "projects"
+    folder = root / "Props"
+    folder.mkdir(parents=True)
+    pressed = {"mesh": True, "refine": True, "omnitexture": True, "retopo": True, "projection": True}
+    (folder / "project.json").write_text(json.dumps({
+        "name": "Props", "ui": {"stage": "refine", "pressed": pressed, "textures": {"refine": False}}, "props": []}),
+        encoding="utf-8")
+    store = ProjectStore(root)
+    kept = {"stage": "refine", "textures": {"refine": False}}
+    assert store.open_project("Props")["ui"] == kept
+    patched = store.patch_project("Props", {"ui": {"pressed": {"mesh": True}, "stage": "mesh"}})
+    assert patched["ui"] == {**kept, "stage": "mesh"}
+    assert json.loads((folder / "project.json").read_text(encoding="utf-8"))["ui"] == {**kept, "stage": "mesh"}
+
+
 # ---- the tools' scratch space: projects/<project>/temp/ ---------------------------------------------
 
 def _content(folder: Path) -> dict[str, bytes]:

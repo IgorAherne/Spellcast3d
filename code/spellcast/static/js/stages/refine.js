@@ -14,7 +14,8 @@
 // - from the front, or from all four sides where the artist picks that under the slots ("Texture from": SIDES).
 // Nothing is refined by arriving here: on each prop's tile in the props column the artist picks "Skip | 1024 | 1536"
 // (tileChoice: whether it is chosen, mesh.settings.refine_chosen, and the grid of its pass, refine_passes - 1024 only
-// where its model may take it, rules.js refineChoices), and "3D-Refine more" in the viewport's lower-left corner refines
+// where its model may take it, rules.js refineChoices), and "3D-Refine the chosen" in the viewport's lower-left corner
+// ("... the chosen more" where one of them was refined before: goWords) refines
 // the chosen props' models as they are now - a refined one once more - with "Textures now: NO" to its right, their shapes
 // alone (plain grey maps: quicker, for props Omni-Texture paints anyway). The workbench shows the prop's model, and
 // "Original | Refined 1 | Refined 2 | …" - in the viewport's upper-right corner, and again in the panel's foot - says
@@ -31,8 +32,8 @@ import { downloadHi3d, queueSettings, replaceProp, setRefine, setSteps, startJob
 import { countInput, rowField, segmented, sliderField } from '../controls.js';
 import { attempt } from '../ui.js';
 import {
-  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, gateLine,
-  gateOpen, jobState, modelHeld, popStageButton, pressStage, stageButton, stageJob, stagePressed, statsBlock,
+  afterMove, boxFile, boxHeading, busyLayer, donateCorner, emptyState, errorLine, fadeIn, focusBox, forOneShows,
+  gateLine, gateOpen, jobState, modelHeld, popStageButton, pressStage, stageButton, stageJob, statsBlock,
   texturesBox, texturesOn, thumbUrl, toolGate,
 } from './common.js';
 import { hi3dDownloadNote, hi3dHere, hi3dNote, poweredByHi3d } from './hi3d.js';
@@ -46,16 +47,18 @@ import {
 import { createExamplesBox } from './omniexamples.js';
 import { createSculptBar } from './sculptbar.js';
 
-const GO = '3D-Refine more';
+// The words of the button for the chosen props, and - `go` - of the texts that name it (goWords).
+const GO = '3D-Refine the chosen';
+const GO_MORE = '3D-Refine the chosen more';
 // The choice on a prop's tile: left out, or refined at one of the grids its model may take.
 const SKIP = 'skip';
-const CHOICE_DO = {
-  skip: 'Left out: “3D-Refine more” does not refine it.',
-  1024: 'Refined at the 1024 grid by “3D-Refine more”: the quicker.',
-  1536: 'Refined at the 1536 grid by “3D-Refine more”: finer, two to four times as long as at 1024.',
-};
-const CHOICE_TITLE = 'Whether “3D-Refine more” refines this 3D model, and at which grid';
-const PICK = 'Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “3D-Refine more”.';
+const choiceDo = (go) => ({
+  skip: `Left out: “${go}” does not refine it.`,
+  1024: `Refined at the 1024 grid by “${go}”: the quicker.`,
+  1536: `Refined at the 1536 grid by “${go}”: finer, two to four times as long as at 1024.`,
+});
+const choiceTitle = (go) => `Whether “${go}” refines this 3D model, and at which grid`;
+const pickHint = (go) => `Pick 1024 or 1536 on a prop’s tile on the left to choose it, then press “${go}”.`;
 // What a button of the models' switch says (modelSwitch).
 const USE = {
   mine: 'The prop’s 3D model: the one the next stages work with.',
@@ -150,17 +153,25 @@ export function cannotRefine(prop) {
   return '';
 }
 
-/** The artist picked a grid on the prop's tile: "3D-Refine more" refines it. */
+/** The artist picked a grid on the prop's tile: "3D-Refine the chosen" refines it. */
 export const refineChosen = (prop) => prop?.mesh?.settings?.refine_chosen === true;
 
 /** The prop's tile offers the pick: it has a 3D model that this computer could refine and no 3D job has it. */
 const canChoose = (prop) => !prop.draft && !unsupported() && !!prop.mesh?.glb && !tileable(prop) && !jobFor('mesh', prop.id);
 
 /**
- * The props "3D-Refine more" works on: every chosen model that can be refined and is in no 3D job, as it is now - a
- * refined one is refined once more.
+ * The props "3D-Refine the chosen" works on: every chosen model that can be refined and is in no 3D job, as it is now
+ * - a refined one is refined once more.
  */
 export const refineBatch = (boxes) => boxes.filter((p) => refineChosen(p) && !cannotRefine(p) && !jobFor('mesh', p.id));
+
+/**
+ * What the button for the chosen props says: "3D-Refine the chosen", and "... the chosen more" where one of them was
+ * refined before - it is refined further. `also`: the prop a text is about, counted as chosen (what the button says
+ * once it is).
+ */
+const goWords = (also = null) => ([...refineBatch(boxesOf()), also].some((p) => p && refinedModels(p).length > 0)
+  ? GO_MORE : GO);
 
 /**
  * Asks the 3D generator to refine these props' models, each in its own passes (a 3D job with the parameter
@@ -211,11 +222,11 @@ function status(prop) {
   if (why) return { state: 'unreachable', message: why };
   const current = refinedCurrent(prop);
   if (current) return { state: 'done', message: `Refined ${current}, at ${refinedGrid(prop, current)}` };
-  return { state: 'idle', message: refineChosen(prop) ? `Chosen: waits for “${GO}”`
+  return { state: 'idle', message: refineChosen(prop) ? `Chosen: waits for “${goWords(prop)}”`
     : refinedModels(prop).length ? 'The original, as it was made' : 'Not chosen: stays as it was made' };
 }
 
-// ---- "3D-Refine more" and "Textures now: YES | NO", in the viewport's lower-left corner (as the 3D stage's) -----
+// ---- "3D-Refine the chosen" and "Textures now: YES | NO", in the viewport's lower-left corner (as the 3D stage's)
 
 /**
  * The button that starts the job for the chosen props (refineBatch) - each model as it is now, a refined one refined
@@ -226,9 +237,10 @@ function status(prop) {
 function goButtons() {
   let starting = false;
   const btn = stageButton('ms-go', () => go(), {
-    // Nothing chosen on the tiles, and nothing else holds it (a job at work, its tool): the pointer on it rings them.
+    // None of the chosen can be refined, a tile still offers its pick, and nothing else holds it (a job at work, its
+    // tool): the pointer on it rings the tiles.
     waitsForTiles: () => !starting && !stageJob('mesh') && gateOpen(toolGate('mesh'))
-      && !boxesOf().some(refineChosen) && boxesOf().some(canChoose),
+      && !refineBatch(boxesOf()).length && boxesOf().some((p) => canChoose(p) && !refineChosen(p)),
   });
   const textures = texturesBox('refine', () => sync());
   const el = h('div', { class: 'ms-go-row' }, btn, textures);
@@ -251,15 +263,16 @@ function goButtons() {
     const busy = starting || (!n && !!stageJob('mesh'));
     btn.disabled = busy || !n || !gateOpen(toolGate('mesh'));
     textures.sync();
-    btn.show({ words: busy ? 'Refining…' : GO, icon: 'sparkles', count: n, busy });
+    btn.show({ words: busy ? 'Refining…' : goWords(), icon: 'sparkles', count: n, busy });
     const refused = [...new Set(boxesOf().filter(refineChosen).map(cannotRefine).filter(Boolean))];
     btn.title = busy ? 'The 3D models are being made. The props’ tiles say how far each one is.'
       : n ? `${REFINER_NAME[refinerOf()]} refines the 3D model of ${plural(n, 'chosen prop')} as it is now (a refined `
         + 'one once more), one after '
         + `the other${texturesOn('refine') ? '.' : ': their shapes alone, with plain grey maps in place of a texture (Textures now: NO).'}`
-        : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : PICK;
+        : refused.length ? `The chosen props cannot be refined yet. ${refused.join('. ')}.` : pickHint(goWords());
   }
   el.sync = sync;
+  el.offered = btn.offered;
   return el;
 }
 
@@ -275,13 +288,14 @@ function modelSwitch(use) {
   const el = h('div', { class: 'rf-sides' });
   let drawn = null;
   el.sync = (models, current, off) => {
-    const key = JSON.stringify([models, current, off]);
+    const pick = models.length ? '' : pickHint(goWords());
+    const key = JSON.stringify([models, current, off, pick]);
     if (key === drawn) return;
     drawn = key;
     const kept = models.map((file, i) => ({ value: i + 1, file })).filter((o) => o.file);
     const options = [{ value: 0, label: 'Original', title: USE.original }, ...(models.length
       ? kept.map(({ value }) => ({ value, label: `Refined ${value}`, title: USE.refined(value) }))
-      : [{ value: 1, label: 'Refined 1', title: `Not refined yet. ${PICK}` }])];
+      : [{ value: 1, label: 'Refined 1', title: `Not refined yet. ${pick}` }])];
     const seg = segmented(options, current, (index) => {
       seg.set(current);         // (the tick moves once the hub has made that model the prop's)
       use(index);
@@ -352,9 +366,9 @@ function buildProp(prop) {
     const chosen = refineChosen(p);
     pane.badges(
       cannotRefine(p) || unsupported() || jobFor('mesh', p.id) ? null
-        : !chosen ? h('span', { class: 'chip', title: PICK }, icon('info'),
+        : !chosen ? h('span', { class: 'chip', title: pickHint(goWords(p)) }, icon('info'),
           current ? 'Not chosen: stays as it is' : 'Not chosen: stays as it was made')
-          : h('span', { class: 'chip ot-chosen' }, icon('sparkles'), `Chosen: waits for “${GO}”`));
+          : h('span', { class: 'chip ot-chosen' }, icon('sparkles'), `Chosen: waits for “${goWords(p)}”`));
     const held = !!file && !!stageJob('mesh');
     const key = held ? 'held' : file ? boxFile(p, file, 'mesh') : 'none';
     if (key === shown) return;
@@ -480,7 +494,7 @@ function buildProp(prop) {
       hi3dCredit.hidden = by !== 'hi3d';
       download.sync(unsupported() ? null : by === 'direct3d' ? direct3dNote(store.status, boldOf())
         : hi3dNote(store.status, 'Models cannot be refined without it.'));
-      one.hidden = unsupported() || !stagePressed('refine');
+      one.hidden = unsupported() || !forOneShows('refine', go.offered());
       one.disabled = !!cannot || working || !gateOpen(toolGate('mesh'));
       oneWords.textContent = working ? 'Refining…' : refinedModels(p).length ? 'Refine it once more'
         : 'Refine this model';
@@ -564,11 +578,11 @@ export default {
    */
   tileChoice: (prop) => (canChoose(prop) ? {
     options: [SKIP, ...refineChoices(prop).map(([grid]) => String(grid))].map((value) => ({
-      value, label: value === SKIP ? 'Skip' : value, title: CHOICE_DO[value],
+      value, label: value === SKIP ? 'Skip' : value, title: choiceDo(goWords(prop))[value],
     })),
     value: refineChosen(prop) ? String(refinePasses(prop)[0]) : SKIP,
     chosen: refineChosen(prop),
-    title: CHOICE_TITLE,
+    title: choiceTitle(goWords(prop)),
   } : null),
 
   /** A click on one of them: the prop left out, or chosen at that grid (saved like any setting). */

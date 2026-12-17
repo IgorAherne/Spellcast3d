@@ -175,8 +175,9 @@ function reset(props, st = status()) {
   store.jobs = [];
   store.jobErrors = {};
   store.status = st;
-  // ("Generate 3D" was pressed in it before: the panel's "Make 3D model" shows - a test of before that press says so)
-  store.project = { id: 'Props', name: 'Props', props, ui: { pressed: { mesh: true } } };
+  // ("Generate 3D" was pressed since it was opened: the panel's "Make 3D model" shows - a test of before that press says so)
+  store.project = { id: 'Props', name: 'Props', props, ui: {} };
+  store.pressed = { mesh: true };
   store.bust = {};
   store.openStamp = 7;
 }
@@ -484,42 +485,104 @@ test('"Generate 3D" and "Textures now: YES | NO" in the viewport\'s corner make 
   globalThis.setTimeout = realTimeout;
 });
 
-test('until "Generate 3D" is pressed in the project, the viewport points at it and the panel offers no "Make 3D model"; pressed once - or in a project that has a model it made - the panel offers it', async () => {
+test('the panel\'s "Make 3D model" waits for a press of "Generate 3D" since the project was opened, whatever the project has; a press answered "Cancel" is one; where "Generate 3D" has nothing it could do, no press is needed', async () => {
   const sent = [];
+  const opening = (props) => ({ id: 'Props', name: 'Props', props, ui: { stage: 'mesh' } });
+  let onFile = opening([]);
   globalThis.fetch = async (path, init = {}) => {
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
     if (init.method && init.method !== 'GET') sent.push([init.method, path, body]);
     const answer = path === '/api/jobs' && init.method === 'POST'
-      ? { id: 'j_1', stage: 'mesh', status: 'queued', prop_ids: body.prop_ids, props: {} } : path.startsWith('/api/jobs') ? [] : {};
+      ? { id: 'j_1', stage: 'mesh', status: 'queued', prop_ids: body.prop_ids, props: {} }
+      : path === '/api/projects/Props' ? onFile : path.startsWith('/api/') && !path.includes('/props/') ? [] : {};
     return { status: 200, text: async () => JSON.stringify(answer) };
   };
   const realTimeout = globalThis.setTimeout;      // (the page's polls, a second and more apart, never run here)
   globalThis.setTimeout = (fn, ms, ...rest) => (ms >= 1000 ? 0 : realTimeout(fn, ms, ...rest));
+  const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => realTimeout(resolve, 0)); };
+  const { openProject } = await load('actions.js');
+  const made = (id) => ({ ...prop('pixal3d', 'pixal3d'), id });
+  // A project that has a model "Generate 3D" made on an earlier day: that is no press.
   const { host, update } = mount(prop('pixal3d'));
-  store.project.ui = {};
+  store.project.props = [prop('pixal3d'), made('p_2')];
+  store.pressed = {};
   update();
-  const make = () => host.all((e) => e.tagName === 'BUTTON' && /^(Make 3D|Waiting)/.test(e.textContent))[0];
-  assert.equal(make().hidden, true, 'not before the button for every prop');
+  const make = () => host.all((e) => e.tagName === 'BUTTON' && /^(Make 3D|Waiting|Making)/.test(e.textContent))[0];
+  const [go] = host.byClass('ms-go');
+  assert.deepEqual([go.textContent, go.disabled, make().hidden], ['Generate 3D1', false, true], 'not before the button for every prop');
   assert.equal(host.byClass('sv-pic-note')[0].textContent, 'Ready to become 3DPress “Generate 3D” at the lower left: '
     + 'every prop with a picture becomes a textured 3D model, in one go.');
-  host.byClass('ms-go')[0].click();
-  await new Promise((resolve) => realTimeout(resolve, 450));         // (the project's ui is saved after its pause)
-  assert.deepEqual(sent.map(([method, path]) => `${method} ${path}`), ['POST /api/jobs', 'PATCH /api/projects/Props']);
-  assert.deepEqual(sent[1][2], { ui: { pressed: { mesh: true } } }, 'the project keeps the press');
-  update();
-  assert.equal(make().hidden, false);
-  // A project kept before the press was recorded, one of its props with a model "Generate 3D" made: offered too.
+  go.click();
+  await new Promise((resolve) => realTimeout(resolve, 450));         // (longer than the pause before a project's ui is saved)
+  assert.deepEqual(sent.filter(([method]) => method === 'POST').map(([, path]) => path), ['/api/jobs']);
+  assert.equal(JSON.stringify([sent, store.project.ui]).includes('pressed'), false, 'no file keeps the press');
   store.jobs = [];
-  store.project.ui = {};
-  store.project.props = [prop('pixal3d'), { ...prop('pixal3d', 'pixal3d'), id: 'p_2' }];
   update();
   assert.deepEqual([make().hidden, make().textContent], [false, 'Make 3D model']);
-  // ... but not where the model is the artist's own
-  store.project.props[1].mesh.imported = { materials: [] };
+  // The project opened again - the page loaded anew, another project and back: the press is forgotten.
+  onFile = opening([prop('pixal3d'), made('p_2')]);
+  await openProject('Props');
+  await settle();
+  store.jobs = [];
   update();
-  assert.equal(make().hidden, true);
+  assert.equal(make().hidden, true, 'opened again: hidden again');
+  // Every model made: "Generate 3D again" is on offer, so the panel's button still waits for it ...
+  store.project.props = [made('p_1'), made('p_2')];
+  update();
+  assert.deepEqual([go.textContent, go.disabled, make().hidden], ['Generate 3D again2', false, true]);
+  // ... and pressed it is, also when the artist then says no to making every model again.
+  sent.length = 0;
+  go.click();
+  await settle();
+  const dialog = document.body.byClass('modal').at(-1);
+  assert.match(dialog.textContent, /To make only one of them again, press “Make 3D again” in its panel on the right instead\./);
+  dialog.querySelectorAll('.btn').find((b) => b.textContent === 'Cancel').click();
+  await settle();
+  assert.deepEqual([sent, make().hidden, make().textContent], [[], false, 'Make 3D again'], 'nothing started; this prop alone can be');
+  // "Generate 3D" with nothing it could do - no prop it makes: this one is the artist's own model, with a picture -:
+  // the panel's button shows without a press, or nothing could make this prop.
+  store.pressed = {};
+  store.project.props = [{ ...made('p_1'), mesh: { ...made('p_1').mesh, imported: { materials: [] } } }];
+  update();
+  assert.deepEqual([go.textContent, go.disabled, make().hidden], ['Generate 3D', true, false]);
+  // Its tool not installed: nothing can be pressed, and the panel's button says so by being off.
+  store.project.props = [prop('pixal3d'), made('p_2')];
+  store.status.tools.pixal3d = { ...store.status.tools.pixal3d, installed: false, state: 'not_installed' };
+  update();
+  assert.deepEqual([go.disabled, make().hidden, make().disabled], [true, false, true]);
+  // At work for other props (a page loaded while its job ran): still on offer, the panel's button waits.
+  store.status.tools.pixal3d = { ...store.status.tools.pixal3d, installed: true, state: 'running' };
+  const { hubJob } = await import('./hub_job.mjs');
+  store.project.props = [made('p_1'), prop('pixal3d'), prop('pixal3d')].map((p, i) => ({ ...p, id: `p_${i + 1}` }));
+  store.jobs = [hubJob({ id: 'j_2', stage: 'mesh', status: 'running', prop_ids: ['p_2', 'p_3'], progress: { fraction: 0.1 }, errors: {} })];
+  update();
+  assert.deepEqual([go.textContent, go.disabled, make().hidden], ['Generating 3D…', true, true]);
   MESH.unmount();
+  await settle();
   globalThis.setTimeout = realTimeout;
+});
+
+test('a stage\'s own button is on offer while it shows and can be pressed, is at work, or waits for a pick on the tiles; the button for one prop shows once that one was pressed, or while it is not on offer', async () => {
+  const { stageButton, pressStage, forOneShows } = await load('stages/common.js');
+  let waits = false;
+  const button = stageButton('x-go', () => {}, { waitsForTiles: () => waits });
+  const box = new FakeEl('div');
+  box.append(button);
+  button.show({ words: 'Go', count: 2 });
+  assert.equal(button.offered(), true, 'it can be pressed');
+  button.disabled = true;
+  assert.equal(button.offered(), false, 'nothing it could do');
+  waits = true;
+  assert.equal(button.offered(), true, 'a pick on the tiles would let it');
+  waits = false;
+  button.show({ words: 'Going…', busy: true });
+  assert.equal(button.offered(), true, 'at work');
+  box.hidden = true;
+  assert.equal(button.offered(), false, 'hidden, with the box it is in');
+  store.pressed = {};
+  assert.deepEqual([forOneShows('retopo', true), forOneShows('retopo', false)], [false, true]);
+  pressStage('retopo');
+  assert.deepEqual([forOneShows('retopo', true), forOneShows('mesh', true)], [true, false], 'each stage has its own press');
 });
 
 test('arriving at 3D: "Generate 3D" pops at once - the tiles there set nothing, so nothing rings before it - and never rings itself', async () => {

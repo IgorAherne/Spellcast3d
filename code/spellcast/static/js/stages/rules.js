@@ -845,27 +845,6 @@ export function reaches(upTo, boxes, deps) {
   return boxes.some((b) => FRESH[upTo](b, deps) || deps.pending(upTo, b)) || carryPlan(upTo, boxes, deps).length > 0;
 }
 
-// ---- a stage's own button, pressed once -----------------------------------------------------------------
-
-// What a stage's own button makes, as a prop has it (old or not): a model of the 3D generator (not the artist's own),
-// a refinement, a painted Omni-Texture (not only the artist's own paint), a clean mesh, a bake.
-const MADE_BY_BUTTON = {
-  mesh: (b) => !!b.mesh?.glb && !b.mesh.imported,
-  refine: (b) => refinedModels(b).length > 0,
-  omnitexture: (b) => !!b.omnitexture?.glb && !omniOwn(b),
-  retopo: (b) => !!b.retopo?.obj || !!b.retopo?.variants?.length,
-  projection: (b) => !!b.projection?.glb,
-};
-
-/**
- * The stage's own button - the one for every prop at once ("Generate 3D", "3D-Refine more", "Omni-Texture the
- * chosen", "Retopo All", "Bake N props") - has been pressed in the project: its ui says so (project.ui.pressed, kept
- * from the first press on), or a prop has what that button makes, as in a project from before the record. Until then the
- * panel's button for one prop stays away: the work starts for every prop together.
- */
-export const stageBegun = (stage, project) => project?.ui?.pressed?.[stage] === true
-  || (project?.props || []).some((b) => !b.draft && MADE_BY_BUTTON[stage](b));
-
 // ---- names -----------------------------------------------------------------------------------------
 
 // The same as projects.box_name_from_prompt, _NAME_STOP_WORDS and _QUALITY_TAGS (code/tests/test_web.py

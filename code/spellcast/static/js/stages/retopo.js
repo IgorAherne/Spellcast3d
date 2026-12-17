@@ -24,7 +24,7 @@ import { attempt, confirmDialog, toast } from '../ui.js';
 import { licenseChip, licenseLine } from '../licenses.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, canCarry, carryDown, donateCorner, emptyState, errorLine, fadeIn,
-  focusBox, gateLine, gateOpen, jobState, liveDeps, pressStage, stageButton, stageJob, stagePressed, thumbUrl,
+  focusBox, forOneShows, gateLine, gateOpen, jobState, liveDeps, pressStage, stageButton, stageJob, thumbUrl,
   toolGate,
 } from './common.js';
 import { modelPane, rememberWireframe, wireframeOn } from './preview.js';
@@ -56,6 +56,8 @@ const TRIFLOW_QUADS = 0.95;
 // TriFlow's peak video memory is about 4 GB on the biggest props (3.6 GB of tensors measured, plus the card's own
 // share); below this (a 4 GB card) the page says it may not fit. An 8 GB card runs it at full speed.
 const TRIFLOW_VRAM_MB = 5500;
+// In the question before every clean mesh is made again: the way to make one prop's again.
+const ONE_AGAIN = 'To make only one prop’s again, press “Make it again” in its panel on the right instead.';
 const SIZES_TITLE = 'How many thousand vertices its clean meshes get (0.25 is 250): one for each number, then you '
   + 'pick one. Leave a box empty for fewer.';
 
@@ -232,7 +234,8 @@ function methodBar(id, ...extra) {
 
 /**
  * The button that starts the jobs for every prop that lacks a clean mesh of one of its sizes (rules.retopoPlan, one
- * job per method); "… again" once none does (asked first: every clean mesh is made anew).
+ * job per method); "… again" once none does (asked first: every clean mesh is made anew; pressed it is, whatever the
+ * answer, so the panel's button for one prop shows).
  */
 function goButton() {
   let starting = false;
@@ -252,17 +255,20 @@ function goButton() {
     if (starting) return;
     const deps = liveDeps();
     let plan = retopoPlan(boxesOf(), deps);
+    pressStage('retopo');
     if (!plan.length) {
       plan = retopoPlan(boxesOf(), deps, { again: true });
       const n = planCount(plan, 'retopo');
       if (!n || !(await confirmDialog({
         title: `Retopologize ${plural(n, 'prop')} again?`, ok: 'Make them again',
         message: 'Every prop has its clean meshes already. Making them again replaces them; a prop with several '
-          + 'sizes then needs a pick again.',
-      }))) return;
+          + `sizes then needs a pick again. ${ONE_AGAIN}`,
+      }))) {
+        render();
+        return;
+      }
     }
     starting = true;
-    pressStage('retopo');
     sync();
     await attempt(async () => {
       for (const [stage, ids, tool] of plan) await startJob(stage, ids, { tool });
@@ -545,7 +551,8 @@ function buildProp(prop) {
     bounds.textContent = boundsLine(method, sizes);
     bounds.hidden = !bounds.textContent;
     sizesNote.hidden = sizes.length > 0;
-    makeBtn.hidden = !p.mesh?.glb || !stagePressed('retopo');
+    go.sync();
+    makeBtn.hidden = !p.mesh?.glb || !forOneShows('retopo', go.offered());
     makeBtn.disabled = starting || !!j || !sizes.length || !gateOpen(toolGate('retopo', method));
     makeBtn.classList.toggle('working', !!j);
     makeLabel.textContent = j ? (j.phase === 'running' ? 'Making the clean meshes…' : 'Waiting…')
@@ -573,7 +580,6 @@ function buildProp(prop) {
     }
     error.sync(p);
     busy.sync(p, HELD);
-    go.sync();
     // What the tool said about the clean mesh on screen, or that it has no UVs (it can't be baked then).
     const st = mesh?.stats || {};
     const warning = [st.has_uv === false ? 'The clean mesh has no UVs, so it can’t be baked. Make it again.' : '',

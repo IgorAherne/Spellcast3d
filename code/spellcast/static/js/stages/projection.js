@@ -3,9 +3,9 @@
 // one and has a fresh one (rules.highPoly). The workbench shows the baked low poly - or the high poly, to compare
 // up close - with the map bar, the bake settings, the bake's numbers and the [.glb] [.fbx] [.obj] buttons
 // that save the model shown into the project folder (the bake as L_ files, the high poly as H_ files), and the bake
-// of the one prop (only once the props were baked together, by the call to action or "Bake N props":
-// common.stagePressed). Once a prop's bake is fresh, those lead and its settings fold away. The Export stage saves
-// both of every prop there.
+// of the one prop (only once the props were baked together since the project was opened, by the call to action or
+// "Bake N props" - or while no prop is left for that button: common.forOneShows). Once a prop's bake is fresh, those
+// lead and its settings fold away. The Export stage saves both of every prop there.
 // The baked low poly can be painted in the viewport (paintbar.js): a marker and a clone stamp, saved into the
 // bake's map the view shows; baking again starts from new textures, so it asks first when the prop was painted.
 
@@ -18,7 +18,8 @@ import { field, segmented, sliderField, toggle } from '../controls.js';
 import { attempt, confirmDialog } from '../ui.js';
 import {
   afterMove, boxFile, boxHeading, busyLayer, carryDown, discordCorner, donateCorner, emptyState, errorLine, fadeIn,
-  focusBox, gateLine, gateOpen, jobState, pressStage, rowAction, stageJob, stagePressed, statsBlock, thumbUrl, toolGate,
+  focusBox, forOneShows, gateLine, gateOpen, jobState, pressStage, rowAction, rowOffered, stageJob, statsBlock, thumbUrl,
+  toolGate,
 } from './common.js';
 import { bakeFresh, highPoly, omniChosen, omniOwn, omniTextured, omnitextureUsed, retopoSkipped } from './rules.js';
 import { createPaintBar } from './paintbar.js';
@@ -325,7 +326,7 @@ function buildProp(prop) {
   function sync(p, auto = false) {
     const j = jobFor('projection', id);
     const reason = notReady(p);
-    bakeBtn.hidden = !stagePressed('projection');
+    bakeBtn.hidden = !forOneShows('projection', rowOffered('projection'));
     bakeBtn.disabled = starting || !!j || !!reason || !gateOpen(toolGate('projection'));
     bakeBtn.classList.toggle('working', !!j);
     bakeLabel.textContent = j ? (j.phase === 'running' ? 'Baking…' : 'Waiting…')
@@ -418,7 +419,7 @@ export default {
   enter: {
     label: 'Project textures',
     hover: 'Bakes the detail and colours of every 3D model (or its Omni-Texture) onto its picked clean mesh, in one pass.',
-    // (the stage's work for every prop, as its own button's: the panel's button for one prop shows from then on)
+    // (the stage's work for every prop, as its own button's: the panel's button for one prop shows after it)
     run: () => {
       pressStage('projection');
       return carryDown('projection');

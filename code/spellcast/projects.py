@@ -145,7 +145,7 @@ STAGE_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
         # texture is Pixal3D's either way. A new prop takes its project's Shape, the one picked last in it (the
         # project's "geometry", Pixal3D until one is: ProjectStore._geometry); a prop saved before there was a choice
         # keeps "pixal3d".
-        # refine_chosen: the artist picked a grid on the prop's tile in 3D-Refine - "3D-Refine more" refines its model. Never
+        # refine_chosen: the artist picked a grid on the prop's tile in 3D-Refine - "3D-Refine the chosen" refines its model. Never
         # inherited by a new prop (_new_prop). (Not "refine": that is the 3D job's parameter, and a job reads the
         # prop's settings under its own.)
         # refine_passes: the passes 3D-Refine runs on the prop's model (REFINE_PASSES); None: one at the grid the
@@ -1358,9 +1358,10 @@ MAX_IMAGE_UPLOADS = 16          # pictures in one upload (each read into memory)
 
 # The page's state of a project: the stage the artist had open. The rows-of-cards version kept the active
 # row's index and one card position per row instead (_OLD_UI_KEYS); a project saved by it opens at that stage,
-# read with the stages of its time (_OLD_UI_ROWS: before Omni-Texture), never with today's list.
+# read with the stages of its time (_OLD_UI_ROWS: before Omni-Texture), never with today's list. A later version
+# kept "pressed": the stages whose own button had been pressed. That is the open page's to know now, and no file's.
 DEFAULT_UI: dict[str, Any] = {"stage": "images"}
-_OLD_UI_KEYS = ("unlocked_row", "active_row", "positions")
+_OLD_UI_KEYS = ("unlocked_row", "active_row", "positions", "pressed")
 _OLD_UI_ROWS: tuple[str, ...] = ("images", "mesh", "retopo", "projection", "rig")
 # A page renamed: a project saved on it opens on the page it became (the Move / Rotate page was "rig").
 _RENAMED_STAGES = {"rig": "pivots"}
@@ -2009,6 +2010,8 @@ class ProjectStore:
                                             for stage in STEPS_MODELS})
             ui = data["ui"]
             for key, value in (changes.get("ui") or {}).items():
+                if key in _OLD_UI_KEYS:             # (a page of an older version, still open)
+                    continue
                 if isinstance(value, dict) and isinstance(ui.get(key), dict):
                     ui[key] = {**ui[key], **value}
                 else:

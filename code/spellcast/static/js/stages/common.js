@@ -1,5 +1,6 @@
 // Pieces the stage views share: going down to the next stage with every prop (the calls to
-// action), a stage's own button for every prop (made, found and popped in one way), a prop's job state (the
+// action), a stage's own button for every prop (made, found and popped in one way) and when the panel's button for
+// one prop shows beside it (forOneShows), a prop's job state (the
 // props list's overlays), the tool gates (installing, can't run here), which prop a later stage shows, and small
 // building blocks (busy layer, error line, empty states, the numbers of a result, Donate in the viewport's corner,
 // the pictures of the window of what Qwen-Image was given). ("box" in the code is a prop: the props were drawn as boxes once.)
@@ -17,7 +18,7 @@ import { cancelJob, startJob, updateUi } from '../actions.js';
 import { attempt } from '../ui.js';
 import { progressBar, segmented, spinner } from '../controls.js';
 import { FASTER, fasterOn } from './faster.js';
-import { carryPlan, finishedStage, planCount, planSummary, reaches, rowPlan, stageBegun } from './rules.js';
+import { carryPlan, finishedStage, planCount, planSummary, reaches, rowPlan } from './rules.js';
 import { scalePop } from '../shell/anim.js';
 
 // A view that replaced another one fades in (the shell's motion, quicker with reduced motion).
@@ -68,18 +69,27 @@ export async function carryDown(upTo) {
 /** Some prop has a result of `upTo`, or carryDown(upTo) would give it one. */
 export const canCarry = (upTo) => reaches(upTo, boxesOf(), liveDeps());
 
-/**
- * The open project has pressed `stage`'s own button, or has what it makes (rules.stageBegun): the panel's button for
- * one prop shows.
- */
-export const stagePressed = (stage) => stageBegun(stage, store.project);
+// ---- the button for every prop first, then the one for the prop shown -------------------------
 
-/** `stage`'s own button is pressed: the project keeps that it was (its ui), so the panel's button for one prop shows from now on. */
+/** `stage`'s own button was pressed since the project was opened in this page (store.pressed). */
+const stagePressed = (stage) => store.pressed[stage] === true;
+
+/** `stage`'s own button is pressed: the page keeps that while the project stays open. No file does. */
 export function pressStage(stage) {
-  if (store.project && store.project.ui?.pressed?.[stage] !== true) {
-    updateUi({ pressed: { ...store.project.ui?.pressed, [stage]: true } });
-  }
+  store.pressed[stage] = true;
 }
+
+/**
+ * The panel's button for the one prop on the workbench ("Make 3D model", "Refine this model", "Make clean mesh",
+ * "Bake textures"...) shows: once the stage's own button - the one for every prop - was pressed since the project was
+ * opened in this page, so that each time the work starts for the props together. `offered`: that button is on offer
+ * now (one made by stageButton says so: its offered(); the one over the call to action: rowOffered). Where it is not,
+ * the panel's button shows without a press: nothing else there could do this prop again.
+ */
+export const forOneShows = (stage, offered) => stagePressed(stage) || !offered;
+
+/** `stage`'s button over the call to action (rowAction) is on offer: some prop's work there is still to do. */
+export const rowOffered = (stage) => planCount(rowPlan(stage, boxesOf(), liveDeps()), stage) > 0;
 
 /**
  * The stage's own button over its call to action (view.rowAction), which works on the props right in
@@ -109,19 +119,27 @@ const STAGE_BUTTON = 'stage-go';     // the class every stage's own button carri
 // On arriving at a stage the button pops once the other cues (the tiles' ring) are this far through: as they fade.
 const POP_AS_CUES_FADE = 0.75;
 
+/** Shown: neither it nor a box round it is hidden. */
+const shown = (el) => {
+  for (let at = el; at; at = at.parentNode) if (at.hidden) return false;
+  return true;
+};
+
 /**
- * A stage's own button, the one for every prop at once: "Generate 3D", "3D-Refine more", "Omni-Texture the chosen",
- * "Retopo All" in the viewport's lower-left corner (`corner`: the violet look), "Bake 3 props" over the call to action
- * (ghost). `className`: its own place in the page. Made here it pops on arriving at its stage, after the cues on the
- * tiles (popAfterCues), and a stage pops it with popStageButton: a stage added later gets both by making its button
- * here. show({words, icon, count, busy}): its words, its icon (a spinner while busy: its job is starting or runs) and
- * how many props it works on (none at 0); `busy` left out, its working state stays as it is. Whether it can be pressed
- * and its tooltip stay the stage's.
- * waitsForTiles(): the stage's answer to one question - it cannot act because what it needs is set on the tiles and is
- * not (nothing chosen, no size given); not for a job at work, a tool that cannot run, or nothing to work on. While so,
- * the pointer coming onto it rings those controls on the tiles (the shell's 'beckon-tiles': the arrival's ring, in
- * view), once each time it comes; the button itself never rings. (A disabled button still hears the pointer come in
- * Chromium-based browsers; it takes no keyboard focus, so there is none to hear.)
+ * A stage's own button, the one for every prop at once: "Generate 3D", "3D-Refine the chosen", "Omni-Texture the
+ * chosen", "Retopo All" in the viewport's lower-left corner (`corner`: the violet look), "Bake 3 props" over the call
+ * to action (ghost). `className`: its own place in the page. Made here it pops on arriving at its stage, after the cues
+ * on the tiles (popAfterCues), and a stage pops it with popStageButton: a stage added later gets both by making its
+ * button here. show({words, icon, count, busy}): its words, its icon (a spinner while busy: its job is starting or
+ * runs) and how many props it works on (none at 0); `busy` left out, its working state stays as it is. Whether it can
+ * be pressed and its tooltip stay the stage's.
+ * waitsForTiles(): the stage's answer to one question - it cannot act, and a pick on the tiles would let it (nothing
+ * it can work on is chosen there, no size given); not for a job at work, a tool that cannot run, or nothing to work
+ * on. While so, the pointer coming onto it rings those controls on the tiles (the shell's 'beckon-tiles': the
+ * arrival's ring, in view), once each time it comes; the button itself never rings. (A disabled button still hears the
+ * pointer come in Chromium-based browsers; it takes no keyboard focus, so there is none to hear.)
+ * offered(): it is on offer - it shows, and can be pressed, is at work, or waits for the tiles. Not while it is hidden
+ * or has nothing it could do: then the panel's button for one prop needs no press of this one (forOneShows).
  */
 export function stageButton(className, onclick, { corner = true, waitsForTiles = null } = {}) {
   const glyph = h('span', { class: 'go-glyph' });
@@ -144,14 +162,9 @@ export function stageButton(className, onclick, { corner = true, waitsForTiles =
       glyph.replaceChildren(busy ? spinner() : name ? icon(name) : '');
     }
   };
+  el.offered = () => shown(el) && (!el.disabled || el.classList.contains('working') || !!waitsForTiles?.());
   return el;
 }
-
-/** Shown: neither it nor a box round it is hidden. */
-const shown = (el) => {
-  for (let at = el; at; at = at.parentNode) if (at.hidden) return false;
-  return true;
-};
 
 /**
  * "Then press here": the stage's own button in `root` pops once (anim.scalePop), `after` ms from now - looked up then,
