@@ -15,12 +15,13 @@ class FakeEl extends FakeNode {
     this.tagName = tag.toUpperCase();
     this.children = [];
     this.className = '';
-    this.style = { setProperty() {} };
+    this.style = { setProperty(name, value) { this[name] = value; } };
     this.listeners = {};
     this.hidden = false;
   }
 
   setAttribute() {}
+  setPointerCapture() {}
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
@@ -50,8 +51,8 @@ globalThis.document = {
 };
 
 const {
-  MIN_SIDE, PRESET_EDGE, PRESET_GAP, SHEET_ORDER, VIEWS, createSlicer, dragRect, dropPicture, dropView, firstFree, fitRect, history, importSides, moveRect,
-  needsFront, nextView, presetRects, presetViews, putView, relabel, sameViews, sortViews, toImage, usable,
+  CORNERS, MIN_SIDE, PRESET_EDGE, PRESET_GAP, SHEET_ORDER, VIEWS, createSlicer, dragRect, dropPicture, dropView, firstFree, fitRect, history, importSides, moveRect,
+  needsFront, nextView, presetRects, presetViews, putView, relabel, resizeRect, sameViews, sortViews, toImage, usable,
 } = await import(new URL('../../spellcast/static/js/stages/slicer.js', import.meta.url));
 const { VIEW_ORDER } = await import(new URL('../../spellcast/static/js/stages/rules.js', import.meta.url));
 
@@ -113,6 +114,37 @@ test('a slice moved by its button keeps its size, in whole pixels, and stops at 
   assert.deepEqual(moveRect(rect, 5000, 10, SHEET), [824, 60, 200, 120], 'along the right edge');
   assert.deepEqual(moveRect([0, 0, 1024, 512], 40, -40, SHEET), [0, 0, 1024, 512], 'as big as the picture: nowhere to go');
   assert.equal(usable(moveRect([0, 0, MIN_SIDE, MIN_SIDE], 9999, 9999, SHEET)), true);
+});
+
+test('a slice resized by a corner keeps its opposite corner, in whole pixels, inside the picture, never under the least size and never inside out', () => {
+  const rect = [100, 50, 200, 120];                       // from (100, 50) to (300, 170)
+  assert.deepEqual(CORNERS.map(([corner]) => corner), ['nw', 'ne', 'sw', 'se']);
+  // each corner carries its two edges; the other two stay
+  assert.deepEqual(resizeRect(rect, 'nw', -30.4, 10.6, SHEET), [70, 61, 230, 109]);
+  assert.deepEqual(resizeRect(rect, 'ne', 40, -20, SHEET), [100, 30, 240, 140]);
+  assert.deepEqual(resizeRect(rect, 'sw', 25, 35, SHEET), [125, 50, 175, 155]);
+  assert.deepEqual(resizeRect(rect, 'se', -50, 60, SHEET), [100, 50, 150, 180]);
+  for (const [corner] of CORNERS) assert.deepEqual(resizeRect(rect, corner, 0, 0, SHEET), rect, `${corner}, not moved: the same slice`);
+  // out of the picture: as far as its edges
+  assert.deepEqual(resizeRect(rect, 'nw', -5000, -5000, SHEET), [0, 0, 300, 170]);
+  assert.deepEqual(resizeRect(rect, 'se', 5000, 5000, SHEET), [100, 50, 924, 462]);
+  assert.deepEqual(resizeRect(rect, 'ne', 5000, -5000, SHEET), [100, 0, 924, 170]);
+  assert.deepEqual(resizeRect(rect, 'sw', -5000, 5000, SHEET), [0, 50, 300, 462]);
+  // past the opposite corner: it stops at the least size on its own side of it, the hub's without another
+  assert.deepEqual(resizeRect(rect, 'nw', 5000, 5000, SHEET), [300 - MIN_SIDE, 170 - MIN_SIDE, MIN_SIDE, MIN_SIDE]);
+  assert.deepEqual(resizeRect(rect, 'se', -5000, -5000, SHEET), [100, 50, MIN_SIDE, MIN_SIDE]);
+  assert.deepEqual(resizeRect(rect, 'se', -5000, -5000, SHEET, 40), [100, 50, 40, 40], 'the least side a drawn slice has on screen');
+  assert.deepEqual(resizeRect(rect, 'ne', -5000, 5000, SHEET, 40), [100, 130, 40, 40]);
+  assert.deepEqual(resizeRect(rect, 'sw', 5000, -5000, SHEET, 40), [260, 50, 40, 40]);
+  for (const [corner] of CORNERS) {
+    for (const [dx, dy] of [[-5000, 5000], [5000, -5000], [-7, 3], [900, 900]]) {
+      const [x, y, w, hh] = resizeRect(rect, corner, dx, dy, SHEET);
+      assert.ok(usable([x, y, w, hh]) && x >= 0 && y >= 0 && x + w <= SHEET.w && y + hh <= SHEET.h, `${corner} ${dx} ${dy}`);
+    }
+  }
+  // a slice already narrower than the least asked for is not made wider by a touch of its corner
+  assert.deepEqual(resizeRect([10, 10, 20, 20], 'se', 0, 0, SHEET, 40), [10, 10, 20, 20]);
+  assert.deepEqual(resizeRect([10, 10, 20, 20], 'se', -500, 30, SHEET, 40), [10, 10, 20, 50]);
 });
 
 test('the presets cut the picture into four cells that keep clear of its edges and of each other: quadrants front and back over ← left and right →, a row front, back, ← left, right →', () => {
@@ -398,6 +430,109 @@ test('a slicer without a header to be in has its row over the picture', () => {
   assert.equal(slicer.el.byClass('sl-bar').length, 1);
   assert.equal(slicer.el.byClass('sl-toggle').length, 1);
   slicer.destroy();
+});
+
+test('every slice has a dot on each corner, in its view\'s colour, however it was made - "4 quadrants", "4 in a row", drawn by hand; dragged, a dot resizes the slice from its corner, saved as a move is, one step for Ctrl+Z', async () => {
+  const { store } = await import(new URL('../../spellcast/static/js/store.js', import.meta.url));
+  store.project = { id: 'Props', name: 'Props', props: [{ id: 'p_5', images: { chosen: 'images/0001.png', views: [] } }], ui: {} };
+  const saved = [];
+  globalThis.fetch = async (path, init = {}) => {
+    if (init.body) saved.push([init.method, path, JSON.parse(init.body)]);
+    return { status: 200, text: async () => '{}' };
+  };
+  // (the slicer's keys are the page's: kept here, to be told of Ctrl+Z)
+  const keys = [];
+  const page = { addEventListener: document.addEventListener, querySelector: document.querySelector };
+  document.addEventListener = (type, fn) => { if (type === 'keydown') keys.push(fn); };
+  document.querySelector = () => null;
+  const host = new FakeEl('div');
+  const slicer = createSlicer('p_5', { toolbar: host });
+  document.addEventListener = page.addEventListener;
+  try {
+    slicer.picture(Object.assign(new FakeEl('img'), { complete: true, naturalWidth: SHEET.w, naturalHeight: SHEET.h }), 'images/0001.png');
+    slicer.el.isConnected = true;
+    const [canvas] = slicer.el.children;
+    canvas.box = { left: 0, top: 0, width: 512, height: 256 };        // the picture at half its size on screen
+    const [quad, row, toggle, bin] = host.children[0].children[1].children;
+    const views = () => store.project.props[0].images.views;
+    const rectOf = (view) => views().find((x) => x.view === view).rect;
+    const dots = () => slicer.el.byClass('sl-corner');
+    const percent = ([x, y]) => [`${(x / SHEET.w) * 100}%`, `${(y / SHEET.h) * 100}%`];
+    /** Every slice, in the views' order, has its four dots: where they are (as shares of the picture), and their colour. */
+    const dotsAreOnCorners = (way) => {
+      assert.equal(dots().length, 4 * views().length, way);
+      views().forEach(({ view, rect: [x, y, w, hh] }, i) => {
+        const mine = dots().slice(4 * i, 4 * i + 4);
+        assert.deepEqual(mine.map((d) => d.className), ['sl-corner nw', 'sl-corner ne', 'sl-corner sw', 'sl-corner se'], way);
+        assert.deepEqual(mine.map((d) => [d.style['--x'], d.style['--y']]),
+          [[x, y], [x + w, y], [x, y + hh], [x + w, y + hh]].map(percent), `${way}: ${view}`);
+        assert.deepEqual(mine.map((d) => d.style['--view']), Array(4).fill(VIEWS[view].color), `${way}: ${view}`);
+      });
+    };
+    const pointer = (el, type, x, y, id = 7) => {
+      for (const fn of el.listeners[type]) fn({ target: el, pointerId: id, button: 0, clientX: x, clientY: y, shiftKey: false, preventDefault() {} });
+    };
+    /** The dot `corner` of the slice `view` pressed and carried (dx, dy) on screen; `release` false: still held. */
+    const dragDot = (view, corner, dx, dy, release = true) => {
+      const dot = dots()[4 * views().findIndex((x) => x.view === view) + CORNERS.findIndex(([name]) => name === corner)];
+      pointer(dot, 'pointerdown', 100, 100);
+      pointer(dot, 'pointermove', 100 + dx, 100 + dy);
+      if (release) pointer(dot, 'pointerup', 100 + dx, 100 + dy);
+      return dot;
+    };
+
+    quad.click();
+    assert.equal(views().length, 4);
+    dotsAreOnCorners('4 quadrants');
+    row.click();
+    dotsAreOnCorners('4 in a row');
+    bin.click();
+    toggle.click();                                                   // "Slice into views": one drawn by hand
+    pointer(slicer.el, 'pointerdown', 50, 25);
+    pointer(slicer.el, 'pointermove', 150, 85);
+    pointer(slicer.el, 'pointerup', 150, 85);
+    assert.deepEqual(views().map((x) => [x.view, x.rect]), [['front', [100, 50, 200, 120]]]);
+    dotsAreOnCorners('drawn by hand');
+
+    // Each corner carries its own two edges (10 px on screen are 20 of the picture's); the opposite corner stays.
+    const grown = { nw: [80, 30, 220, 140], ne: [100, 30, 220, 140], sw: [80, 50, 220, 140], se: [100, 50, 220, 140] };
+    for (const [corner] of CORNERS) {
+      const out = { nw: [-10, -10], ne: [10, -10], sw: [-10, 10], se: [10, 10] }[corner];
+      dragDot('front', corner, ...out);
+      assert.deepEqual(rectOf('front'), grown[corner], corner);
+      dotsAreOnCorners(`resized by ${corner}`);
+      for (const fn of keys) fn({ type: 'keydown', key: 'z', ctrlKey: true, preventDefault() {} });
+      assert.deepEqual(rectOf('front'), [100, 50, 200, 120], `${corner}: Ctrl+Z, one step back`);
+    }
+    // While it is held the outline and the dots follow, and nothing is saved yet; Escape gives it up.
+    const held = dragDot('front', 'se', 40, 20, false);
+    assert.deepEqual([[held.style['--x'], held.style['--y']], rectOf('front')], [percent([380, 210]), [100, 50, 200, 120]]);
+    for (const fn of keys) fn({ type: 'keydown', key: 'Escape', preventDefault() {} });
+    pointer(dots()[3], 'pointerup', 140, 120);
+    assert.deepEqual([rectOf('front'), slicer.slicing()], [[100, 50, 200, 120], true], 'given up: as it was, still slicing');
+    // Its limits: inside the picture; past the opposite corner it stops at the least side a drawn slice has here
+    // (10 px on screen: 20 of the picture's), never inside out.
+    dragDot('front', 'se', 2000, 2000);
+    assert.deepEqual(rectOf('front'), [100, 50, 924, 462]);
+    dragDot('front', 'nw', 2000, 2000);
+    assert.deepEqual(rectOf('front'), [1004, 492, 20, 20]);
+    // A preset's slices are resized the same way, and the save is the views' own.
+    quad.click();
+    const [x, y, w, hh] = rectOf('back');
+    dragDot('back', 'sw', -6, 8);
+    assert.deepEqual(rectOf('back'), [x - 12, y, w + 12, hh + 16]);
+    await new Promise((r) => setTimeout(r, 350));                     // the views' save goes out
+    const [method, path, body] = saved.at(-1);
+    assert.deepEqual([method, path, body.views.find((view) => view.view === 'back').rect],
+      ['PUT', '/api/projects/Props/props/p_5/images/views', [x - 12, y, w + 12, hh + 16]]);
+    // A view that is the whole of its picture has no rectangle to resize: no dots.
+    store.project.props[0].images.views = [v('front', 'images/0001.png', null)];
+    slicer.update();
+    assert.equal(dots().length, 0);
+  } finally {
+    document.querySelector = page.querySelector;
+    slicer.destroy();
+  }
 });
 
 test('the bin takes the picture\'s slices away and ends slicing: the views to draw next go with them', async () => {

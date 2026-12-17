@@ -260,7 +260,22 @@
 .sl-move:hover, .sl-move.moving { background: var(--view); color: #11141a; }
 .sl-move.moving { cursor: grabbing; }
 .sl-del:hover { background: var(--bad); border-color: var(--bad); color: #fff; }
-.sl:not(.on) :is(.sl-move, .sl-del) { display: none; }
+/* The dots on a slice's four corners (--x, --y), while slicing: pressed and dragged, one resizes the slice from its
+   corner. The dot is half the move button's side - a quarter of its area - in the view's colour; what takes the press
+   is as big as that button. Where a dot and a slice's buttons meet, the buttons are on top. */
+.sl-ctl { z-index: 1; }
+.sl-corner {
+  position: absolute; left: var(--x); top: var(--y); translate: -50% -50%; width: 22px; height: 22px; padding: 0;
+  display: grid; place-items: center; border: 0; background: none; touch-action: none;
+}
+.sl-corner::before {
+  content: ""; width: 11px; height: 11px; border-radius: 50%; background: var(--view);
+  box-shadow: 0 0 0 1px rgba(15, 18, 23, 0.88), 0 2px 6px rgba(0, 0, 0, 0.4); transition: scale 0.12s;
+}
+.sl-corner:hover::before, .sl-corner.moving::before { scale: 1.3; }
+.sl-corner:is(.nw, .se) { cursor: nwse-resize; }
+.sl-corner:is(.ne, .sw) { cursor: nesw-resize; }
+.sl:not(.on) :is(.sl-move, .sl-del, .sl-corner) { display: none; }
 
 /* The slicer's row of buttons, above the picture in the workbench's header (slicer.js puts it there while a
    picture shows), centred: the view the next drag draws (a row of four, while slicing), then the buttons
