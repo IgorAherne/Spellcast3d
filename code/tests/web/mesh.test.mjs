@@ -562,6 +562,38 @@ test('the panel\'s "Make 3D model" waits for a press of "Generate 3D" since the 
   globalThis.setTimeout = realTimeout;
 });
 
+test('a press is its stage\'s alone: the other stages\' presses show no "Make 3D model", and "Generate 3D" pressed shows it for as long as the project stays open, the stage left and come back to', async () => {
+  globalThis.fetch = async (path, init = {}) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const answer = path === '/api/jobs' && init.method === 'POST'
+      ? { id: 'j_1', stage: 'mesh', status: 'queued', prop_ids: body.prop_ids, props: {} } : path.startsWith('/api/jobs') ? [] : {};
+    return { status: 200, text: async () => JSON.stringify(answer) };
+  };
+  const realTimeout = globalThis.setTimeout;      // (the page's polls, a second and more apart, never run here)
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms >= 1000 ? 0 : realTimeout(fn, ms, ...rest));
+  const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => realTimeout(resolve, 0)); };
+  const make = (host) => host.all((e) => e.tagName === 'BUTTON' && /^(Make 3D|Waiting|Making)/.test(e.textContent))[0];
+  const { host, update } = mount(prop('pixal3d'));
+  store.pressed = { refine: true, omnitexture: true, retopo: true, projection: true };
+  update();
+  assert.equal(make(host).hidden, true, 'every other stage\'s button was pressed: not this one\'s');
+  host.byClass('ms-go')[0].click();
+  await settle();
+  store.jobs = [];
+  update();
+  assert.equal(make(host).hidden, false);
+  assert.deepEqual(store.pressed, { refine: true, omnitexture: true, retopo: true, projection: true, mesh: true });
+  // The artist goes to another stage and comes back: the stage's view is built anew, the press is still the page's.
+  MESH.unmount();
+  const back = new FakeEl('div');
+  MESH.mount(back, { selectedId: 'p_1', stageId: 'mesh', project: store.project, boxes: store.project.props, select() {},
+    goto() {}, moving: true, settled: new Promise(() => {}) });
+  assert.equal(make(back).hidden, false);
+  MESH.unmount();
+  await settle();
+  globalThis.setTimeout = realTimeout;
+});
+
 test('a stage\'s own button is on offer while it shows and can be pressed, is at work, or waits for a pick on the tiles; the button for one prop shows once that one was pressed, or while it is not on offer', async () => {
   const { stageButton, pressStage, forOneShows } = await load('stages/common.js');
   let waits = false;

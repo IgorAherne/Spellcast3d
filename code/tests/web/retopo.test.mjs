@@ -1068,7 +1068,7 @@ test('Projection\'s "Bake textures" waits until the props were baked together si
   const baked = (id) => ({ ...ready(id), projection: { glb: 'projection/bake_001/projection.glb' } });
   const stage = await mountStage(PROJECTION, 'projection', [ready()]);
   try {
-    store.pressed = {};
+    store.pressed = { mesh: true, refine: true, omnitexture: true, retopo: true };     // (the stages before it: theirs alone)
     await stage.update();
     const ctx = { selectedId: 'a', stageId: 'projection', project: store.project };
     const bake = () => stage.host.byClass('sv-foot')[0].all((e) => e.tagName === 'BUTTON' && /^Bake/.test(e.textContent))[0];
